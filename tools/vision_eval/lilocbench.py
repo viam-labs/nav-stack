@@ -397,7 +397,15 @@ class LilocSequence:
 
 
 def load_reference_map(root: Path) -> OccupancyMap:
-    """The dataset's occupancy grid (png + yaml), in the GT frame."""
+    """The dataset's occupancy grid (png + yaml), in the GT frame.
+
+    The yaml's ``origin`` is the center of the grid's first cell here, not its
+    outer corner as nav-stack reads an origin (AMCL reads it as the center).
+    Read as the corner, the map sits half a cell (2.5 cm) off ground truth in
+    x and in y: scans placed at the true pose fit it best 2.4-2.8 cm over in
+    both, the same in every part of the map, for both lidars and in every
+    run, while in the robot's own frame the offset averages out.
+    """
     folder = Path(root).expanduser() / "map_office"
     meta = yaml.safe_load((folder / "map_office.yaml").read_text())
     img = np.asarray(Image.open(folder / str(meta["image"])).convert("L")).astype(
@@ -409,9 +417,10 @@ def load_reference_map(root: Path) -> OccupancyMap:
     grid[occ_prob < float(meta["free_thresh"])] = 0
     # Image row 0 is the top of the map; grid row 0 is at origin_y.
     grid = np.flipud(grid).copy()
+    res = float(meta["resolution"])
     return OccupancyMap(
         grid=grid,
-        resolution=float(meta["resolution"]),
-        origin_x=float(meta["origin"][0]),
-        origin_y=float(meta["origin"][1]),
+        resolution=res,
+        origin_x=float(meta["origin"][0]) - 0.5 * res,
+        origin_y=float(meta["origin"][1]) - 0.5 * res,
     )
