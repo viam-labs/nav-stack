@@ -490,12 +490,14 @@ def evaluate_tracking(
     service: bool = False,
     localizer: Optional[str] = None,
     lost_filter: bool = False,
+    config: Optional[dict] = None,
     log=print,
 ) -> dict:
     """One run from the true first pose, then ``starts`` from drawn poses.
 
     ``localizer``: ``engine``, ``service`` (same as ``service=True``) or
-    ``emcl2`` (the particle filter in ``emcl``, seeded per start).
+    ``emcl2`` (the particle filter in ``emcl``, seeded per start). ``config``
+    adds SLAM settings for the engine and the service.
     """
     who = localizer or ("service" if service else "engine")
 
@@ -510,6 +512,7 @@ def evaluate_tracking(
             service=who == "service",
             # The lost filter is part of the SLAM service.
             lost_filter=lost_filter and who == "service",
+            config=config,
         )
 
     first = seq.gt_pose(_span(seq)[0])

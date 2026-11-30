@@ -192,6 +192,20 @@ def _print_mapping(name: str, result: dict) -> None:
         )
 
 
+def _slam_settings(pairs: Sequence[str]) -> dict:
+    """``KEY=VALUE`` pairs as a SLAM config dict; values are JSON where they parse."""
+    out = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key:
+            raise SystemExit(f"--slam takes KEY=VALUE, not {pair!r}")
+        try:
+            out[key] = json.loads(value)
+        except json.JSONDecodeError:
+            out[key] = value
+    return out
+
+
 def _run_challenge(args, cache: Path) -> int:
     from tools.vision_eval.challenge import (
         START_TIMES,
@@ -209,6 +223,7 @@ def _run_challenge(args, cache: Path) -> int:
                 f"{label}_{who}"
                 + ("_lost_filter" if args.lost_filter else "")
                 + ("_camera" if args.lost_filter_camera else "")
+                + "".join(f"_{k}-{v}" for k, v in sorted(args.slam_config.items()))
             )
             folder = cache / "challenge" / name
             for seq_name in args.queries or START_TIMES:
@@ -228,6 +243,7 @@ def _run_challenge(args, cache: Path) -> int:
                         global_start=True,
                         lost_filter=args.lost_filter,
                         camera=camera,
+                        config=args.slam_config,
                     )
                     for line in run.service_log:
                         if line.startswith("lost filter"):
@@ -316,6 +332,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         choices=list(LOCALIZERS),
         help="tracking only: " + "; ".join(f"{k} = {v}" for k, v in LOCALIZERS.items()),
     )
+    ap.add_argument(
+        "--slam",
+        nargs="+",
+        default=[],
+        metavar="KEY=VALUE",
+        help="tracking and challenge: SLAM settings for the run, e.g. "
+        "fine_match=true (values read as JSON, else as text)",
+    )
     ap.add_argument("--camera", default="front")
     ap.add_argument(
         "--stride", type=int, default=None, help="use every Nth query frame"
@@ -344,6 +368,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         + "; ".join(f"{k} = {v}" for k, v in MAPPING_VARIANTS.items()),
     )
     args = ap.parse_args(argv)
+    args.slam_config = _slam_settings(args.slam)
 
     cache = args.data / "cache"
     if args.experiment == "challenge":
@@ -365,6 +390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         starts=args.starts,
                         localizer=who,
                         lost_filter=args.lost_filter,
+                        config=args.slam_config,
                     )
             _print_tracking(name, report[name])
         out = cache / "results_tracking.json"

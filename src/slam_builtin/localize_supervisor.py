@@ -847,6 +847,13 @@ class LocalizeSupervisor:
             and tick_score is not None
             and tick_score < float(cfg.periodic_relocalize_min_score)
         )
+        # The button's window takes weak peaks, which is only safe on a base
+        # that is standing still (required with ``fine_match``, whose tracker
+        # holds a moving pose by itself). Driven by hand with no goal, the robot is
+        # "not driving" to navigation but is moving: in a room whose furniture
+        # had moved, the window's peak took poses 2-6 cm from the truth to
+        # 40-50 cm off (18 of 31 such corrections on LILocBench), while the
+        # ordinary local check's corrections all helped.
         parked_button = (
             have_pose
             and not driving
@@ -855,6 +862,10 @@ class LocalizeSupervisor:
             and apply_override is not True
             and nav_recoveries < cfg.periodic_relocalize_nav_recoveries_threshold
             and (bool(still_bad) or parked_soft)
+            and (
+                not bool(getattr(cfg, "fine_match", False))
+                or self.host._base_is_stopped()
+            )
         )
 
         base_command: dict = {"command": "global_localize"}

@@ -3,6 +3,7 @@
     python tools/regress_lilocbench.py              # run, compare with the baselines, exit 1 on a regression
     python tools/regress_lilocbench.py --update     # run and store the results as the new baselines
     python tools/regress_lilocbench.py --full       # also front-lidar tracking and both-lidar challenge
+    python tools/regress_lilocbench.py --slam fine_match=true   # judge a setting before it is the default
 
 What it runs (each a separate tools/eval_vision.py process, ``--jobs`` at a time):
 
@@ -67,7 +68,8 @@ class Job:
         self.error = ""
 
 
-def _jobs(full: bool) -> List[Job]:
+def _jobs(full: bool, slam: List[str]) -> List[Job]:
+    extra = ["--slam", *slam] if slam else []
     jobs = [
         Job(
             f"mapping {run}",
@@ -91,6 +93,7 @@ def _jobs(full: bool) -> List[Job]:
                     "--starts",
                     "0",
                     "--lost-filter",
+                    *extra,
                 ],
                 ("map_office", run),
             )
@@ -109,6 +112,7 @@ def _jobs(full: bool) -> List[Job]:
                     "--localizer",
                     "service",
                     "--lost-filter",
+                    *extra,
                 ],
                 ("map_office", run),
             )
@@ -145,7 +149,7 @@ def _run(job: Job, data: Path, work: Path) -> Job:
     return job
 
 
-def _results(jobs: List[Job], data: Path, work: Path) -> Dict[str, float]:
+def _results(jobs: List[Job], data: Path, work: Path, suffix: str) -> Dict[str, float]:
     """Flat ``metric -> value`` from every job's results."""
     out: Dict[str, float] = {}
     challenge: Dict[str, List[Path]] = {}
@@ -166,7 +170,7 @@ def _results(jobs: List[Job], data: Path, work: Path) -> Dict[str, float]:
             out[f"tracking/{run}/{lidars}/under_5cm_pct"] = t["under_5cm_pct"]
         else:
             lidars = rest[0]
-            folder = cache / "challenge" / f"{lidars}_service_lost_filter"
+            folder = cache / "challenge" / f"{lidars}_service_lost_filter{suffix}"
             s = score_submission(folder, data)
             out[f"challenge/{run}/{lidars}/score"] = s["sequences"][run]["score"]
             challenge.setdefault(lidars, []).append(folder / run)
@@ -205,6 +209,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--update", action="store_true", help="store these results as the baselines"
     )
     ap.add_argument("--keep", action="store_true", help="keep the work folder")
+    ap.add_argument(
+        "--slam",
+        nargs="+",
+        default=[],
+        metavar="KEY=VALUE",
+        help="SLAM settings for the localization runs (see tools/eval_vision.py)",
+    )
     args = ap.parse_args(argv)
     data = args.data.expanduser().resolve()
     missing = [
@@ -223,7 +234,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     work = Path(tempfile.mkdtemp(prefix="nav-regress-"))
-    jobs = _jobs(args.full)
+    jobs = _jobs(args.full, args.slam)
     t0 = time.monotonic()
     print(f"{len(jobs)} runs, {args.jobs} at a time ...", flush=True)
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
@@ -234,7 +245,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if failed:
         print(f"{len(failed)} runs failed; logs in {work}")
         return 2
-    now = _results(jobs, data, work)
+    from tools.eval_vision import _slam_settings
+
+    suffix = "".join(f"_{k}-{v}" for k, v in sorted(_slam_settings(args.slam).items()))
+    now = _results(jobs, data, work, suffix)
     commit = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"],
         cwd=ROOT,
@@ -255,7 +269,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(
         f"\n{time.monotonic() - t0:.0f} s; baselines from {baselines.get('commit', 'nowhere yet')}"
     )
-    if args.update:
+    if args.update and args.slam:
+        print("not storing baselines from runs with --slam settings")
+    elif args.update:
         baselines = {
             "commit": commit,
             "date": time.strftime("%Y-%m-%d"),
