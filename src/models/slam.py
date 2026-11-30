@@ -684,6 +684,7 @@ class SlamService(SLAM):
                 engine.odometry_chain(),
                 engine.latest_scan(),
                 engine.get_pose(),
+                engine.pose_reach_m(),
             )
             new = min(filt.log_count - logged, len(filt.log))
             for line in list(filt.log)[len(filt.log) - new :] if new > 0 else []:

@@ -799,3 +799,227 @@ def refine_pose(
     if best_score < prior_score + need:
         return None, best_score, prior_score, rival_score
     return best_pose, best_score, prior_score, rival_score
+
+
+# -- fine fit ---------------------------------------------------------------
+# ``refine_pose`` counts a return as on a wall anywhere within
+# ``_INFLATE_CELLS`` of one and steps 5 cm and 2 degrees, so every pose within
+# a few centimeters of the truth scores the same. The fine fit closes that
+# last stretch: Gauss-Newton steps on each return's distance to the nearest
+# wall, read with bilinear interpolation from a distance field. Returns
+# farther than ``FINE_INLIER_M`` from every wall (a chair moved since the map
+# was made, a person) are left out, so they cannot pull the pose.
+FINE_INLIER_M = 0.15
+FINE_MAX_SHIFT_M = 0.10
+FINE_MAX_TURN_RAD = math.radians(3.0)
+FINE_MIN_INLIERS = 40
+FINE_MIN_INLIER_SHARE = 0.25
+# The start pose is a soft prior, so a direction the walls do not fix (along
+# a bare corridor) stays where odometry put it.
+FINE_PRIOR_M = 0.05
+FINE_PRIOR_RAD = math.radians(2.0)
+FINE_NOISE_M = 0.03
+FINE_ITERATIONS = 8
+
+
+FINE_FIELD_REACH_M = 0.4
+
+
+def wall_field(
+    occ_map: OccupancyMap, reach_m: float = FINE_FIELD_REACH_M
+) -> np.ndarray:
+    """Signed distance in meters from each cell center to the walls' surface.
+
+    The surface is the centers of the wall cells that border free space: a
+    map marks the cell a beam ended in, so the wall it hit lies anywhere in
+    that cell, on average at its center. Free cells read their distance to
+    the nearest wall cell's center; wall cells read minus how much deeper
+    than that first layer they lie, so a pose cannot slide into a thick wall
+    for free (the distance to the nearest wall cell is zero all through one)
+    and a wall's far side, next to unknown space, does not attract returns.
+    Capped at ``reach_m`` either way; unknown cells are NaN.
+    """
+    grid = np.asarray(occ_map.grid)
+    walls = grid >= 50
+    free = (grid >= 0) & ~walls
+    res = float(occ_map.resolution)
+    reach = int(math.ceil(reach_m / res))
+    h, w = walls.shape
+    cap = float(reach_m) + res
+    to_wall = np.full(walls.shape, cap, dtype=np.float32)
+    to_free = np.full(walls.shape, cap, dtype=np.float32)
+    to_wall[walls] = 0.0
+    for dy in range(-reach, reach + 1):
+        for dx in range(-reach, reach + 1):
+            d = math.hypot(dx, dy) * res
+            if d == 0.0 or d > cap:
+                continue
+            src = (
+                slice(max(0, -dy), h - max(0, dy)),
+                slice(max(0, -dx), w - max(0, dx)),
+            )
+            dst = (
+                slice(max(0, dy), h - max(0, -dy)),
+                slice(max(0, dx), w - max(0, -dx)),
+            )
+            np.minimum(to_wall[dst], np.where(walls[src], d, cap), out=to_wall[dst])
+            np.minimum(to_free[dst], np.where(free[src], d, cap), out=to_free[dst])
+    unknown = ~walls & ~free
+    # Unknown space right behind a wall is more wall: a thin outer wall with
+    # nothing mapped beyond it is the common case, and leaving that space
+    # out dropped the returns sitting on the wall itself (a thin-walled room
+    # kept a third of a perfect scan). It reads deeper than the wall's
+    # surface, so it pulls returns back out and makes no second surface.
+    behind_wall = unknown & (to_wall <= 2.0 * res)
+    field = np.where(walls | behind_wall, -(to_free - res), to_wall)
+    field = np.clip(field, -float(reach_m), float(reach_m)).astype(np.float32)
+    # Other unknown space says nothing: a return read next to it is left out,
+    # so the edge of what was mapped pulls nothing.
+    field[unknown & ~behind_wall] = np.nan
+    return field
+
+
+@dataclass(frozen=True)
+class FineFit:
+    pose: conv.Pose2D
+    inliers: int
+    points: int
+    cost: float
+    start_cost: float
+
+
+def _field_at(
+    occ_map: OccupancyMap, field: np.ndarray, wx: np.ndarray, wy: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``field`` at world points, and its x and y slopes.
+
+    Bilinear between cell centers. Points off the grid or next to a NaN cell
+    read ``inf``.
+    """
+    res = float(occ_map.resolution)
+    u = (wx - occ_map.origin_x) / res - 0.5
+    v = (wy - occ_map.origin_y) / res - 0.5
+    c0 = np.floor(u).astype(np.int64)
+    r0 = np.floor(v).astype(np.int64)
+    fu = u - c0
+    fv = v - r0
+    h, w = field.shape
+    ok = (c0 >= 0) & (r0 >= 0) & (c0 < w - 1) & (r0 < h - 1)
+    c0 = np.clip(c0, 0, w - 2)
+    r0 = np.clip(r0, 0, h - 2)
+    f00 = field[r0, c0]
+    f01 = field[r0, c0 + 1]
+    f10 = field[r0 + 1, c0]
+    f11 = field[r0 + 1, c0 + 1]
+    d = (1 - fu) * (1 - fv) * f00 + fu * (1 - fv) * f01
+    d += (1 - fu) * fv * f10 + fu * fv * f11
+    gx = ((1 - fv) * (f01 - f00) + fv * (f11 - f10)) / res
+    gy = ((1 - fu) * (f10 - f00) + fu * (f11 - f01)) / res
+    return np.where(ok & np.isfinite(d), d, np.inf), gx, gy
+
+
+def _fine_cost(
+    occ_map: OccupancyMap,
+    field: np.ndarray,
+    scan_xy: np.ndarray,
+    pose: Tuple[float, float, float],
+    inlier_m: float,
+) -> Tuple[float, int]:
+    """Mean squared wall distance, capped at ``inlier_m``, and the inlier count."""
+    x, y, th = pose
+    c, s = math.cos(th), math.sin(th)
+    wx = x + c * scan_xy[:, 0] - s * scan_xy[:, 1]
+    wy = y + s * scan_xy[:, 0] + c * scan_xy[:, 1]
+    d, _gx, _gy = _field_at(occ_map, field, wx, wy)
+    # A return off the grid or next to unknown space sits on no wall: it
+    # costs the cap, like any other miss. Left out instead, a pose that
+    # pushes returns through a wall into the unknown behind it cost less.
+    d = np.abs(d)
+    if d.size == 0:
+        return float("inf"), 0
+    return float(np.mean(np.minimum(d, inlier_m) ** 2)), int(np.sum(d < inlier_m))
+
+
+def fine_cost(
+    occ_map: OccupancyMap,
+    field: np.ndarray,
+    scan: conv.LaserScan2D,
+    pose: conv.Pose2D,
+    *,
+    inlier_m: float = FINE_INLIER_M,
+) -> Tuple[float, int]:
+    """Capped mean squared wall distance of ``scan`` at ``pose``, and its inlier count."""
+    scan_xy = scan_endpoints_base_link(scan)
+    if scan_xy.shape[0] == 0:
+        return float("inf"), 0
+    return _fine_cost(occ_map, field, scan_xy, (pose.x, pose.y, pose.theta), inlier_m)
+
+
+def fine_fit(
+    occ_map: OccupancyMap,
+    field: np.ndarray,
+    scan: conv.LaserScan2D,
+    start: conv.Pose2D,
+    *,
+    inlier_m: float = FINE_INLIER_M,
+    iterations: int = FINE_ITERATIONS,
+    max_shift_m: float = FINE_MAX_SHIFT_M,
+    max_turn_rad: float = FINE_MAX_TURN_RAD,
+) -> Optional[FineFit]:
+    """``start`` moved by at most a few centimeters to sit the scan on the walls.
+
+    ``field`` is :func:`wall_field` of ``occ_map``. ``None`` when too few returns are near a
+    wall, the fit does not lower the capped cost, or it wants to move farther
+    than a polish should (the correlative search's job).
+    """
+    scan_xy = scan_endpoints_base_link(scan)
+    n = int(scan_xy.shape[0])
+    if n < FINE_MIN_INLIERS:
+        return None
+    px, py = scan_xy[:, 0], scan_xy[:, 1]
+    x0 = np.array([start.x, start.y, start.theta], dtype=np.float64)
+    prior = np.diag(
+        [1.0 / FINE_PRIOR_M**2, 1.0 / FINE_PRIOR_M**2, 1.0 / FINE_PRIOR_RAD**2]
+    )
+    state = x0.copy()
+    inv_noise = 1.0 / FINE_NOISE_M**2
+    need = max(FINE_MIN_INLIERS, int(FINE_MIN_INLIER_SHARE * n))
+    for _ in range(int(iterations)):
+        c, s = math.cos(state[2]), math.sin(state[2])
+        rx = c * px - s * py
+        ry = s * px + c * py
+        d, gx, gy = _field_at(occ_map, field, state[0] + rx, state[1] + ry)
+        keep = np.abs(d) < inlier_m
+        if int(keep.sum()) < need:
+            return None
+        jac = np.column_stack(
+            [gx[keep], gy[keep], gx[keep] * -ry[keep] + gy[keep] * rx[keep]]
+        )
+        off = state - x0
+        off[2] = conv.normalize_angle(off[2])
+        hess = inv_noise * (jac.T @ jac) + prior
+        grad = inv_noise * (jac.T @ d[keep]) + prior @ off
+        try:
+            step = -np.linalg.solve(hess, grad)
+        except np.linalg.LinAlgError:
+            return None
+        state += step
+        if abs(step[0]) < 1e-4 and abs(step[1]) < 1e-4 and abs(step[2]) < 1e-4:
+            break
+    shift = math.hypot(state[0] - x0[0], state[1] - x0[1])
+    turn = abs(conv.normalize_angle(state[2] - x0[2]))
+    if shift > max_shift_m or turn > max_turn_rad:
+        return None
+    start_cost, _ = _fine_cost(occ_map, field, scan_xy, tuple(x0), inlier_m)
+    cost, inliers = _fine_cost(occ_map, field, scan_xy, tuple(state), inlier_m)
+    if not cost < start_cost or inliers < need:
+        return None
+    return FineFit(
+        pose=conv.Pose2D(
+            float(state[0]), float(state[1]), conv.normalize_angle(float(state[2]))
+        ),
+        inliers=inliers,
+        points=n,
+        cost=cost,
+        start_cost=start_cost,
+    )

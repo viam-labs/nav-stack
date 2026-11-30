@@ -966,6 +966,16 @@ class SlamConfig:
     # background when the scans stop fitting (slam_builtin/lost_filter.py).
     lost_filter: bool = True
     lost_filter_rate_hz: float = 10.0
+    # Localizing mode: track by a local fit of each scan to the walls from the
+    # pose odometry predicts; the grid search only proposes, and corrections
+    # stay within how far odometry can have drifted (slam_builtin/engine.py,
+    # scan_match.fine_fit). Off: the grid search's best score places the pose.
+    fine_match: bool = True
+    # With ``fine_match``: learn the scans' delay and the wheel odometry's
+    # scale from the fits while localizing, use them once two full turns'
+    # worth of good fits agree, and keep them in ``maps_dir`` for the next
+    # start (slam_builtin/calibration.py).
+    sensor_calibration: bool = True
     # Periodic localization drift watchdog (localizing mode only). Runs a cheap
     # local scan-match on an interval and re-localizes when pose has drifted.
     periodic_relocalize: bool = True

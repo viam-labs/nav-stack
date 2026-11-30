@@ -42,6 +42,7 @@ from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 
+from src import runtime
 from src.config import MODE_LOCALIZING
 from src.geom import conversions as conv
 from src.nav.localize.global_localize import OccupancyMap
@@ -343,11 +344,15 @@ def track(
     global_start: bool = False,
     lost_filter: bool = False,
     camera: Optional[CameraCheck] = None,
+    driving: bool = False,
 ) -> TrackingRun:
     """Localize through ``seq`` in ``ref`` from ``start`` (default: the true first pose).
 
     With ``service`` the robot's SLAM service runs around the engine, and
-    ``start`` is the pose it restarts from (its saved last pose). ``camera``
+    ``start`` is the pose it restarts from (its saved last pose). ``driving``
+    has a navigation goal in flight from ``DRIVING_AFTER_S`` in, as on a
+    robot sent somewhere once localized; its commanded speed is the
+    recording's, so a stop reads as a stop. ``camera``
     lets the lost filter ask the camera before it moves the tracker.
     """
     t_wall = time.perf_counter()
@@ -392,6 +397,8 @@ def track(
             logger=lambda _msg: None,
             rate_hz=tick_hz,  # type: ignore[arg-type]
         )
+        # A replay is the same every time: the wall field is built in line.
+        engine._FINE_FIELD_INLINE = True
         if service:
             # A robot restarting: its last pose is saved with the map, unless
             # it has to find itself from nothing.
@@ -419,6 +426,11 @@ def track(
                 engine.set_pose(start)
         period = 1.0 / float(tick_hz)
         stamp = t0
+        nav = (
+            _ReplayNavigation(sensors, clock, t0 + DRIVING_AFTER_S) if driving else None
+        )
+        if nav is not None:
+            runtime.register_nav_host(_REPLAY_NAV, nav)
         while stamp <= t1:
             clock.now = clock.of(stamp)
             engine._tick()  # noqa: SLF001
@@ -443,6 +455,8 @@ def track(
             filt = driver.svc._lost_filter  # noqa: SLF001
             lost = filt.status() if filt is not None else None
             driver.close()
+        if nav is not None:
+            runtime.unregister_nav_host(_REPLAY_NAV)
     return TrackingRun(
         start=start,
         stamps=np.array([r[0] for r in rows]),
@@ -454,6 +468,32 @@ def track(
         service_log=(list(driver.log.lines) if driver is not None else []),
         lost_filter=lost,
     )
+
+
+DRIVING_AFTER_S = 10.0
+_REPLAY_NAV = "replay-navigation"
+
+
+class _ReplayNavigation:
+    """A navigation host with a goal in flight, driving at the recording's speed."""
+
+    def __init__(self, sensors, clock, from_stamp: float) -> None:
+        self._sensors, self._clock, self._from = sensors, clock, float(from_stamp)
+
+    def nav_status(self) -> dict:
+        if self._clock.stamp(self._clock.now) < self._from:
+            return {"active": False}
+        odom = self._sensors.get_odom()
+        vx = float(odom.vx) if odom is not None else 0.0
+        vy = float(odom.vy) if odom is not None else 0.0
+        w = float(odom.vtheta) if odom is not None else 0.0
+        return {
+            "active": True,
+            "cmd_vx_mps": vx,
+            "cmd_vy_mps": vy,
+            "cmd_vtheta_rad_s": w,
+            "number_of_recoveries": 0,
+        }
 
 
 def perturbed_starts(
@@ -490,12 +530,15 @@ def evaluate_tracking(
     service: bool = False,
     localizer: Optional[str] = None,
     lost_filter: bool = False,
+    config: Optional[dict] = None,
+    driving: bool = False,
     log=print,
 ) -> dict:
     """One run from the true first pose, then ``starts`` from drawn poses.
 
     ``localizer``: ``engine``, ``service`` (same as ``service=True``) or
-    ``emcl2`` (the particle filter in ``emcl``, seeded per start).
+    ``emcl2`` (the particle filter in ``emcl``, seeded per start). ``config``
+    adds SLAM settings for the engine and the service.
     """
     who = localizer or ("service" if service else "engine")
 
@@ -510,6 +553,8 @@ def evaluate_tracking(
             service=who == "service",
             # The lost filter is part of the SLAM service.
             lost_filter=lost_filter and who == "service",
+            config=config,
+            driving=driving,
         )
 
     first = seq.gt_pose(_span(seq)[0])
