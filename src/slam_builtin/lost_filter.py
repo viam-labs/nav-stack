@@ -420,6 +420,11 @@ class LostFilter:
     # The searched place replaces the tracker's only when it explains the
     # recent scans this much better, on average.
     SWITCH_MARGIN = 0.1
+    # ... and never while the tracker still explains them this well itself. A
+    # room whose furniture moved can look more like another place on the old
+    # map than like itself: a check that settled there moved a tracker 3 cm
+    # from the truth, fitting at 0.68, 11.7 m away to a place fitting at 0.87.
+    KEEP_TRACKER_FIT = 0.45
     SAME_PLACE_M = 1.0
     SAME_PLACE_DEG = 20.0
     HISTORY_S = 10.0
@@ -606,6 +611,16 @@ class LostFilter:
             return None
         new_fit = self._recent_fit(found, o)
         old_fit = self._recent_fit(tracker, o)
+        if old_fit >= self.KEEP_TRACKER_FIT:
+            self.phase = WATCHING
+            self._quiet_until = now + self.CHECK_COOLDOWN_S
+            self._note(
+                now,
+                f"background check found ({found.x:.2f}, {found.y:.2f}), {apart:.1f} m "
+                f"away, fitting {new_fit:.2f}, but the tracker fits the recent scans "
+                f"({old_fit:.2f}); tracker kept",
+            )
+            return None
         if new_fit >= old_fit + self.SWITCH_MARGIN:
             if self._camera_holds(now, found, "move"):
                 return None  # keep checking; the search may settle elsewhere

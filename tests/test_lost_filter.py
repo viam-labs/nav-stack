@@ -191,3 +191,37 @@ def test_distance_field_is_exact_near_walls_and_capped_beyond():
     r0 = int((0.0 - occ.origin_y) / RES)
     c0 = int((0.0 - occ.origin_x) / RES)
     assert float(field[r0, c0]) == 2.0  # the middle is far from every wall
+
+
+def _checking_with_a_better_place(filt: LostFilter, t: float, elsewhere: conv.Pose2D):
+    """A background check that settles at ``elsewhere``, which fits the recent scans at 0.95."""
+    real_fit = filt._recent_fit  # noqa: SLF001
+    filt._recent_fit = lambda pose, o: 0.95 if pose is elsewhere else real_fit(pose, o)  # noqa: SLF001
+    filt._settled = lambda scan, o, moved: elsewhere  # noqa: SLF001
+    filt.phase = CHECKING
+    filt._check_started = t  # noqa: SLF001
+
+
+def test_a_check_does_not_move_a_tracker_that_still_fits():
+    # A room whose furniture moved can look more like another place on the
+    # old map than like itself. A tracker that explains the recent scans is
+    # kept, however well that other place fits.
+    filt = _filter(FEATURES, has_pose=True)
+    _h, (t, odom, truth) = _drive(filt, FEATURES, seconds=6.0, tracker_after=START)
+    elsewhere = conv.Pose2D(4.0, -1.0, 0.0)
+    _checking_with_a_better_place(filt, t, elsewhere)
+    out = filt.step(t + 0.1, odom, _scan(truth, FEATURES), truth)
+    assert out is None
+    assert filt.phase == WATCHING
+    assert any("tracker fits the recent scans" in line for line in filt.log)
+
+
+def test_a_check_still_moves_a_tracker_that_does_not_fit():
+    filt = _filter(FEATURES, has_pose=True)
+    _h, (t, odom, truth) = _drive(filt, FEATURES, seconds=6.0, tracker_after=START)
+    elsewhere = conv.Pose2D(truth.x, truth.y, truth.theta)
+    wrong = conv.Pose2D(truth.x + 2.0, truth.y - 1.0, truth.theta + 1.0)
+    _checking_with_a_better_place(filt, t, elsewhere)
+    out = filt.step(t + 0.1, odom, _scan(truth, FEATURES), wrong)
+    assert out is not None and out.pose is elsewhere
+    assert any("moved the tracker" in line for line in filt.log)
