@@ -63,7 +63,6 @@ from ..slam_builtin import BuiltinSlamEngine, BuiltinSlamHost
 from ..slam_builtin.io_sensors import BuiltinSensors
 from ..slam_builtin.localize_supervisor import LocalizeSupervisor
 from ..slam_builtin.lost_filter import (
-    WATCHING,
     CameraJudge,
     LostFilter,
     ParticleParams,
@@ -693,11 +692,6 @@ class SlamService(SLAM):
             logged = filt.log_count
             if handover is not None:
                 mgr.set_initial_pose(handover.pose)
-            # Changes are learned only while the filter is not searching: a
-            # pose it doubts must not be written into the matcher's map.
-            allow = getattr(engine, "set_learning_allowed", None)
-            if callable(allow):
-                allow(filt.phase == WATCHING)
 
     async def _run_periodic_relocalize(self, *, interval_s: float) -> None:
         """Background drift watchdog: periodically re-localize when pose drifts.

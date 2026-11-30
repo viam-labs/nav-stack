@@ -823,8 +823,6 @@ FINE_ITERATIONS = 8
 
 
 FINE_FIELD_REACH_M = 0.4
-FINE_SIGNED = True
-FINE_UNKNOWN = "skip"
 
 
 def wall_field(
@@ -866,15 +864,11 @@ def wall_field(
             )
             np.minimum(to_wall[dst], np.where(walls[src], d, cap), out=to_wall[dst])
             np.minimum(to_free[dst], np.where(free[src], d, cap), out=to_free[dst])
-    inside = -(to_free - res) if FINE_SIGNED else np.zeros_like(to_free)
-    field = np.where(walls, inside, to_wall)
+    field = np.where(walls, -(to_free - res), to_wall)
     field = np.clip(field, -float(reach_m), float(reach_m)).astype(np.float32)
     # Unknown space says nothing: a return read next to it is left out, so a
     # wall's far side or the edge of what was mapped pulls nothing.
-    if FINE_UNKNOWN == "skip":
-        field[~walls & ~free] = np.nan
-    elif FINE_UNKNOWN == "deep":
-        field[~walls & ~free] = -float(reach_m)
+    field[~walls & ~free] = np.nan
     return field
 
 
