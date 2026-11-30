@@ -131,3 +131,14 @@ def test_on_a_robot_the_wall_field_is_built_beside_the_update_loop(tmp_path):
         time.sleep(0.01)
     pose, *_rest = engine._fine_polish(occ, found, predicted)  # noqa: SLF001
     assert _off(pose, TRUTH) < 0.01
+
+
+def test_a_placed_pose_gives_no_reach_until_the_map_confirms_it(tmp_path):
+    # A lost-filter hand-over can be to the wrong place; nothing may be held
+    # to it until good fits confirm it.
+    engine = _engine(tmp_path, fine_match=True)
+    engine.set_pose(conv.Pose2D(5.0, 2.0, 1.0))
+    assert engine.pose_reach_m() is None
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(conv.Pose2D(5.0, 2.0, 1.0), seed=False)  # noqa: SLF001
+    assert engine.pose_reach_m() is not None

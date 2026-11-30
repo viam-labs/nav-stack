@@ -166,6 +166,8 @@ class BuiltinSlamEngine:
         # with, and how many good fits in a row have been seen.
         self._ref_T: Optional[conv.Pose2D] = None
         self._ref_at = 0.0
+        # Whether the map confirmed the reference (good fits), or it was placed.
+        self._ref_confirmed = False
         self._ref_path = 0.0
         self._ref_turn = 0.0
         self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
@@ -4022,9 +4024,11 @@ class BuiltinSlamEngine:
         if seed:
             self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
             self._anchor_streak = 0
+            self._ref_confirmed = False
         else:
             self._ref_r0 = (self._DRIFT_ANCHOR_M, self._DRIFT_ANCHOR_RAD)
             self._drift_stats["anchors"] += 1
+            self._ref_confirmed = True
 
     def _drift_radius(self) -> tuple:
         r_xy, r_yaw = self._ref_r0
@@ -4049,6 +4053,43 @@ class BuiltinSlamEngine:
     _VET_WIDE_SHIFT_M = 0.6
     _VET_WIDE_TURN_RAD = math.radians(10.0)
 
+    def _wide_then_fine(
+        self,
+        occ_map: OccupancyMap,
+        field: np.ndarray,
+        scan: conv.LaserScan2D,
+        start: conv.Pose2D,
+    ) -> Optional["scan_match.FineFit"]:
+        """The fit from ``start`` reaching up to 60 cm and 10 degrees, then polished."""
+        wide = scan_match.fine_fit(
+            occ_map,
+            field,
+            scan,
+            start,
+            inlier_m=self._VET_WIDE_INLIER_M,
+            iterations=2 * scan_match.FINE_ITERATIONS,
+            max_shift_m=self._VET_WIDE_SHIFT_M,
+            max_turn_rad=self._VET_WIDE_TURN_RAD,
+        )
+        begin = wide.pose if wide is not None else start
+        fine = scan_match.fine_fit(occ_map, field, scan, begin)
+        if fine is not None:
+            return fine
+        if wide is None:
+            return None
+        # The wide stage moved it and the polish had nothing to add.
+        cost, inliers = scan_match.fine_cost(occ_map, field, scan, begin)
+        start_cost, _ = scan_match.fine_cost(occ_map, field, scan, start)
+        if not cost < start_cost:
+            return None
+        return scan_match.FineFit(
+            pose=begin,
+            inliers=inliers,
+            points=wide.points,
+            cost=cost,
+            start_cost=start_cost,
+        )
+
     def vet_correction(self, candidate: conv.Pose2D) -> Optional[bool]:
         """Whether the newest scan sits clearly better at ``candidate`` than at the pose.
 
@@ -4072,21 +4113,10 @@ class BuiltinSlamEngine:
         def closed(p: conv.Pose2D) -> tuple:
             # Wide first: a pose that drifted past the polish range would
             # otherwise lose to any candidate the polish can close.
-            wide = scan_match.fine_fit(
-                occ_map,
-                field,
-                scan,
-                p,
-                inlier_m=self._VET_WIDE_INLIER_M,
-                iterations=2 * scan_match.FINE_ITERATIONS,
-                max_shift_m=self._VET_WIDE_SHIFT_M,
-                max_turn_rad=self._VET_WIDE_TURN_RAD,
-            )
-            start = wide.pose if wide is not None else p
-            fit = scan_match.fine_fit(occ_map, field, scan, start)
+            fit = self._wide_then_fine(occ_map, field, scan, p)
             if fit is not None:
                 return fit.cost, fit.inliers
-            return scan_match.fine_cost(occ_map, field, scan, start)
+            return scan_match.fine_cost(occ_map, field, scan, p)
 
         here_cost, here_inliers = closed(pose)
         there_cost, there_inliers = closed(candidate)
@@ -4102,7 +4132,11 @@ class BuiltinSlamEngine:
         the reference), plus an allowance for the time since the reference.
         """
         with self._lock:
-            if not self._drift_budget_on():
+            if not self._drift_budget_on() or not self._ref_confirmed:
+                # A placed pose (initial pose, relocalize, a lost-filter
+                # hand-over) can itself be wrong: until the map confirms it,
+                # nothing may be held to it. On LILocBench a hand-over to the
+                # wrong place was then kept there by the reach.
                 return None
             r_xy, _r_yaw = self._drift_radius()
             waited = max(0.0, time.monotonic() - self._ref_at)
