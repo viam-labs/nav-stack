@@ -65,7 +65,7 @@ def test_odometry_is_scaled_by_what_was_learned(tmp_path):
 
 
 def test_without_fine_match_odometry_and_scan_times_are_untouched(tmp_path):
-    engine, sensors = _engine(tmp_path)
+    engine, sensors = _engine(tmp_path, fine_match=False)
     engine._cal = LEARNED  # noqa: SLF001
     before = conv.Pose2D(0.0, 0.0, 0.0)
     raw = conv.Pose2D(0.5, 0.0, 0.2)

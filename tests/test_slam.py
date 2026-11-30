@@ -1717,6 +1717,8 @@ def test_periodic_relocalize_bypasses_startup_when_tick_match_bad():
     slam._startup_global_localize_task = pending
     slam._startup_localize_started_at = time.monotonic()
     slam._engine = MagicMock()
+    # Parked: with fine_match the 1 m window needs a base standing still.
+    slam._base_is_stopped = MagicMock(return_value=True)
     slam._engine.diagnostics.return_value = {"last_match_score": -0.3}
     slam._global_localize = AsyncMock(
         return_value={
@@ -1792,6 +1794,8 @@ def test_periodic_relocalize_confirms_a_parked_local_jump():
     """A parked local correction applies once a second check agrees."""
     slam = _relocalize_slam(periodic_relocalize_min_shift_m=0.2)
     slam._engine = MagicMock()
+    # Parked: with fine_match the 1 m window needs a base standing still.
+    slam._base_is_stopped = MagicMock(return_value=True)
     slam._engine.diagnostics.return_value = {"last_match_score": -0.07}
     match = {
         "status": "matched",
@@ -1814,6 +1818,8 @@ def test_periodic_relocalize_confirms_a_parked_local_jump():
 def test_periodic_relocalize_does_not_fast_confirm_an_along_hall_slide():
     slam = _relocalize_slam(periodic_relocalize_min_shift_m=0.2)
     slam._engine = MagicMock()
+    # Parked: with fine_match the 1 m window needs a base standing still.
+    slam._base_is_stopped = MagicMock(return_value=True)
     slam._engine.diagnostics.return_value = {"last_match_score": -0.07}
     slam._global_localize = AsyncMock(
         return_value={
@@ -1899,6 +1905,8 @@ def test_periodic_relocalize_parked_applies_button_style_local_match():
     """A parked hallway slip the button would take is applied without a full-map search."""
     slam = _relocalize_slam(periodic_relocalize_min_shift_m=0.2)
     slam._engine = MagicMock()
+    # Parked: with fine_match the 1 m window needs a base standing still.
+    slam._base_is_stopped = MagicMock(return_value=True)
     slam._engine.diagnostics.return_value = {"last_match_score": 0.12}
 
     async def _localize(command):

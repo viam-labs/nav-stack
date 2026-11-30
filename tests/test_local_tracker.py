@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 from src.config import SlamConfig
 from src.geom import conversions as conv
@@ -34,6 +35,7 @@ def _engine(tmp_path, **extra) -> BuiltinSlamEngine:
     )
     engine = BuiltinSlamEngine(cfg, _Sensors(), MapStore(str(tmp_path)), rate_hz=5.0)  # type: ignore[arg-type]
     engine._mode = MODE_LOCALIZING  # noqa: SLF001
+    engine._FINE_FIELD_INLINE = True  # noqa: SLF001
     return engine
 
 
@@ -89,7 +91,7 @@ def test_a_placed_pose_restarts_the_budget_with_room_to_settle(tmp_path):
 
 
 def test_the_lost_filter_is_told_how_far_the_robot_can_be(tmp_path):
-    off = _engine(tmp_path)
+    off = _engine(tmp_path, fine_match=False)
     off.set_pose(conv.Pose2D(0.0, 0.0, 0.0))
     assert off.pose_reach_m() is None
     on = _engine(tmp_path, fine_match=True)
@@ -108,7 +110,24 @@ def test_a_large_correction_is_confirmed_along_odometry(tmp_path):
     # the second one should be.
     carried = engine._pending_carried(conv.Pose2D(2.0, 0.5, 0.0))  # noqa: SLF001
     assert abs(carried.x - 2.4) < 1e-9 and abs(carried.y - 0.5) < 1e-9
-    off = _engine(tmp_path)
+    off = _engine(tmp_path, fine_match=False)
     off._pending_match = first  # noqa: SLF001
     off._pending_from = conv.Pose2D(1.6, 0.5, 0.0)  # noqa: SLF001
     assert off._pending_carried(conv.Pose2D(2.0, 0.5, 0.0)) == first  # noqa: SLF001
+
+
+def test_on_a_robot_the_wall_field_is_built_beside_the_update_loop(tmp_path):
+    engine = _engine(tmp_path, fine_match=True)
+    engine._FINE_FIELD_INLINE = False  # noqa: SLF001
+    occ = _occupancy(ROOM, FURNITURE)
+    scan = _scan(TRUTH, ROOM, FURNITURE)
+    predicted = conv.Pose2D(TRUTH.x + 0.03, TRUTH.y, TRUTH.theta)
+    found = (None, 0.5, 0.4, -1.0, scan)
+    # Not ready yet: this match goes on without the fit.
+    assert engine._fine_polish(occ, found, predicted) is found  # noqa: SLF001
+    for _ in range(200):
+        if engine._fine_field_map is occ:  # noqa: SLF001
+            break
+        time.sleep(0.01)
+    pose, *_rest = engine._fine_polish(occ, found, predicted)  # noqa: SLF001
+    assert _off(pose, TRUTH) < 0.01

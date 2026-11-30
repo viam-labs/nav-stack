@@ -333,6 +333,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="tracking only: " + "; ".join(f"{k} = {v}" for k, v in LOCALIZERS.items()),
     )
     ap.add_argument(
+        "--driving",
+        action="store_true",
+        help="tracking only: a navigation goal is in flight from 10 s in, as on "
+        "a robot sent somewhere (the engine and service gate corrections "
+        "differently while navigating)",
+    )
+    ap.add_argument(
         "--slam",
         nargs="+",
         default=[],
@@ -391,6 +398,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         localizer=who,
                         lost_filter=args.lost_filter,
                         config=args.slam_config,
+                        driving=args.driving,
                     )
             _print_tracking(name, report[name])
         out = cache / "results_tracking.json"

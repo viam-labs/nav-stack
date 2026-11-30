@@ -864,11 +864,18 @@ def wall_field(
             )
             np.minimum(to_wall[dst], np.where(walls[src], d, cap), out=to_wall[dst])
             np.minimum(to_free[dst], np.where(free[src], d, cap), out=to_free[dst])
-    field = np.where(walls, -(to_free - res), to_wall)
+    unknown = ~walls & ~free
+    # Unknown space right behind a wall is more wall: a thin outer wall with
+    # nothing mapped beyond it is the common case, and leaving that space
+    # out dropped the returns sitting on the wall itself (a thin-walled room
+    # kept a third of a perfect scan). It reads deeper than the wall's
+    # surface, so it pulls returns back out and makes no second surface.
+    behind_wall = unknown & (to_wall <= 2.0 * res)
+    field = np.where(walls | behind_wall, -(to_free - res), to_wall)
     field = np.clip(field, -float(reach_m), float(reach_m)).astype(np.float32)
-    # Unknown space says nothing: a return read next to it is left out, so a
-    # wall's far side or the edge of what was mapped pulls nothing.
-    field[~walls & ~free] = np.nan
+    # Other unknown space says nothing: a return read next to it is left out,
+    # so the edge of what was mapped pulls nothing.
+    field[unknown & ~behind_wall] = np.nan
     return field
 
 
@@ -924,7 +931,10 @@ def _fine_cost(
     wx = x + c * scan_xy[:, 0] - s * scan_xy[:, 1]
     wy = y + s * scan_xy[:, 0] + c * scan_xy[:, 1]
     d, _gx, _gy = _field_at(occ_map, field, wx, wy)
-    d = np.abs(d[np.isfinite(d)])
+    # A return off the grid or next to unknown space sits on no wall: it
+    # costs the cap, like any other miss. Left out instead, a pose that
+    # pushes returns through a wall into the unknown behind it cost less.
+    d = np.abs(d)
     if d.size == 0:
         return float("inf"), 0
     return float(np.mean(np.minimum(d, inlier_m) ** 2)), int(np.sum(d < inlier_m))
@@ -953,6 +963,8 @@ def fine_fit(
     *,
     inlier_m: float = FINE_INLIER_M,
     iterations: int = FINE_ITERATIONS,
+    max_shift_m: float = FINE_MAX_SHIFT_M,
+    max_turn_rad: float = FINE_MAX_TURN_RAD,
 ) -> Optional[FineFit]:
     """``start`` moved by at most a few centimeters to sit the scan on the walls.
 
@@ -996,7 +1008,7 @@ def fine_fit(
             break
     shift = math.hypot(state[0] - x0[0], state[1] - x0[1])
     turn = abs(conv.normalize_angle(state[2] - x0[2]))
-    if shift > FINE_MAX_SHIFT_M or turn > FINE_MAX_TURN_RAD:
+    if shift > max_shift_m or turn > max_turn_rad:
         return None
     start_cost, _ = _fine_cost(occ_map, field, scan_xy, tuple(x0), inlier_m)
     cost, inliers = _fine_cost(occ_map, field, scan_xy, tuple(state), inlier_m)

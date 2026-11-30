@@ -134,6 +134,7 @@ class BuiltinSlamEngine:
         # was built from, and counters.
         self._fine_field: Optional[np.ndarray] = None
         self._fine_field_map: Optional[OccupancyMap] = None
+        self._fine_field_building: Optional[OccupancyMap] = None
         self._fine_stats = {
             "calls": 0,
             "applied": 0,
@@ -4043,6 +4044,57 @@ class BuiltinSlamEngine:
     # the reach given to the lost filter also grows with time.
     _DRIFT_REACH_PER_S = 0.05
 
+    # How far the fit may carry each pose when judging a correction.
+    _VET_WIDE_INLIER_M = 0.35
+    _VET_WIDE_SHIFT_M = 0.6
+    _VET_WIDE_TURN_RAD = math.radians(10.0)
+
+    def vet_correction(self, candidate: conv.Pose2D) -> Optional[bool]:
+        """Whether the newest scan sits clearly better at ``candidate`` than at the pose.
+
+        Both poses are closed by the fit first, and the candidate must lower
+        the capped cost below ``_FINE_VET_RATIO`` of the pose's, the same
+        test a grid proposal passes. ``None`` when this cannot be judged
+        (fine_match off, no scan or field yet): the caller decides as before.
+        """
+        if not self._fine_match_on():
+            return None
+        scan = self._last_scan_obj
+        if scan is None:
+            return None
+        occ_map = self._occupancy_for_match()
+        field = self._fine_field_for(occ_map)
+        if field is None:
+            return None
+        with self._lock:
+            pose = self._pose
+
+        def closed(p: conv.Pose2D) -> tuple:
+            # Wide first: a pose that drifted past the polish range would
+            # otherwise lose to any candidate the polish can close.
+            wide = scan_match.fine_fit(
+                occ_map,
+                field,
+                scan,
+                p,
+                inlier_m=self._VET_WIDE_INLIER_M,
+                iterations=2 * scan_match.FINE_ITERATIONS,
+                max_shift_m=self._VET_WIDE_SHIFT_M,
+                max_turn_rad=self._VET_WIDE_TURN_RAD,
+            )
+            start = wide.pose if wide is not None else p
+            fit = scan_match.fine_fit(occ_map, field, scan, start)
+            if fit is not None:
+                return fit.cost, fit.inliers
+            return scan_match.fine_cost(occ_map, field, scan, start)
+
+        here_cost, here_inliers = closed(pose)
+        there_cost, there_inliers = closed(candidate)
+        return bool(
+            there_cost < self._FINE_VET_RATIO * here_cost
+            and there_inliers >= here_inliers
+        )
+
     def pose_reach_m(self) -> Optional[float]:
         """How far the robot can be from the published pose (None: not known).
 
@@ -4191,15 +4243,42 @@ class BuiltinSlamEngine:
             self._mode == MODE_LOCALIZING
         )
 
-    def _fine_field_for(self, occ_map: OccupancyMap) -> np.ndarray:
-        """Distance-to-wall field for ``occ_map``, built once per match grid."""
-        if self._fine_field_map is not occ_map or self._fine_field is None:
-            t0 = perf_counter()
-            self._fine_field = scan_match.wall_field(occ_map)
+    # Build the wall field on the update loop instead of beside it. Replays
+    # set this so a run is the same every time; a robot builds it in the
+    # background (1-2 s on its computer, once per map) and matches as
+    # without fine_match until it is ready.
+    _FINE_FIELD_INLINE = False
+
+    def _fine_field_for(self, occ_map: OccupancyMap) -> Optional[np.ndarray]:
+        """Distance-to-wall field for ``occ_map``; None while it is being built."""
+        with self._lock:
+            if self._fine_field_map is occ_map and self._fine_field is not None:
+                return self._fine_field
+            if self._fine_field_building is occ_map:
+                return None
+            self._fine_field_building = occ_map
+        if self._FINE_FIELD_INLINE:
+            self._build_fine_field(occ_map)
+            return self._fine_field
+        threading.Thread(
+            target=self._build_fine_field,
+            args=(occ_map,),
+            name="slam-wall-field",
+            daemon=True,
+        ).start()
+        return None
+
+    def _build_fine_field(self, occ_map: OccupancyMap) -> None:
+        t0 = perf_counter()
+        field = scan_match.wall_field(occ_map)
+        with self._lock:
+            if self._fine_field_building is not occ_map:
+                return  # the map changed meanwhile
+            self._fine_field = field
             self._fine_field_map = occ_map
+            self._fine_field_building = None
             self._fine_stats["fields"] += 1
             self._fine_stats["field_s"] += perf_counter() - t0
-        return self._fine_field
 
     def _fine_polish(
         self, occ_map: OccupancyMap, found: tuple, scan_pose: conv.Pose2D
@@ -4220,6 +4299,8 @@ class BuiltinSlamEngine:
         self._fine_share = float("nan")
         t0 = perf_counter()
         field = self._fine_field_for(occ_map)
+        if field is None:
+            return found
         stats = self._fine_stats
         stats["calls"] += 1
         local = scan_match.fine_fit(occ_map, field, used, scan_pose)

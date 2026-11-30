@@ -615,6 +615,32 @@ class LocalizeSupervisor:
         self.host._last_relocalize_check["state"] = self.host._loc_state.snapshot()
         return dict(self.host._last_relocalize_check)
 
+    def _engine_vets(self, candidate) -> Optional[bool]:
+        """The engine's fit test of a correction (None: it cannot judge)."""
+        engine = getattr(self.host, "_engine", None)
+        fn = getattr(engine, "vet_correction", None)
+        if not callable(fn):
+            return None
+        try:
+            verdict = fn(candidate)
+        except Exception:  # noqa: BLE001
+            return None
+        return verdict if isinstance(verdict, bool) else None
+
+    def _engine_reach_m(self) -> Optional[float]:
+        """How far the robot can be from the published pose, when the engine knows."""
+        engine = getattr(self.host, "_engine", None)
+        fn = getattr(engine, "pose_reach_m", None)
+        if not callable(fn):
+            return None
+        try:
+            reach = fn()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(reach, bool) or not isinstance(reach, (int, float)):
+            return None
+        return float(reach)
+
     def _periodic_relocalize_preflight(
         self, cfg: SlamConfig
     ) -> Optional[Mapping[str, ValueTypes]]:
@@ -1207,6 +1233,54 @@ class LocalizeSupervisor:
         self.host._soft_nav_hold_released = False
 
         if should_apply and isinstance(matched_pose, Mapping):
+            reach = self._engine_reach_m()
+            if (
+                reach is not None
+                and apply_override is not True
+                and not recovery_apply
+                and not stopped_recovery
+                and not math.isinf(shift_m)
+                and shift_m > reach
+            ):
+                # With fine_match the engine knows how far the robot can be
+                # from its pose: odometry since the last well-confirmed fit.
+                # In a room whose furniture moved, a local check fit a pose
+                # 64 cm away better than the true one; the lost filter is
+                # held to the same reach.
+                self.host._pose_jump_gate.clear()
+                result["status"] = "previous_better"
+                result["corrected"] = False
+                result["beyond_reach_m"] = round(reach, 2)
+                LOGGER.info(
+                    "periodic relocalize: keeping the pose; the match is %.2f m "
+                    "away and the robot is within %.2f m of it (score=%.2f)",
+                    shift_m,
+                    reach,
+                    score,
+                )
+                return self.host._publish_relocalize_check(result)
+            vetted = (
+                None
+                if apply_override is True or recovery_apply
+                else self._engine_vets(self.host._pose_from_mapping(matched_pose))
+            )
+            if vetted is False:
+                # The same test a grid proposal passes in the engine: closed
+                # by the fit, the match must explain the scan clearly better
+                # than the pose does. A room whose furniture moved fits a
+                # wrong pose best on its own scores.
+                self.host._pose_jump_gate.clear()
+                result["status"] = "previous_better"
+                result["corrected"] = False
+                result["fit_prefers_pose"] = True
+                LOGGER.info(
+                    "periodic relocalize: keeping the pose; fitted to the walls, "
+                    "the match %.2f m away does not explain the scan better "
+                    "(score=%.2f)",
+                    0.0 if math.isinf(shift_m) else shift_m,
+                    score,
+                )
+                return self.host._publish_relocalize_check(result)
             if self.host._should_refuse_mid_nav_jump(
                 nav_active=nav_active,
                 allow_during_navigation=allow_during_navigation,
