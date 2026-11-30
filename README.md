@@ -938,8 +938,22 @@ on the SLAM service's lost filter (a particle filter over the whole map that
 finds the robot when it has no pose and hands over to the tracker; on by
 default on a robot), and `--lost-filter-camera` lets it ask the camera before
 a hand-over. For comparison, `--localizer emcl2` runs an expansion-resetting
-particle filter instead of the tracker, and `--deskew last` removes the
-robot's motion during each lidar sweep.
+particle filter instead of the tracker, `--localizer amcl` an untuned AMCL,
+and `--deskew last` removes the robot's motion during each lidar sweep.
+`tracking --driving` keeps a navigation goal in flight from 10 s in, as on a
+robot sent somewhere: the engine and the service gate corrections differently
+then. `--slam KEY=VALUE` sets SLAM options for a run (e.g. `fine_match=false`).
+
+The same experiments run on the office scene of
+[OpenLORIS-Scene](https://lifelong-robotic-vision.github.io/dataset/scene)
+(Shi et al., ICRA 2020): seven runs of a robot with a 180° Hokuyo lidar in the
+same office over several days, with motion-capture ground truth.
+`tools/fetch_openloris.py` downloads its bags (9.3 GB, needs
+`pip install rosbags`), lays every run out as LILocBench lays one out, and
+draws a reference map from `office1-1`; then pass
+`--data ~/datasets/openloris --lidars front` and `office1-*` queries. Its
+other scenes' ground truth was made by laser SLAM on the same lidar, so they
+are not used.
 
 Before a SLAM change, run the regression check. It maps `mapping`,
 `static_0` and `dynamics_0` (people walking) from scratch, and runs
@@ -952,7 +966,10 @@ score down by more than 2):
 ```bash
 python tools/regress_lilocbench.py            # compare with the baselines
 python tools/regress_lilocbench.py --update   # store these results as the baselines
+python tools/regress_lilocbench.py --dataset openloris   # the same on OpenLORIS's office runs
 ```
+
+Tracking runs both as replayed and with a navigation goal in flight.
 
 The baselines are kept next to the dataset, not in this repo. A replay is
 deterministic on one machine, so a change in a number is a change in the code.
@@ -960,8 +977,10 @@ deterministic on one machine, so a change in a number is a change in the code.
 Off the robot, install the CPU runtime first with `pip install onnxruntime`;
 `requirements-vision.txt` lists only the OpenVINO build. The weights are
 fetched by hand here because setup installs nothing for vision (a robot
-fetches them itself when vision is enabled). The dataset is
-licensed CC BY-NC-SA 4.0 (non-commercial) and is not part of this repo. See
+fetches them itself when vision is enabled). LILocBench is licensed
+CC BY-NC-SA 4.0 (non-commercial) and OpenLORIS-Scene CC BY-ND 4.0 (no
+derived datasets may be distributed); neither is part of this repo, nor is
+anything drawn from them. See
 `python tools/eval_vision.py --help` for options, and "Measuring vision
 offline" in `src/semantic/models/README.md` for what each mode measures and
 the current results.

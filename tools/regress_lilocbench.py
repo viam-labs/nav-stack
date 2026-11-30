@@ -1,21 +1,27 @@
-"""Regression check on LILocBench: mapping and localization where nav-stack stands out.
+"""Regression check on LILocBench (and OpenLORIS-Scene): mapping and localization.
 
     python tools/regress_lilocbench.py              # run, compare with the baselines, exit 1 on a regression
     python tools/regress_lilocbench.py --update     # run and store the results as the new baselines
     python tools/regress_lilocbench.py --full       # also front-lidar tracking and both-lidar challenge
-    python tools/regress_lilocbench.py --slam fine_match=true   # judge a setting before it is the default
+    python tools/regress_lilocbench.py --slam fine_match=false   # judge a setting before it is a default
+    python tools/regress_lilocbench.py --dataset openloris       # OpenLORIS-Scene's office runs
 
 What it runs (each a separate tools/eval_vision.py process, ``--jobs`` at a time):
 
-- **mapping** from scratch on ``mapping``, ``static_0`` and ``dynamics_0``
-  (people walking): live pose and
-  final keyframe error.
+- **mapping** from scratch: live pose and final keyframe error.
 - **tracking** (the LILocBench paper's protocol, true start, the SLAM
-  service as on a robot) on ``static_0``, ``dynamics_0`` (people walking),
-  ``lt_changes_0`` (furniture moved) and ``lt_changes_dynamics_0`` (both):
-  position error.
-- **challenge** (no initial pose, banded score) on the same four runs, with
-  the service's lost filter: score per run and overall.
+  service as on a robot), as replayed and again with a navigation goal in
+  flight (``_driving``): position error.
+- **challenge** (no initial pose, banded score) with the service's lost
+  filter: score per run and overall.
+
+On LILocBench: mapping on ``mapping``, ``static_0`` and ``dynamics_0``
+(people walking); localization on ``static_0``, ``dynamics_0``,
+``lt_changes_0`` (furniture moved) and ``lt_changes_dynamics_0`` (both). On
+OpenLORIS-Scene's office scene (motion-capture ground truth, reference map
+drawn from ``office1-1``): mapping on ``office1-5``; localization on
+``office1-2`` (same day as the map) and ``office1-4`` to ``office1-7``
+(later days).
 
 A replay is deterministic on one machine, so any change in a number is the
 code's. A result counts as worse when an error grows by more than 0.5 cm and
@@ -23,9 +29,10 @@ code's. A result counts as worse when an error grows by more than 0.5 cm and
 score by more than 1. Heading, shares within 5 cm and seconds taken are shown
 but not judged (time depends on the machine and its load).
 
-The baselines live next to the dataset (``<data>/regression_baselines.json``),
-not in the repo: the dataset is CC BY-NC-SA and stays out of it. Fetch it
-with tools/fetch_lilocbench.py (``lt_changes_dynamics_0`` too).
+The baselines live next to each dataset (``<data>/regression_baselines.json``),
+not in the repo: both datasets' licenses keep them and anything derived from
+them out of it. Fetch them with tools/fetch_lilocbench.py
+(``lt_changes_dynamics_0`` too) and tools/fetch_openloris.py.
 """
 
 from __future__ import annotations
@@ -48,9 +55,29 @@ sys.path.insert(0, str(ROOT))
 
 from tools.vision_eval.challenge import score_submission  # noqa: E402
 
-DEFAULT_DATA = Path.home() / "datasets" / "lilocbench"
-MAPPING_RUNS = ("mapping", "static_0", "dynamics_0")
-LOCALIZE_RUNS = ("static_0", "dynamics_0", "lt_changes_0", "lt_changes_dynamics_0")
+# Each dataset: where it lives, the runs mapped from scratch, the runs
+# localized in its reference map, the lidars each experiment uses (plain,
+# then with --full), and the tool that fetches it.
+DATASETS = {
+    "lilocbench": {
+        "data": Path.home() / "datasets" / "lilocbench",
+        "mapping": ("mapping", "static_0", "dynamics_0"),
+        "localize": ("static_0", "dynamics_0", "lt_changes_0", "lt_changes_dynamics_0"),
+        "tracking": (("both",), ("both", "front")),
+        "challenge": (("front",), ("front", "both")),
+        "fetch": "tools/fetch_lilocbench.py",
+    },
+    # Office scene only (motion-capture ground truth). The map is drawn from
+    # office1-1; office1-3 is left out (the robot stands nearly still).
+    "openloris": {
+        "data": Path.home() / "datasets" / "openloris",
+        "mapping": ("office1-5",),
+        "localize": ("office1-2", "office1-4", "office1-5", "office1-6", "office1-7"),
+        "tracking": (("front",), ("front",)),
+        "challenge": (("front",), ("front",)),
+        "fetch": "tools/fetch_openloris.py",
+    },
+}
 
 # (worse by more than this many cm, and by more than this share)
 ERROR_SLACK = (0.5, 0.05)
@@ -68,7 +95,7 @@ class Job:
         self.error = ""
 
 
-def _jobs(full: bool, slam: List[str]) -> List[Job]:
+def _jobs(full: bool, slam: List[str], ds: dict) -> List[Job]:
     extra = ["--slam", *slam] if slam else []
     jobs = [
         Job(
@@ -76,30 +103,35 @@ def _jobs(full: bool, slam: List[str]) -> List[Job]:
             ["mapping", "--runs", run, "--variants", "lidar"],
             ("map_office", run),
         )
-        for run in MAPPING_RUNS
+        for run in ds["mapping"]
     ]
-    for lidars in ("both", "front") if full else ("both",):
-        jobs += [
-            Job(
-                f"tracking {run} {lidars}",
-                [
-                    "tracking",
-                    "--queries",
-                    run,
-                    "--lidars",
-                    lidars,
-                    "--localizer",
-                    "service",
-                    "--starts",
-                    "0",
-                    "--lost-filter",
-                    *extra,
-                ],
-                ("map_office", run),
-            )
-            for run in LOCALIZE_RUNS
-        ]
-    for lidars in ("front", "both") if full else ("front",):
+    # Tracking twice: as replayed, and with a navigation goal in flight, as
+    # on a robot sent somewhere (the engine and service gate corrections
+    # differently then).
+    for lidars in ds["tracking"][1 if full else 0]:
+        for driving in ("", "driving"):
+            jobs += [
+                Job(
+                    f"tracking {run} {lidars} {driving}".strip(),
+                    [
+                        "tracking",
+                        "--queries",
+                        run,
+                        "--lidars",
+                        lidars,
+                        "--localizer",
+                        "service",
+                        "--starts",
+                        "0",
+                        "--lost-filter",
+                        *(["--driving"] if driving else []),
+                        *extra,
+                    ],
+                    ("map_office", run),
+                )
+                for run in ds["localize"]
+            ]
+    for lidars in ds["challenge"][1 if full else 0]:
         jobs += [
             Job(
                 f"challenge {run} {lidars}",
@@ -116,7 +148,7 @@ def _jobs(full: bool, slam: List[str]) -> List[Job]:
                 ],
                 ("map_office", run),
             )
-            for run in LOCALIZE_RUNS
+            for run in ds["localize"]
         ]
     return jobs
 
@@ -164,10 +196,11 @@ def _results(jobs: List[Job], data: Path, work: Path, suffix: str) -> Dict[str, 
             out[f"mapping/{run}/wall_s"] = float(r["wall_s"])
         elif kind == "tracking":
             lidars = rest[0]
+            label = "_".join(rest)
             r = json.loads((cache / "results_tracking.json").read_text())[run]
             t = r[f"{lidars} service"]["true_start"]
-            out[f"tracking/{run}/{lidars}/rmse_cm"] = t["rmse_cm"]
-            out[f"tracking/{run}/{lidars}/under_5cm_pct"] = t["under_5cm_pct"]
+            out[f"tracking/{run}/{label}/rmse_cm"] = t["rmse_cm"]
+            out[f"tracking/{run}/{label}/under_5cm_pct"] = t["under_5cm_pct"]
         else:
             lidars = rest[0]
             folder = cache / "challenge" / f"{lidars}_service_lost_filter{suffix}"
@@ -202,7 +235,10 @@ def _verdict(metric: str, base: float, now: float) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
+    ap.add_argument("--dataset", choices=sorted(DATASETS), default="lilocbench")
+    ap.add_argument(
+        "--data", type=Path, default=None, help="default: the dataset's folder"
+    )
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--full", action="store_true")
     ap.add_argument(
@@ -217,16 +253,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="SLAM settings for the localization runs (see tools/eval_vision.py)",
     )
     args = ap.parse_args(argv)
-    data = args.data.expanduser().resolve()
+    ds = DATASETS[args.dataset]
+    data = (args.data or ds["data"]).expanduser().resolve()
     missing = [
         r
-        for r in ("map_office", *MAPPING_RUNS, *LOCALIZE_RUNS)
+        for r in ("map_office", *ds["mapping"], *ds["localize"])
         if not (data / r).exists()
     ]
     if missing:
-        print(
-            f"{data} lacks {', '.join(missing)}; fetch with tools/fetch_lilocbench.py"
-        )
+        print(f"{data} lacks {', '.join(missing)}; fetch with {ds['fetch']}")
         return 2
     baselines_path = data / "regression_baselines.json"
     baselines = (
@@ -234,7 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     work = Path(tempfile.mkdtemp(prefix="nav-regress-"))
-    jobs = _jobs(args.full, args.slam)
+    jobs = _jobs(args.full, args.slam, ds)
     t0 = time.monotonic()
     print(f"{len(jobs)} runs, {args.jobs} at a time ...", flush=True)
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
