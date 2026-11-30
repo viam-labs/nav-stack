@@ -225,3 +225,17 @@ def test_a_check_still_moves_a_tracker_that_does_not_fit():
     out = filt.step(t + 0.1, odom, _scan(truth, FEATURES), wrong)
     assert out is not None and out.pose is elsewhere
     assert any("moved the tracker" in line for line in filt.log)
+
+
+def test_a_check_does_not_move_the_tracker_past_where_the_robot_can_be():
+    # Odometry since the last good fit says the robot is within 1 m of the
+    # tracker: a place 2.2 m away is not where it is, however well it fits.
+    filt = _filter(FEATURES, has_pose=True)
+    _h, (t, odom, truth) = _drive(filt, FEATURES, seconds=6.0, tracker_after=START)
+    elsewhere = conv.Pose2D(truth.x + 2.0, truth.y - 1.0, truth.theta)
+    wrong = conv.Pose2D(truth.x, truth.y, truth.theta + 1.0)
+    _checking_with_a_better_place(filt, t, elsewhere)
+    out = filt.step(t + 0.1, odom, _scan(truth, FEATURES), wrong, reach=1.0)
+    assert out is None
+    assert filt.phase == WATCHING
+    assert any("the robot is within 1.0 m" in line for line in filt.log)

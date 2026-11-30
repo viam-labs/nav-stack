@@ -150,7 +150,12 @@ class BuiltinSlamEngine:
         # odometry for the learner, what it has learned, and what is in use.
         self._raw_chain = conv.Pose2D(0.0, 0.0, 0.0)
         self._raw_hist: deque = deque(maxlen=128)
-        self._calibrator = sensor_cal.TimingCalibrator()
+        self._calibrator = sensor_cal.TimingCalibrator(
+            per_m=self._DRIFT_PER_M,
+            m_per_rad=self._DRIFT_M_PER_RAD,
+            yaw_per_rad=self._DRIFT_YAW_PER_RAD,
+            yaw_per_m=self._DRIFT_YAW_PER_M,
+        )
         self._cal = sensor_cal.Calibration()
         self._cal_loaded_from: Optional[Path] = None
         self._cal_saved_at = -math.inf
@@ -4022,13 +4027,15 @@ class BuiltinSlamEngine:
 
     def _drift_radius(self) -> tuple:
         r_xy, r_yaw = self._ref_r0
+        # Wider on a robot whose odometry was measured to drift faster.
+        k = self._cal.applied_drift_scale if self._calibration_on() else 1.0
         return (
             r_xy
-            + self._DRIFT_PER_M * self._ref_path
-            + self._DRIFT_M_PER_RAD * self._ref_turn,
+            + k * self._DRIFT_PER_M * self._ref_path
+            + k * self._DRIFT_M_PER_RAD * self._ref_turn,
             r_yaw
-            + self._DRIFT_YAW_PER_RAD * self._ref_turn
-            + self._DRIFT_YAW_PER_M * self._ref_path,
+            + k * self._DRIFT_YAW_PER_RAD * self._ref_turn
+            + k * self._DRIFT_YAW_PER_M * self._ref_path,
         )
 
     # Without a well-confirmed pose for a while, something odometry cannot
@@ -4154,6 +4161,7 @@ class BuiltinSlamEngine:
                 "scan_delay_ms": round(1000.0 * self._cal.applied_delay_s, 1),
                 "odom_turn_scale": self._cal.turn_scale if self._cal.confident else 1.0,
                 "odom_dist_scale": self._cal.dist_scale if self._cal.confident else 1.0,
+                "drift_scale": self._cal.applied_drift_scale,
             },
             "learning": {
                 "scan_delay_ms": round(1000.0 * learned.delay_s, 1),
@@ -4161,6 +4169,8 @@ class BuiltinSlamEngine:
                 "odom_dist_scale": learned.dist_scale,
                 "turn_seen_deg": learned.turn_seen_deg,
                 "pairs": learned.pairs,
+                "drift_scale": learned.drift_scale,
+                "drift_windows": learned.drift_windows,
                 "confident": learned.confident,
             },
         }

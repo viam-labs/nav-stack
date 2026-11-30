@@ -10,6 +10,12 @@ good fits a fraction of a second apart:
 - the **turn scale** is odometry's turn over the fitted turn at that shift,
   and the **distance scale** the same for distance on straight stretches.
 
+It also measures how far odometry, so corrected, wanders between good fits
+a few seconds apart: the **drift scale** is how many times faster than the
+engine's default drift radius it wanders (95th percentile, never below 1),
+so a robot whose wheels slip gets a wider radius instead of refused
+corrections.
+
 Nothing here needs ground truth. On LILocBench it learned 95 ms and 0.985
 where ground truth says 100-110 ms and 0.985, the same answer from each
 third of a 10-minute run.
@@ -23,6 +29,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections import deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -48,6 +55,9 @@ class Calibration:
     turn_seen_deg: float = 0.0
     pairs: int = 0
     confident: bool = False
+    # How many times faster than the default radius odometry drifts here.
+    drift_scale: float = 1.0
+    drift_windows: int = 0
 
     @property
     def turn_correction(self) -> float:
@@ -60,6 +70,10 @@ class Calibration:
     @property
     def applied_delay_s(self) -> float:
         return self.delay_s if self.confident else 0.0
+
+    @property
+    def applied_drift_scale(self) -> float:
+        return self.drift_scale if self.confident else 1.0
 
 
 class TimingCalibrator:
@@ -82,8 +96,32 @@ class TimingCalibrator:
     # What is plausible; anything outside is not used.
     MAX_DELAY_S = 0.25
     SCALE_RANGE = (0.8, 1.25)
+    # Drift windows: two good fits this far apart, over this much motion.
+    WINDOW_S = (2.0, 4.0)
+    WINDOW_MIN_M = 1.0
+    WINDOW_MIN_RAD = math.radians(45.0)
+    # Windows start and end on fits this good: a fit that leaves a fifth of
+    # the scan off the walls (furniture moved) can be off by more than
+    # odometry drifts, and would be counted against odometry.
+    WINDOW_MIN_SHARE = 0.8
+    # Each fit is a few centimeters off by itself; that is not odometry's.
+    FIT_NOISE_M = 0.03
+    FIT_NOISE_RAD = math.radians(1.0)
+    DRIFT_WINDOWS_NEEDED = 30
+    DRIFT_SCALE_MAX = 5.0
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        per_m: float = 0.03,
+        m_per_rad: float = 0.02,
+        yaw_per_rad: float = 0.05,
+        yaw_per_m: float = math.radians(0.5),
+    ) -> None:
+        """The ``per_*`` rates are the engine's default drift radius growth."""
+        self._rates = (per_m, m_per_rad, yaw_per_rad, yaw_per_m)
+        self._recent: deque = deque(maxlen=64)
+        self._drift: deque = deque(maxlen=400)
         n = SHIFTS_S.size
         self._od = np.zeros(n)
         self._oo = np.zeros(n)
@@ -109,6 +147,9 @@ class TimingCalibrator:
         """
         if not (math.isfinite(t) and math.isfinite(share)) or share < self.MIN_SHARE:
             return
+        if share >= self.WINDOW_MIN_SHARE:
+            self._note_drift(t, pose, raw_at)
+            self._recent.append((t, pose))
         prev, self._prev = self._prev, (t, pose)
         if prev is None:
             return
@@ -142,6 +183,42 @@ class TimingCalibrator:
     def estimate(self) -> Calibration:
         return self._estimate
 
+    def _note_drift(
+        self,
+        t: float,
+        pose: conv.Pose2D,
+        raw_at: Callable[[float], Optional[conv.Pose2D]],
+    ) -> None:
+        """How far corrected odometry wandered since a good fit a few seconds ago."""
+        lo, hi = self.WINDOW_S
+        start = next(((ta, pa) for ta, pa in self._recent if lo <= t - ta <= hi), None)
+        if start is None:
+            return
+        ta, pa = start
+        est = self._estimate
+        shift = est.delay_s if 0.0 <= est.delay_s <= self.MAX_DELAY_S else 0.0
+        ra, rb = raw_at(ta - shift), raw_at(t - shift)
+        if ra is None or rb is None:
+            return
+        odo = conv.compose_poses(conv.invert_pose(ra), rb)
+        k_d = 1.0 / est.dist_scale if est.dist_scale > 0 else 1.0
+        k_t = 1.0 / est.turn_scale if est.turn_scale > 0 else 1.0
+        fit = conv.compose_poses(conv.invert_pose(pa), pose)
+        path = math.hypot(fit.x, fit.y)
+        turn = abs(fit.theta)
+        if path < self.WINDOW_MIN_M and turn < self.WINDOW_MIN_RAD:
+            return
+        e_xy = math.hypot(fit.x - k_d * odo.x, fit.y - k_d * odo.y)
+        e_yaw = abs(conv.normalize_angle(fit.theta - k_t * odo.theta))
+        per_m, m_per_rad, yaw_per_rad, yaw_per_m = self._rates
+        allow_xy = per_m * path + m_per_rad * turn
+        allow_yaw = yaw_per_rad * turn + yaw_per_m * path
+        ratio = max(
+            max(0.0, e_xy - self.FIT_NOISE_M) / max(allow_xy, 1e-6),
+            max(0.0, e_yaw - self.FIT_NOISE_RAD) / max(allow_yaw, 1e-6),
+        )
+        self._drift.append(ratio)
+
     def _solve(self) -> Calibration:
         if self._dd <= 0.0:
             return Calibration(pairs=self._pairs)
@@ -161,7 +238,15 @@ class TimingCalibrator:
         plausible = (
             0.0 <= delay <= self.MAX_DELAY_S and lo <= turn <= hi and lo <= dist <= hi
         )
+        windows = len(self._drift)
+        drift = 1.0
+        if windows >= self.DRIFT_WINDOWS_NEEDED:
+            drift = float(
+                min(self.DRIFT_SCALE_MAX, max(1.0, np.percentile(self._drift, 95)))
+            )
         return Calibration(
+            drift_scale=round(drift, 3),
+            drift_windows=windows,
             delay_s=round(delay, 4),
             turn_scale=round(turn, 4),
             dist_scale=round(dist, 4),

@@ -20,8 +20,14 @@ def _true_yaw(t: float) -> float:
     return 1.5 * math.sin(0.35 * t) + 0.6 * math.sin(1.1 * t) * (math.sin(0.07 * t) > 0)
 
 
-def _drive(seconds: float, *, delay: float = DELAY_S, share: float = 0.9):
-    """Odometry on the engine's clock and fits of scans stamped ``delay`` late."""
+def _drive(
+    seconds: float, *, delay: float = DELAY_S, share: float = 0.9, slip: float = 0.0
+):
+    """Odometry on the engine's clock and fits of scans stamped ``delay`` late.
+
+    ``slip``: each second of turning, odometry's turn is off by a further
+    random share this size (a skid-steer on a slippery floor).
+    """
     dt = 0.02
     ts = np.arange(0.0, seconds, dt)
     yaw = np.array([_true_yaw(t) for t in ts])
@@ -29,7 +35,12 @@ def _drive(seconds: float, *, delay: float = DELAY_S, share: float = 0.9):
     x = np.cumsum(speed * np.cos(yaw) * dt)
     y = np.cumsum(speed * np.sin(yaw) * dt)
     # Odometry: the same motion, turns and distance scaled, in its own frame.
-    oyaw = TURN_SCALE * yaw
+    rate = np.diff(yaw, prepend=yaw[0])
+    if slip:
+        rng = np.random.default_rng(3)
+        per_second = 1.0 + slip * rng.standard_normal(int(seconds) + 1)
+        rate = rate * per_second[(ts // 1.0).astype(int)]
+    oyaw = TURN_SCALE * np.cumsum(rate)
     step = np.hypot(np.diff(x, prepend=0.0), np.diff(y, prepend=0.0)) * DIST_SCALE
     ox = np.cumsum(step * np.cos(oyaw))
     oy = np.cumsum(step * np.sin(oyaw))
@@ -113,3 +124,17 @@ def test_what_was_learned_is_kept_for_the_next_start(tmp_path):
     again = cal.load(tmp_path)
     assert again == est
     assert cal.load(tmp_path / "nowhere") is None
+
+
+def test_odometry_that_only_needs_scaling_keeps_the_default_radius():
+    est = _drive(240.0)
+    assert est.drift_windows >= 30
+    assert est.drift_scale == 1.0
+
+
+def test_wheels_that_slip_in_turns_widen_the_radius():
+    est = _drive(240.0, slip=0.4)
+    assert est.confident
+    assert est.drift_windows >= 30
+    assert est.drift_scale > 1.5, est
+    assert est.applied_drift_scale == est.drift_scale
