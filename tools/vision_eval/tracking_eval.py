@@ -536,8 +536,10 @@ def evaluate_tracking(
 ) -> dict:
     """One run from the true first pose, then ``starts`` from drawn poses.
 
-    ``localizer``: ``engine``, ``service`` (same as ``service=True``) or
-    ``emcl2`` (the particle filter in ``emcl``, seeded per start). ``config``
+    ``localizer``: ``engine``, ``service`` (same as ``service=True``),
+    ``emcl2`` (the particle filter in ``emcl``, seeded per start) or ``amcl``
+    (``amcl.Amcl`` on its defaults, untuned: 14.7 cm on LILocBench's static run
+    where the paper's AMCL gets 3.1). ``config``
     adds SLAM settings for the engine and the service.
     """
     who = localizer or ("service" if service else "engine")
@@ -545,6 +547,8 @@ def evaluate_tracking(
     def run_from(start, i):
         if who == "emcl2":
             return track_emcl(seq, ref, start, seed=i, max_seconds=max_seconds)
+        if who == "amcl":
+            return track_amcl(seq, ref, start, seed=i, max_seconds=max_seconds)
         return track(
             seq,
             ref,
