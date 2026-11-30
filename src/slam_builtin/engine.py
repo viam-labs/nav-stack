@@ -28,6 +28,7 @@ from ..geom import conversions as conv
 from ..nav.localize.global_localize import OccupancyMap
 from ..nav.localize.pose_jump_gate import PoseJumpGate
 from ..nav.stores.maps import MapStore
+from . import calibration as sensor_cal
 from . import graph_store, loop_closure, map_health, persistence, repair, scan_match
 from . import occupancy as occ
 from . import pose_graph as pg
@@ -145,6 +146,15 @@ class BuiltinSlamEngine:
         }
         self._fine_from_prior = False
         self._fine_vetted = False
+        # Sensor calibration (localizing mode, with ``fine_match``): raw
+        # odometry for the learner, what it has learned, and what is in use.
+        self._raw_chain = conv.Pose2D(0.0, 0.0, 0.0)
+        self._raw_hist: deque = deque(maxlen=128)
+        self._calibrator = sensor_cal.TimingCalibrator()
+        self._cal = sensor_cal.Calibration()
+        self._cal_loaded_from: Optional[Path] = None
+        self._cal_saved_at = -math.inf
+        self._last_capture_raw = float("nan")
         # Drift budget: the last well-confirmed pose as a transform from the
         # odometry chain to the map, the motion since, the radius it started
         # with, and how many good fits in a row have been seen.
@@ -2891,6 +2901,10 @@ class BuiltinSlamEngine:
             return None
         if not math.isfinite(captured_at):
             return None
+        self._last_capture_raw = captured_at
+        if self._calibration_on():
+            # The scan was taken this long before its stamp says.
+            captured_at -= self._cal.applied_delay_s
         motion = self._motion_since(captured_at)
         if motion is not None and self._odom_hist:
             self._last_scan_latency_s = max(0.0, self._odom_hist[-1][0] - captured_at)
@@ -3058,6 +3072,7 @@ class BuiltinSlamEngine:
                         "reasons": dict(self._loop_stats["revisit"]["reasons"]),
                     },
                 },
+                "sensor_calibration": self._calibration_status(),
                 "lidar_odometry": {
                     "enabled": self._lidar_odom_enabled(),
                     "accepts": self._lo_accepts,
@@ -3221,7 +3236,7 @@ class BuiltinSlamEngine:
             self._ticks += 1
             prev_pose, prev_at = self._last_tick_pose, self._last_tick_at
             before = self._pose
-            predicted = self._predict(odom, now)
+            predicted = self._correct_odometry(before, self._predict(odom, now), now)
             self._pose = predicted
             if self._paint_miss_since is not None:
                 self._paint_miss_travel_m += math.hypot(
@@ -3281,6 +3296,8 @@ class BuiltinSlamEngine:
             matched, score, prior_score, rival_score, match_scan = self._match_pose(
                 occ_map, scan, scan_pose
             )
+            if matched is not None and self._fine_from_prior:
+                self._learn_calibration(matched, now)
             if matched is not None and capture_motion is not None:
                 matched = conv.compose_poses(matched, capture_motion)
             # While driving, also ask the heading alone. Yaw is what a
@@ -4061,6 +4078,92 @@ class BuiltinSlamEngine:
         return conv.Pose2D(
             ref.x + dx, ref.y + dy, conv.normalize_angle(ref.theta + dth)
         )
+
+    # -- sensor calibration (localizing mode, with ``fine_match``) -----------------
+    # Saved this often at most, once confident.
+    _CAL_SAVE_EVERY_S = 60.0
+
+    def _calibration_on(self) -> bool:
+        return bool(getattr(self._cfg, "sensor_calibration", True)) and (
+            self._fine_match_on()
+        )
+
+    def _correct_odometry(
+        self, before: conv.Pose2D, predicted: conv.Pose2D, now: float
+    ) -> conv.Pose2D:
+        """Record the raw step for the learner; return it scaled by what was learned."""
+        step = conv.compose_poses(conv.invert_pose(before), predicted)
+        self._raw_chain = conv.compose_poses(self._raw_chain, step)
+        self._raw_hist.append((now, self._raw_chain))
+        if not self._calibration_on() or not self._cal.confident:
+            return predicted
+        k_d, k_t = self._cal.dist_correction, self._cal.turn_correction
+        scaled = conv.Pose2D(step.x * k_d, step.y * k_d, step.theta * k_t)
+        return conv.compose_poses(before, scaled)
+
+    def _raw_at(self, t: float) -> Optional[conv.Pose2D]:
+        """The raw odometry chain at engine time ``t`` (None: out of memory)."""
+        hist = self._raw_hist
+        if len(hist) < 2 or not (hist[0][0] <= t <= hist[-1][0]):
+            return None
+        for (t0, c0), (t1, c1) in zip(hist, list(hist)[1:]):
+            if t0 <= t <= t1:
+                step = conv.compose_poses(conv.invert_pose(c0), c1)
+                a = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
+                return conv.compose_poses(
+                    c0, conv.Pose2D(a * step.x, a * step.y, a * step.theta)
+                )
+        return None
+
+    def _learn_calibration(self, fitted: conv.Pose2D, now: float) -> None:
+        """A local fit of the scan just matched: one more sample for the learner."""
+        if not self._calibration_on():
+            return
+        self._load_calibration_once()
+        self._calibrator.add(
+            self._last_capture_raw, fitted, self._fine_share, self._raw_at
+        )
+        learned = self._calibrator.estimate()
+        if learned.confident:
+            self._cal = learned
+            if now - self._cal_saved_at >= self._CAL_SAVE_EVERY_S:
+                self._cal_saved_at = now
+                try:
+                    sensor_cal.save(self._calibration_folder(), learned)
+                except OSError:
+                    pass
+
+    def _calibration_folder(self) -> Path:
+        return Path(getattr(self._cfg, "maps_dir", "."))
+
+    def _load_calibration_once(self) -> None:
+        """Start from what an earlier session learned, until this one is confident."""
+        folder = self._calibration_folder()
+        if self._cal_loaded_from == folder:
+            return
+        self._cal_loaded_from = folder
+        saved = sensor_cal.load(folder)
+        if saved is not None and saved.confident and not self._cal.confident:
+            self._cal = saved
+
+    def _calibration_status(self) -> dict:
+        learned = self._calibrator.estimate()
+        return {
+            "enabled": self._calibration_on(),
+            "in_use": {
+                "scan_delay_ms": round(1000.0 * self._cal.applied_delay_s, 1),
+                "odom_turn_scale": self._cal.turn_scale if self._cal.confident else 1.0,
+                "odom_dist_scale": self._cal.dist_scale if self._cal.confident else 1.0,
+            },
+            "learning": {
+                "scan_delay_ms": round(1000.0 * learned.delay_s, 1),
+                "odom_turn_scale": learned.turn_scale,
+                "odom_dist_scale": learned.dist_scale,
+                "turn_seen_deg": learned.turn_seen_deg,
+                "pairs": learned.pairs,
+                "confident": learned.confident,
+            },
+        }
 
     def _note_fit_for_anchor(self) -> None:
         """After a correction: a run of good fits makes this pose the reference."""

@@ -969,6 +969,11 @@ class SlamConfig:
     # Fine fit (localizing mode only): after each grid match, close the last
     # few centimeters on the walls' distance field (scan_match.fine_fit).
     fine_match: bool = False
+    # With ``fine_match``: learn the scans' delay and the wheel odometry's
+    # scale from the fits while localizing, use them once two full turns'
+    # worth of good fits agree, and keep them in ``maps_dir`` for the next
+    # start (slam_builtin/calibration.py).
+    sensor_calibration: bool = True
     # Periodic localization drift watchdog (localizing mode only). Runs a cheap
     # local scan-match on an interval and re-localizes when pose has drifted.
     periodic_relocalize: bool = True
