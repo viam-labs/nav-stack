@@ -129,6 +129,42 @@ class BuiltinSlamEngine:
         # Scans captured during an in-place spin, painted once it stops.
         self._spin_hold: list = []
         self._pose = conv.Pose2D(0.0, 0.0, 0.0)
+        # Fine fit (localizing mode): the distance field of the match grid it
+        # was built from, and counters.
+        self._fine_field: Optional[np.ndarray] = None
+        self._fine_field_map: Optional[OccupancyMap] = None
+        self._fine_stats = {
+            "calls": 0,
+            "applied": 0,
+            "refused": 0,
+            "s": 0.0,
+            "fields": 0,
+            "field_s": 0.0,
+            "from_prior": 0,
+            "vetted": 0,
+        }
+        self._fine_from_prior = False
+        self._fine_vetted = False
+        # Drift budget: the last well-confirmed pose as a transform from the
+        # odometry chain to the map, the motion since, the radius it started
+        # with, and how many good fits in a row have been seen.
+        self._ref_T: Optional[conv.Pose2D] = None
+        self._ref_at = 0.0
+        self._ref_path = 0.0
+        self._ref_turn = 0.0
+        self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
+        self._anchor_streak = 0
+        self._fine_share = float("nan")
+        self._drift_stats = {"clipped": 0, "refused": 0, "anchors": 0}
+        # Learned changes (localizing mode): the matcher's copy of the map,
+        # the map it was copied from, and what decides when to paint it.
+        self._learned: Optional[LogOddsGrid] = None
+        self._learned_from: Optional[LogOddsGrid] = None
+        self._learn_allowed = True
+        self._learn_last_at = -math.inf
+        self._learn_travel_m = math.inf
+        self._learn_chain_at: Optional[conv.Pose2D] = None
+        self._learn_stats = {"painted": 0, "held": 0}
         self._last_odom_pose: Optional[conv.Pose2D] = None
         self._last_odom_pose_at: Optional[float] = None
         self._last_odom_time: Optional[float] = None
@@ -218,6 +254,9 @@ class BuiltinSlamEngine:
         self._last_insert_at = 0.0
         # Anti-oscillation: require two agreeing frames before applying a jump.
         self._pending_match: Optional[conv.Pose2D] = None
+        # The pose the pending match was made from (after any part of it was
+        # applied): the odometry driven since carries the match forward.
+        self._pending_from: Optional[conv.Pose2D] = None
         self._pending_count = 0
         # Cached int16 occupancy grid for scan matching (invalidated on map edits).
         self._occ_cache: Optional[OccupancyMap] = None
@@ -733,6 +772,7 @@ class BuiltinSlamEngine:
             self._pose_epoch += 1
             self._pending_match = None
             self._pending_count = 0
+            self._anchor_locked(pose, seed=True)
             self._reset_yaw_ledger()
             # External relocalize / startup global_localize counts as seeded.
             self._seed_localize_pending = False
@@ -761,6 +801,7 @@ class BuiltinSlamEngine:
         self._pose_epoch += 1
         self._pending_match = None
         self._pending_count = 0
+        self._anchor_locked(pose, seed=True)
         self._reset_yaw_ledger()
         self._seed_localize_pending = False
         self._last_odom_pose = None
@@ -2613,7 +2654,7 @@ class BuiltinSlamEngine:
                 and self._occ_cache_epoch == self._match_epoch
             ):
                 return self._occ_cache
-            grid = self._grid
+            grid = self._match_source_locked()
             epoch = self._match_epoch
             has_clears = any(e[0] == "clear_box" for e in self._grid_edits)
             base = self._occ_base
@@ -2661,7 +2702,7 @@ class BuiltinSlamEngine:
         )
         known = known_cells / float(int16.size) if int16.size else 0.0
         with self._lock:
-            if self._grid is grid and self._match_epoch == epoch:
+            if self._match_source_locked() is grid and self._match_epoch == epoch:
                 self._occ_cache = occ_map
                 self._occ_cache_lookup = lookup
                 self._occ_cache_epoch = epoch
@@ -2843,6 +2884,10 @@ class BuiltinSlamEngine:
         step = conv.compose_poses(conv.invert_pose(before), after)
         self._odom_chain = conv.compose_poses(self._odom_chain, step)
         self._odom_hist.append((now, self._odom_chain))
+        moved = math.hypot(step.x, step.y)
+        turned = abs(step.theta)
+        self._ref_path += moved
+        self._ref_turn += turned
 
     def _scan_capture_motion(self) -> Optional[conv.Pose2D]:
         """Motion since the current scan was captured (``None``: unknown)."""
@@ -3268,6 +3313,8 @@ class BuiltinSlamEngine:
                     score=score,
                     prior_score=prior_score,
                 )
+            if self._learn_changes_on():
+                self._maybe_learn_change(scan, capture_motion, prior_score, now, epoch)
 
         if self._mode == MODE_MAPPING:
             with self._lock:
@@ -3910,6 +3957,331 @@ class BuiltinSlamEngine:
         while the 1.2 m lidar alone scored 0.66 for a move of 18 cm that put
         its walls back on the map.
         """
+        found = self._match_pose_on_grid(occ_map, scan, scan_pose)
+        if self._fine_match_on():
+            found = self._fine_polish(occ_map, found, scan_pose)
+        return found
+
+    # Below this grid score the scan does not sit on the map; nothing to polish.
+    _FINE_MIN_GRID_SCORE = 0.15
+    # How the fine fit starts: from the grid match (or the prior when the grid
+    # kept it), or from both, keeping the lower cost.
+    _FINE_FROM_BOTH = False
+    # Track by the fit from the predicted pose; the grid search is the fallback.
+    _FINE_FROM_PRIOR = True
+    # A fit from the predicted pose that held is applied even where the grid
+    # score of that pose is under the usual trust bar (a changed room).
+    _FINE_TRUSTS_ITSELF = True
+    # A grid proposal is taken when its capped cost, closed by the fit, is
+    # under this share of the predicted pose's. From 3 cm off the truth on
+    # LILocBench's moved-furniture runs, 0.6 let through 1 of 163 wrong
+    # proposals; from 25 cm off, it kept 96% of the right ones.
+    _FINE_VET_RATIO = 0.6
+    # The fit's corrections are applied while turning too. On LILocBench a
+    # fit of a scan taken at 25-90 deg/s is within 3.7 cm and 0.9 degrees
+    # (rms) of the truth at the moment the scan was taken: the sweep's smear
+    # costs little, and held corrections let the heading slip turn after turn.
+    _FINE_THROUGH_TURNS = True
+
+    # -- drift budget (localizing mode) ---------------------------------------
+    # A scan match may place the pose only as far from where odometry carried
+    # the last well-confirmed pose as odometry can have drifted since: within
+    # a radius that starts small and grows with the distance driven and the
+    # angle turned. In a room whose furniture moved, one scan can fit a pose
+    # 70 cm away better than the true one, twice running, and the fit can
+    # creep a few centimeters a match; nothing in a scan says so, but a few
+    # meters of driving do not lose 70 cm.
+    #
+    # A pose is well confirmed when the fit from the predicted pose puts this
+    # share of the scan on the walls, a few matches running: on LILocBench
+    # such a fit was within 9 cm of the truth on every run (2-3 cm rms),
+    # which is every scan where the room matches its map and 25-56% of them
+    # where furniture had moved. A pose placed from outside (initial pose,
+    # relocalize, lost filter) is a reference too, with the seed radius.
+    _DRIFT_BUDGET = True
+    _DRIFT_ANCHOR_SHARE = 0.80
+    _DRIFT_ANCHOR_FITS = 3
+    _DRIFT_ANCHOR_M = 0.20
+    _DRIFT_ANCHOR_RAD = math.radians(6.0)
+    _DRIFT_SEED_M = 0.5
+    _DRIFT_SEED_RAD = math.radians(20.0)
+    _DRIFT_PER_M = 0.03
+    _DRIFT_M_PER_RAD = 0.02
+    _DRIFT_YAW_PER_RAD = 0.05
+    _DRIFT_YAW_PER_M = math.radians(0.5)
+
+    def _drift_budget_on(self) -> bool:
+        return self._DRIFT_BUDGET and self._fine_match_on() and self._ref_T is not None
+
+    def _anchor_locked(self, pose: conv.Pose2D, *, seed: bool) -> None:
+        """Take ``pose`` as the reference the drift radius is measured from."""
+        self._ref_T = conv.compose_poses(pose, conv.invert_pose(self._odom_chain))
+        self._ref_at = time.monotonic()
+        self._ref_path = 0.0
+        self._ref_turn = 0.0
+        if seed:
+            self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
+            self._anchor_streak = 0
+        else:
+            self._ref_r0 = (self._DRIFT_ANCHOR_M, self._DRIFT_ANCHOR_RAD)
+            self._drift_stats["anchors"] += 1
+
+    def _drift_radius(self) -> tuple:
+        r_xy, r_yaw = self._ref_r0
+        return (
+            r_xy
+            + self._DRIFT_PER_M * self._ref_path
+            + self._DRIFT_M_PER_RAD * self._ref_turn,
+            r_yaw
+            + self._DRIFT_YAW_PER_RAD * self._ref_turn
+            + self._DRIFT_YAW_PER_M * self._ref_path,
+        )
+
+    # Without a well-confirmed pose for a while, something odometry cannot
+    # see may have happened (a wheel spinning in place, the robot carried):
+    # the reach given to the lost filter also grows with time.
+    _DRIFT_REACH_PER_S = 0.05
+
+    def pose_reach_m(self) -> Optional[float]:
+        """How far the robot can be from the published pose (None: not known).
+
+        Twice the drift radius (the pose and the robot are each within it of
+        the reference), plus an allowance for the time since the reference.
+        """
+        with self._lock:
+            if not self._drift_budget_on():
+                return None
+            r_xy, _r_yaw = self._drift_radius()
+            waited = max(0.0, time.monotonic() - self._ref_at)
+            return 2.0 * r_xy + self._DRIFT_REACH_PER_S * waited
+
+    def _drift_off(self, pose: conv.Pose2D) -> tuple:
+        """How far ``pose`` is from the reference carried here by odometry."""
+        ref = conv.compose_poses(self._ref_T, self._odom_chain)
+        return (
+            math.hypot(pose.x - ref.x, pose.y - ref.y),
+            abs(conv.normalize_angle(pose.theta - ref.theta)),
+        )
+
+    def _outside_drift(self, pose: conv.Pose2D) -> bool:
+        off_xy, off_yaw = self._drift_off(pose)
+        r_xy, r_yaw = self._drift_radius()
+        return off_xy > r_xy or off_yaw > r_yaw
+
+    def _within_drift(self, pose: conv.Pose2D) -> conv.Pose2D:
+        """``pose`` pulled back inside the radius when it is outside."""
+        ref = conv.compose_poses(self._ref_T, self._odom_chain)
+        r_xy, r_yaw = self._drift_radius()
+        dx, dy = pose.x - ref.x, pose.y - ref.y
+        d = math.hypot(dx, dy)
+        dth = conv.normalize_angle(pose.theta - ref.theta)
+        if d <= r_xy and abs(dth) <= r_yaw:
+            return pose
+        self._drift_stats["clipped"] += 1
+        if d > r_xy:
+            dx, dy = dx * r_xy / d, dy * r_xy / d
+        dth = max(-r_yaw, min(r_yaw, dth))
+        return conv.Pose2D(
+            ref.x + dx, ref.y + dy, conv.normalize_angle(ref.theta + dth)
+        )
+
+    def _note_fit_for_anchor(self) -> None:
+        """After a correction: a run of good fits makes this pose the reference."""
+        good = (
+            self._fine_from_prior
+            and math.isfinite(self._fine_share)
+            and self._fine_share >= self._DRIFT_ANCHOR_SHARE
+        )
+        self._anchor_streak = self._anchor_streak + 1 if good else 0
+        if self._anchor_streak >= self._DRIFT_ANCHOR_FITS:
+            self._anchor_locked(self._pose, seed=False)
+
+    def _fine_match_on(self) -> bool:
+        return bool(getattr(self._cfg, "fine_match", False)) and (
+            self._mode == MODE_LOCALIZING
+        )
+
+    def _fine_field_for(self, occ_map: OccupancyMap) -> np.ndarray:
+        """Distance-to-wall field for ``occ_map``, built once per match grid."""
+        if self._fine_field_map is not occ_map or self._fine_field is None:
+            t0 = perf_counter()
+            self._fine_field = scan_match.wall_field(occ_map)
+            self._fine_field_map = occ_map
+            self._fine_stats["fields"] += 1
+            self._fine_stats["field_s"] += perf_counter() - t0
+        return self._fine_field
+
+    def _fine_polish(
+        self, occ_map: OccupancyMap, found: tuple, scan_pose: conv.Pose2D
+    ) -> tuple:
+        """The pose for this scan, by ``scan_match.fine_fit``.
+
+        With ``_FINE_FROM_PRIOR`` the fit starts from the predicted pose and,
+        when it holds, is the answer: the grid search's own answer is not
+        consulted. That search takes the best score in a window of 20-60 cm,
+        and in a room whose furniture moved the best score is often a wrong
+        pose (from 3 cm off the truth it answered more than 10 cm wrong on 13
+        to 20% of LILocBench's moved-furniture scans, up to 1 m; the fit from
+        the same start stayed within 12 cm, 3 cm rms). The grid answer is
+        used when the fit declines: too few returns near a wall, or a pose
+        more than a polish away.
+        """
+        pose, score, prior_score, rival, used = found
+        self._fine_from_prior = False
+        self._fine_vetted = False
+        if self._FINE_FROM_PRIOR:
+            t0 = perf_counter()
+            field = self._fine_field_for(occ_map)
+            stats = self._fine_stats
+            stats["calls"] += 1
+            local = scan_match.fine_fit(occ_map, field, used, scan_pose)
+            if local is not None:
+                local_cost, local_inliers = local.cost, local.inliers
+            else:
+                local_cost, local_inliers = scan_match.fine_cost(
+                    occ_map, field, used, scan_pose
+                )
+            out = None
+            if pose is not None:
+                # The grid search proposes; its pose counts only if, closed
+                # the same way, it explains the scan clearly better.
+                closed = scan_match.fine_fit(occ_map, field, used, pose)
+                if closed is not None:
+                    cand, cost, inliers = closed.pose, closed.cost, closed.inliers
+                else:
+                    cand = pose
+                    cost, inliers = scan_match.fine_cost(occ_map, field, used, pose)
+                if (
+                    cost < self._FINE_VET_RATIO * local_cost
+                    and inliers >= local_inliers
+                ):
+                    stats["vetted"] += 1
+                    self._fine_vetted = True
+                    out = (cand, score, prior_score, rival, used)
+            self._fine_share = float("nan")
+            if out is None and local is not None:
+                stats["from_prior"] += 1
+                self._fine_from_prior = True
+                self._fine_share = local.inliers / float(max(1, local.points))
+                out = (local.pose, score, prior_score, rival, used)
+            if out is None:
+                stats["refused"] += 1
+                out = (None, score, prior_score, rival, used)
+            else:
+                stats["applied"] += 1
+            stats["s"] += perf_counter() - t0
+            return out
+        best = max(
+            float(score) if math.isfinite(score) else float("-inf"),
+            float(prior_score) if math.isfinite(prior_score) else float("-inf"),
+        )
+        if best < self._FINE_MIN_GRID_SCORE:
+            return found
+        t0 = perf_counter()
+        field = self._fine_field_for(occ_map)
+        starts = [pose if pose is not None else scan_pose]
+        if self._FINE_FROM_BOTH and pose is not None:
+            starts.append(scan_pose)
+        fits = [
+            fit
+            for fit in (
+                scan_match.fine_fit(occ_map, field, used, start) for start in starts
+            )
+            if fit is not None
+        ]
+        stats = self._fine_stats
+        stats["calls"] += 1
+        stats["s"] += perf_counter() - t0
+        if not fits:
+            stats["refused"] += 1
+            return found
+        fit = min(fits, key=lambda f: f.cost)
+        stats["applied"] += 1
+        return (fit.pose, score, prior_score, rival, used)
+
+    # -- learned changes (localizing mode) ----------------------------------
+    # A match whose pose explains this much of the scan confirms the pose.
+    # Score = explained - 0.7 x unexplained: 0.6 is 76% explained.
+    _LEARN_ANCHOR_SCORE = 0.6
+    # Scans are learned only this far (path length) past the last confirmed
+    # pose: in a changed room the pose rides on odometry, which holds a few
+    # meters, and a pose dragged off by the old map must not be written down.
+    _LEARN_MAX_TRAVEL_M = 3.0
+    _LEARN_PERIOD_S = 0.5
+
+    def _learn_changes_on(self) -> bool:
+        return bool(getattr(self._cfg, "learn_changes", False)) and (
+            self._mode == MODE_LOCALIZING
+        )
+
+    def set_learning_allowed(self, allowed: bool) -> None:
+        """The service's say (the lost filter is watching, not searching)."""
+        self._learn_allowed = bool(allowed)
+
+    def _match_source_locked(self) -> LogOddsGrid:
+        """What the scan matcher reads: the map, or its copy with learned changes."""
+        learned = self._learned
+        if learned is not None and self._learned_from is self._grid:
+            return learned
+        return self._grid
+
+    def _maybe_learn_change(
+        self,
+        scan: conv.LaserScan2D,
+        capture_motion: Optional[conv.Pose2D],
+        prior_score: float,
+        now: float,
+        epoch: int,
+    ) -> None:
+        """Paint ``scan`` into the matcher's copy of the map while the pose is trusted."""
+        stats = self._learn_stats
+        with self._lock:
+            chain = self._odom_chain
+            last = self._learn_chain_at
+            self._learn_chain_at = chain
+            if last is not None:
+                self._learn_travel_m += math.hypot(chain.x - last.x, chain.y - last.y)
+            if math.isfinite(prior_score) and prior_score >= self._LEARN_ANCHOR_SCORE:
+                self._learn_travel_m = 0.0
+            trusted = (
+                self._learn_allowed
+                and self._learn_travel_m <= self._LEARN_MAX_TRAVEL_M
+                and self._calm_for_correction()
+                and self._pose_epoch == epoch
+            )
+            if not trusted or now - self._learn_last_at < self._LEARN_PERIOD_S:
+                stats["held"] += 0 if trusted else 1
+                return
+            self._learn_last_at = now
+            pose = self._pose
+            if capture_motion is not None:
+                pose = conv.compose_poses(pose, conv.invert_pose(capture_motion))
+            from_grid = self._grid
+            src = self._match_source_locked()
+        touched: list = []
+        painted = occ.insert_scan(
+            occ.copy_grid(src),
+            pose.x,
+            pose.y,
+            pose.theta,
+            np.asarray(scan.ranges, dtype=float),
+            float(scan.angle_min),
+            float(scan.angle_increment),
+            range_min=float(scan.range_min),
+            range_max=float(scan.range_max) if math.isfinite(scan.range_max) else 30.0,
+            touched=touched,
+        )
+        with self._lock:
+            if self._grid is not from_grid or self._pose_epoch != epoch:
+                return
+            self._learned = painted
+            self._learned_from = from_grid
+            self._invalidate_occ_cache(touched=touched)
+        stats["painted"] += 1
+
+    def _match_pose_on_grid(
+        self, occ_map: OccupancyMap, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
+    ) -> tuple:
         lookup = self._occupied_lookup_for(occ_map)
         merged = scan_match.refine_pose(
             occ_map, scan, scan_pose, occupied_lookup=lookup
@@ -4465,6 +4837,31 @@ class BuiltinSlamEngine:
     # drift outrun the correction rate (pose "arrived" before the robot).
     _SMALL_CORRECTION_M = 0.15
     _SMALL_CORRECTION_RAD = math.radians(8.0)
+    # Share of a drift-sized correction taken per match.
+    _DRIFT_BLEND = 0.6
+    # With ``trust_by_fit``: the share of judged returns the map explains
+    # (score = explained - 0.7 x unexplained) at which a correction is taken
+    # in full, and below which only ``_TRUST_FLOOR`` of it is. A room that
+    # matches its map explains 85-95% at the true pose; one whose furniture
+    # moved, 40-85%, and there a pose 17 cm off can fit better than the true one.
+    _TRUST_FULL_SHARE = 0.85
+    _TRUST_NONE_SHARE = 0.55
+    _TRUST_FLOOR = 0.1
+
+    def _correction_trust(self) -> float:
+        """How much of a drift correction to take, from how well the map fits."""
+        if not (
+            bool(getattr(self._cfg, "trust_by_fit", False))
+            and self._mode == MODE_LOCALIZING
+        ):
+            return 1.0
+        score = float(self._last_match_score)
+        if not math.isfinite(score):
+            return self._TRUST_FLOOR
+        share = (score + 0.7) / 1.7
+        span = self._TRUST_FULL_SHARE - self._TRUST_NONE_SHARE
+        t = (share - self._TRUST_NONE_SHARE) / span
+        return float(min(1.0, max(self._TRUST_FLOOR, t)))
 
     # Continuous local refine is only trusted as drift tracking when the
     # published pose already explains the scan. Below this, odom-only until
@@ -4722,13 +5119,18 @@ class BuiltinSlamEngine:
         matched: Optional[conv.Pose2D],
         driving: bool,
     ) -> bool:
+        if self._DRIFT_BUDGET and self._fine_match_on() and self._ref_T is None:
+            # A pose restored with the map: the first reference, as a seed.
+            self._anchor_locked(predicted, seed=True)
         if matched is None:
             return self._hold(predicted)
 
         # A scan taken mid-spin is smeared and lags the wheels; matching it
         # pulls the heading back toward where the turn started. Odometry
         # carries the turn and the first still scan settles it.
-        if not self._calm_for_correction():
+        if not self._calm_for_correction() and not (
+            self._FINE_THROUGH_TURNS and (self._fine_from_prior or self._fine_vetted)
+        ):
             return self._hold(predicted)
         # During MoveOnMap / routes the pose keeps following odometry and a
         # match may pull it back by a drift-sized step. A wide sideways search
@@ -4742,6 +5144,11 @@ class BuiltinSlamEngine:
         prior = float(self._last_prior_score)
         prior_ok = math.isfinite(prior) and prior >= self._PRIOR_TRUST_SCORE
         strong = self._match_is_strong()
+        if self._FINE_TRUSTS_ITSELF and (self._fine_from_prior or self._fine_vetted):
+            # The fit's own evidence stands in for the grid score, which in a
+            # changed room is low at the true pose too.
+            prior_ok = True
+            strong = strong or self._fine_vetted
 
         if small:
             # Bad prior while idle/paused: never creep toward twins.
@@ -4757,10 +5164,13 @@ class BuiltinSlamEngine:
             self._pose = self._blend_pose(
                 predicted,
                 matched,
-                alpha=0.6,
+                alpha=self._DRIFT_BLEND * self._correction_trust(),
                 max_xy=self._SMALL_CORRECTION_M,
                 max_yaw=self._SMALL_CORRECTION_RAD,
             )
+            if self._drift_budget_on():
+                self._pose = self._within_drift(self._pose)
+                self._note_fit_for_anchor()
             if driving:
                 self._drive_applies += 1
             return True
@@ -4775,18 +5185,22 @@ class BuiltinSlamEngine:
             return self._hold(predicted)
         if driving and not strong:
             return self._hold(predicted)
+        if self._drift_budget_on() and self._outside_drift(matched):
+            # Farther than odometry can have drifted: not a correction. A
+            # robot that is truly elsewhere is the lost filter's to find.
+            self._drift_stats["refused"] += 1
+            return self._hold(predicted)
 
-        if self._pending_match is not None and self._poses_agree(
-            matched, self._pending_match
-        ):
+        expected = self._pending_carried(predicted)
+        if expected is not None and self._poses_agree(matched, expected):
             self._pending_count += 1
-            self._pending_match = matched
         else:
-            self._pending_match = matched
             self._pending_count = 1
+        self._pending_match = matched
 
         if self._pending_count < 2:
             self._pose = predicted
+            self._pending_from = predicted
             return False
 
         if driving:
@@ -4799,9 +5213,35 @@ class BuiltinSlamEngine:
         self._pose = self._blend_pose(
             predicted, matched, alpha=0.6, max_xy=max_xy, max_yaw=max_yaw
         )
+        if self._drift_budget_on():
+            self._pose = self._within_drift(self._pose)
+            self._anchor_streak = 0
+        self._pending_from = self._pose
         # Keep the streak so a persistent target keeps applying every match.
         self._pending_count = 2
         return True
+
+    # Two frames agree when the second match is where the first one would be
+    # after the robot's motion since. Compared in place, the matches of a
+    # robot driving at 0.45 m/s are 15-30 cm apart and never agreed, so a
+    # correction past the drift size was never confirmed while moving: on
+    # LILocBench the matcher answered within 3 cm of the truth for 20 s
+    # running, scoring 0.6-0.77, while the pose stayed 40-75 cm off.
+    _PENDING_FOLLOWS_ODOMETRY = True
+
+    def _pending_carried(self, predicted: conv.Pose2D) -> Optional[conv.Pose2D]:
+        """The pending match, carried along the odometry driven since it was made."""
+        pending = self._pending_match
+        if pending is None:
+            return None
+        at = self._pending_from
+        if at is None or not (self._PENDING_FOLLOWS_ODOMETRY and self._fine_match_on()):
+            # Without the fit vetting what the grid search proposes, confirming
+            # its answers on the move let wrong ones through in changed rooms.
+            return pending
+        return conv.compose_poses(
+            pending, conv.compose_poses(conv.invert_pose(at), predicted)
+        )
 
     def _hold(self, predicted: conv.Pose2D) -> bool:
         """Stay on odometry and forget any half-confirmed jump."""

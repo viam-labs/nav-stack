@@ -572,8 +572,14 @@ class LostFilter:
         odom: conv.Pose2D,
         scan: Optional[conv.LaserScan2D],
         tracker: conv.Pose2D,
+        reach: Optional[float] = None,
     ) -> Optional[Handover]:
-        """Advance on the newest odometry and scan; a pose for the tracker, if any."""
+        """Advance on the newest odometry and scan; a pose for the tracker, if any.
+
+        ``reach``: how far the robot can be from ``tracker``, when the tracker
+        knows (it was well confirmed a while ago and odometry has carried it
+        since). A background check does not move the tracker farther.
+        """
         o = np.array([odom.x, odom.y, odom.theta], dtype=float)
         moved = self.pf.odometry(odom)
         if scan is None:
@@ -607,6 +613,17 @@ class LostFilter:
             self._quiet_until = now + self.CHECK_COOLDOWN_S
             self._note(
                 now, "background check agrees with the tracker; the room has changed"
+            )
+            return None
+        if reach is not None and apart > reach:
+            # A changed room can fit another place on the old map better than
+            # itself; odometry says the robot cannot have got there.
+            self.phase = WATCHING
+            self._quiet_until = now + self.CHECK_COOLDOWN_S
+            self._note(
+                now,
+                f"background check found ({found.x:.2f}, {found.y:.2f}), {apart:.1f} m "
+                f"away, but the robot is within {reach:.1f} m of the tracker; tracker kept",
             )
             return None
         new_fit = self._recent_fit(found, o)

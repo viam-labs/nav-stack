@@ -966,6 +966,18 @@ class SlamConfig:
     # background when the scans stop fitting (slam_builtin/lost_filter.py).
     lost_filter: bool = True
     lost_filter_rate_hz: float = 10.0
+    # Fine fit (localizing mode only): after each grid match, close the last
+    # few centimeters on the walls' distance field (scan_match.fine_fit).
+    fine_match: bool = False
+    # Localizing mode: take a share of each drift-sized correction that
+    # shrinks with the share of the scan the map explains, so a room whose
+    # furniture moved cannot drag the pose along.
+    trust_by_fit: bool = False
+    # Localizing mode: while the pose is trusted, paint scans into a copy of
+    # the map that only the scan matcher reads, so furniture seen in a new
+    # place stops pulling on the next visit. The saved and published maps
+    # are not changed.
+    learn_changes: bool = False
     # Periodic localization drift watchdog (localizing mode only). Runs a cheap
     # local scan-match on an interval and re-localizes when pose has drifted.
     periodic_relocalize: bool = True
