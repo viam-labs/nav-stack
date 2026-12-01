@@ -225,6 +225,14 @@ def test_nav_scenario_obstacle_sequence(monkeypatch, scenario: Scenario):
     assert r.contacts == 0, "body contact: " + d
     if (scenario.nav_overrides or {}).get("kinematics") == "ackermann":
         assert r.spin_requests == 0, f"{r.spin_requests} turn-in-place requests: " + d
+        if scenario.expect_state == "succeeded":
+            yaw_err = math.atan2(
+                math.sin(r.final_pose.theta - goal.theta),
+                math.cos(r.final_pose.theta - goal.theta),
+            )
+            assert abs(yaw_err) <= 0.35, (
+                f"final heading off by {math.degrees(yaw_err):.0f} deg: " + d
+            )
     allowed = (
         (scenario.expect_state,)
         if isinstance(scenario.expect_state, str)

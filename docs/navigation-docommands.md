@@ -260,6 +260,8 @@ Direct map-frame approach without full builtin planning (useful for short hops /
 
 With `wait: false`, starts a background task and returns `{ "status": "navigating", ... }` immediately.
 
+On car-like (`ackermann`) bases these stop at the position without aligning heading, and can circle until the timeout if the goal is inside the turning circle; use the navigation service for those cases.
+
 ---
 
 ## Suspend / resume

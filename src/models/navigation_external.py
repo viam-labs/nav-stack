@@ -205,9 +205,14 @@ class ExternalNavigationService(NavServiceBase):
         register_nav_viz(self.name, viz)
         register_nav_host(self.name, host)
         self._refresh_zone_masks()
+        r_min = (
+            f", R_min={ext.nav.min_turning_radius_m} m"
+            if ext.nav.min_turning_radius_m
+            else ""
+        )
         LOGGER.info(
             f"nav-stack navigation-external '{self.name}' configured "
-            f"({ext.nav.kinematics}, nav_backend=builtin) against "
+            f"({ext.nav.kinematics}{r_min}, nav_backend=builtin) against "
             f"SLAM service {ext.slam_service!r}"
         )
 

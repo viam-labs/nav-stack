@@ -277,8 +277,11 @@ class NavigationService(NavServiceBase):
         register_nav_host(self.name, host)
         self._refresh_zone_masks()
         self._schedule_framesystem_footprint(loop)
+        r_min = (
+            f", R_min={cfg.min_turning_radius_m} m" if cfg.min_turning_radius_m else ""
+        )
         LOGGER.info(
-            f"nav-stack navigation '{self.name}' configured ({cfg.kinematics}, "
+            f"nav-stack navigation '{self.name}' configured ({cfg.kinematics}{r_min}, "
             f"nav_backend=builtin, ViamWorldIO)"
         )
 
