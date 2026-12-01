@@ -6,14 +6,46 @@ import math
 
 import numpy as np
 
+from src.geom import conversions as conv
 from tools.fetch_openloris import (
     BODY_FROM_OPTICAL,
     _matrix_quat,
     _quat_matrix,
     _tf_entry,
+    measure_scan_shift,
 )
 from tools.vision_eval.challenge import START_TIMES, start_times
 from tools.vision_eval.lilocbench import _transform
+
+from .test_fine_fit import FURNITURE, ROOM, _occupancy, _scan
+
+
+def _turning(t: float) -> conv.Pose2D:
+    """A robot turning on the spot at 30 deg/s, then 10 deg/s, near the room's middle."""
+    yaw = math.radians(30.0) * min(t, 4.0) + math.radians(10.0) * max(0.0, t - 4.0)
+    return conv.Pose2D(0.3 + 0.02 * t, -0.4, conv.normalize_angle(yaw))
+
+
+def test_a_scan_stamped_early_is_measured_against_the_map():
+    occ = _occupancy(ROOM, FURNITURE)
+    stamps = np.arange(1.0, 7.0, 0.1)
+    # Each scan was taken half a second after its stamp says.
+    late = [(float(t), _scan(_turning(t + 0.5), ROOM, FURNITURE)) for t in stamps]
+    shift, judged = measure_scan_shift(occ, late, _turning)
+    assert judged >= 10
+    assert shift is not None and abs(shift - 0.5) <= 0.025
+    on_time = [(float(t), _scan(_turning(t), ROOM, FURNITURE)) for t in stamps]
+    shift, _judged = measure_scan_shift(occ, on_time, _turning)
+    assert shift is not None and abs(shift) <= 0.025
+    # Driving straight shows nothing: no shift is claimed.
+    straight = [
+        (float(t), _scan(conv.Pose2D(0.1 * t, 0.0, 0.0), ROOM, FURNITURE))
+        for t in stamps
+    ]
+    shift, _judged = measure_scan_shift(
+        occ, straight, lambda t: conv.Pose2D(0.1 * t, 0.0, 0.0)
+    )
+    assert shift is None
 
 
 def test_a_transform_written_for_the_harness_reads_back_the_same():

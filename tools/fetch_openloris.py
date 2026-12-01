@@ -3,6 +3,7 @@
     python tools/fetch_openloris.py                        # office scene into ~/datasets/openloris
     python tools/fetch_openloris.py --camera-hz 2          # more camera frames
     python tools/fetch_openloris.py --map-from office1-1   # the run the reference map is drawn from
+    python tools/fetch_openloris.py --no-convert           # redraw the map, recheck scan stamps
 
 Needs the ``rosbags`` package (``pip install rosbags``) to read the ROS bags.
 
@@ -31,6 +32,11 @@ experiment in tools/eval_vision.py reads it unchanged (``--data``):
 
 and ``<data>/map_office/``: an occupancy map drawn from ``--map-from``'s scans
 at their ground-truth poses, the map the other runs localize in.
+
+Then each other run's scan stamps are checked against that map (see
+``restamp_scans``): office1-6 and office1-7 were recorded with scan stamps
+about 0.8 s early, and are corrected (``stamp_shift_s`` in
+``laser_specs.yaml``) so every localizer reads scans taken when they say.
 """
 
 from __future__ import annotations
@@ -41,7 +47,7 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import yaml
@@ -62,6 +68,13 @@ MAP_RESOLUTION = 0.05
 # runs are 12-53 s long, so one start every 15 s that leaves 15 s to go.
 START_EVERY_S = 15.0
 START_LEAVES_S = 15.0
+# Scan clock check: shifts tried, the turn rate that makes a shift show, and
+# the smallest measured shift that is corrected (the steps are 25 ms; across a
+# run's turning scans the measurements spread about 30 ms).
+SHIFTS_S = np.arange(-1.2, 1.2001, 0.025)
+SHIFT_MIN_TURN_DEG_S = 12.0
+SHIFT_MIN_SCANS = 10
+SHIFT_MIN_S = 0.05
 
 
 def _stamp(header) -> float:
@@ -172,6 +185,12 @@ def download(data: Path, scene: str) -> List[Path]:
     return want
 
 
+def _write_ranges(path: Path, stamps: np.ndarray, ranges: np.ndarray) -> None:
+    with path.open("w") as fh:
+        for stamp, row in zip(stamps, ranges):
+            fh.write(f"{stamp:.9f} " + " ".join(f"{r:.8e}" for r in row) + "\n")
+
+
 def convert(bag: Path, out: Path, *, camera_hz: float) -> dict:
     """One bag into LILocBench's layout under ``out``. Returns a short summary."""
     from rosbags.highlevel import AnyReader
@@ -271,9 +290,11 @@ def convert(bag: Path, out: Path, *, camera_hz: float) -> dict:
     lidar = out / "laser_scan_front"
     lidar.mkdir(exist_ok=True)
     (lidar / "laser_specs.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
-    with (lidar / "ranges.txt").open("w") as fh:
-        for stamp, ranges in scans:
-            fh.write(f"{stamp:.9f} " + " ".join(f"{r:.8e}" for r in ranges) + "\n")
+    _write_ranges(
+        lidar / "ranges.txt",
+        np.array([s for s, _r in scans]),
+        np.stack([r for _s, r in scans]),
+    )
 
     odom_dir = out / "dingo_velocity_controller"
     odom_dir.mkdir(exist_ok=True)
@@ -387,6 +408,77 @@ def draw_map(data: Path, run: str) -> Path:
     return folder
 
 
+def measure_scan_shift(
+    ref, scans: Sequence[Tuple[float, object]], truth: Callable[[float], object]
+) -> Tuple[Optional[float], int]:
+    """How much later than its stamp each scan was taken: (seconds, scans judged).
+
+    For every scan taken while turning, the shift of ground truth at which
+    the scan sits best on ``ref``'s walls; the median over the run. A turn
+    is where a clock error shows: at 30 deg/s, 0.1 s is 3 degrees. ``None``
+    when the run turns too little to tell.
+    """
+    from src.slam_builtin import scan_match
+
+    field = scan_match.wall_field(ref)
+    best = []
+    for stamp, scan in scans:
+        a, b = truth(stamp), truth(stamp + 0.05)
+        if a is None or b is None or scan is None:
+            continue
+        rate = abs(
+            math.degrees(
+                math.atan2(math.sin(b.theta - a.theta), math.cos(b.theta - a.theta))
+            )
+        )
+        if rate / 0.05 < SHIFT_MIN_TURN_DEG_S:
+            continue
+        costs = []
+        for dt in SHIFTS_S:
+            pose = truth(stamp + float(dt))
+            costs.append(
+                scan_match.fine_cost(ref, field, scan, pose)[0]
+                if pose is not None
+                else math.inf
+            )
+        best.append(float(SHIFTS_S[int(np.argmin(costs))]))
+    if len(best) < SHIFT_MIN_SCANS:
+        return None, len(best)
+    return float(np.median(best)), len(best)
+
+
+def restamp_scans(data: Path, run: str) -> Optional[float]:
+    """Correct ``run``'s scan stamps by the shift measured against the reference map.
+
+    In office1-6 and office1-7 the recorded scan stamps are about 0.8 s
+    early against odometry and ground truth (which agree within 20 ms in
+    every run); a localizer fed them matches each turning scan at a pose a
+    quarter turn back. The bags carry no other clock (their record times are
+    the header stamps), so the shift is measured from the data. The stamps in
+    ``ranges.txt`` are moved by it and the total is kept in
+    ``laser_specs.yaml`` as ``stamp_shift_s``. Returns the shift applied
+    (None: none needed or measurable).
+    """
+    from tools.vision_eval.lilocbench import LilocSequence, load_reference_map
+
+    seq = LilocSequence(data, run)
+    seq.lidars = ("front",)
+    seq.deskew = None
+    lidar = seq._load_lidars()[0]  # noqa: SLF001
+    scans = [(float(t), seq.scan(float(t))) for t in lidar.stamps[::4]]
+    shift, _judged = measure_scan_shift(load_reference_map(data), scans, seq.gt_pose)
+    if shift is None or abs(shift) < SHIFT_MIN_S:
+        return None
+    folder = data / run / "laser_scan_front"
+    spec = yaml.safe_load((folder / "laser_specs.yaml").read_text())
+    spec["stamp_shift_s"] = round(float(spec.get("stamp_shift_s", 0.0)) + shift, 4)
+    raw = np.loadtxt(folder / "ranges.txt", dtype=np.float64)
+    raw[:, 0] += shift
+    _write_ranges(folder / "ranges.txt", raw[:, 0], raw[:, 1:])
+    (folder / "laser_specs.yaml").write_text(yaml.safe_dump(spec, sort_keys=False))
+    return shift
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--data", type=Path, default=DEFAULT_DATA)
@@ -401,17 +493,43 @@ def main(argv=None) -> int:
         help="colour+depth frames kept per second",
     )
     ap.add_argument("--map-from", default="office1-1")
+    ap.add_argument(
+        "--no-convert",
+        action="store_true",
+        help="keep the runs already converted under --data (map and stamps only)",
+    )
+    ap.add_argument(
+        "--no-restamp",
+        action="store_true",
+        help="keep the scan stamps as recorded",
+    )
     args = ap.parse_args(argv)
     data = args.data.expanduser().resolve()
-    bags = download(data, args.scene)
-    runs = args.sequences or [b.stem for b in bags]
-    for run in runs:
-        summary = convert(
-            data / "raw" / "bags" / f"{run}.bag", data / run, camera_hz=args.camera_hz
-        )
-        print(f"{run}: {summary}", flush=True)
+    if args.no_convert:
+        runs = args.sequences or [
+            r for r in SCENES[args.scene][1] if (data / r / "laser_scan_front").is_dir()
+        ]
+    else:
+        bags = download(data, args.scene)
+        runs = args.sequences or [b.stem for b in bags]
+        for run in runs:
+            summary = convert(
+                data / "raw" / "bags" / f"{run}.bag",
+                data / run,
+                camera_hz=args.camera_hz,
+            )
+            print(f"{run}: {summary}", flush=True)
     folder = draw_map(data, args.map_from)
     print(f"reference map drawn from {args.map_from} -> {folder}")
+    if not args.no_restamp:
+        # The map run's scans drew the map at their stamps: its own clock is
+        # the reference the others are checked against.
+        for run in runs:
+            if run == args.map_from:
+                continue
+            shift = restamp_scans(data, run)
+            note = f"moved {shift:+.3f} s" if shift is not None else "kept"
+            print(f"{run}: scan stamps {note}", flush=True)
     return 0
 
 

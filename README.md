@@ -953,7 +953,10 @@ same office over several days, with motion-capture ground truth.
 draws a reference map from `office1-1`; then pass
 `--data ~/datasets/openloris --lidars front` and `office1-*` queries. Its
 other scenes' ground truth was made by laser SLAM on the same lidar, so they
-are not used.
+are not used. `office1-6` and `office1-7` were recorded with scan stamps
+about 0.8 s early against odometry and ground truth; the script measures each
+run's shift against the map and corrects it (`--no-restamp` keeps them as
+recorded, `--no-convert` rechecks runs already converted).
 
 Before a SLAM change, run the regression check. It maps `mapping`,
 `static_0` and `dynamics_0` (people walking) from scratch, and runs
