@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
+import yaml
 
 # (meters, degrees, score), tightest first, as the public configuration sets them.
 BANDS: Tuple[Tuple[float, float, float], ...] = (
@@ -36,6 +37,21 @@ START_TIMES = {
     "lt_changes_0": (0.0, 120.0, 240.0),
     "lt_changes_dynamics_0": (0.0, 120.0, 240.0),
 }
+
+
+def start_times(data: Path, seq: str) -> Tuple[float, ...]:
+    """When the challenge starts each run of ``seq``, in seconds from its first pose.
+
+    LILocBench's runs use the challenge's own times; another dataset laid out
+    the same way names them in ``<seq>/challenge_starts.yaml``
+    (tools/fetch_openloris.py writes one).
+    """
+    if seq in START_TIMES:
+        return START_TIMES[seq]
+    f = Path(data) / seq / "challenge_starts.yaml"
+    if f.is_file():
+        return tuple(float(v) for v in yaml.safe_load(f.read_text())["starts_s"])
+    return ()
 
 
 def load_tum(path: Path) -> Tuple[np.ndarray, np.ndarray]:
@@ -112,7 +128,19 @@ def score_submission(submission: Path, gt_dir: Path) -> Dict:
     """Challenge scores for a submission folder (``<sequence>/run_<k>.txt``)."""
     out: Dict = {"sequences": {}, "groups": {}}
     group_tot: Dict[str, List[float]] = {}
-    for seq, starts in START_TIMES.items():
+    sub_dir = Path(submission)
+    names = (
+        list(START_TIMES)
+        + sorted(
+            p.name
+            for p in sub_dir.iterdir()
+            if p.is_dir() and p.name not in START_TIMES
+        )
+        if sub_dir.is_dir()
+        else list(START_TIMES)
+    )
+    for seq in names:
+        starts = start_times(gt_dir, seq)
         gt_file = Path(gt_dir) / seq / "gt_poses.txt"
         if not gt_file.is_file():
             continue

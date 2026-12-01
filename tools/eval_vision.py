@@ -65,6 +65,8 @@ LOCALIZERS = {
     "periodic relocalize",
     "emcl2": "a particle filter with expansion resetting (after Ueda's emcl2), "
     "for comparison",
+    "amcl": "adaptive Monte Carlo localization written from its published "
+    "algorithm (ROS AMCL's defaults), for comparison",
 }
 
 
@@ -211,6 +213,7 @@ def _run_challenge(args, cache: Path) -> int:
         START_TIMES,
         groups_line,
         score_submission,
+        start_times,
         write_tum,
     )
 
@@ -234,7 +237,7 @@ def _run_challenge(args, cache: Path) -> int:
                 if args.lost_filter_camera:
                     mapping = LilocSequence(args.data, args.mapping, camera=args.camera)
                     camera = CameraCheck(seq, mapping, cache)
-                for k, start in enumerate(START_TIMES[seq_name], 1):
+                for k, start in enumerate(start_times(args.data, seq_name), 1):
                     run = track(
                         seq,
                         ref,
