@@ -3,17 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import random
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 
 from src.config import ACKERMANN, NavConfig
+from src.nav.control import maneuver as mv
+from src.nav.control.footprint_guard import FootprintGuard, GuardConfig
 from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
 from src.nav.motion import base_envelope as env
 from src.nav.motion.simple_motion import DriveCommand
+from src.nav.types import Pose2D
 
 ACK = {"kinematics": "ackermann", "min_turning_radius_m": 0.8}
 
@@ -147,3 +153,92 @@ def test_supervisor_passes_radius_to_guard_and_follower():
         abs(sup._guard.cfg.padding_m - plain._guard.cfg.padding_m - d * d / (2 * R))
         < 1e-9
     )
+
+
+HL, HW = 0.36, 0.295
+START = Pose2D(0.0, 0.0, 0.0)
+
+
+def _car_guard():
+    return FootprintGuard(
+        GuardConfig(
+            length_m=2 * HL, width_m=2 * HW, padding_m=0.04, min_turn_radius_m=R
+        )
+    )
+
+
+def _line(x0, y0, x1, y1):
+    n = max(2, int(math.hypot(x1 - x0, y1 - y0) / 0.03))
+    return [
+        [x0 + (x1 - x0) * i / (n - 1), y0 + (y1 - y0) * i / (n - 1)] for i in range(n)
+    ]
+
+
+def _corridor(width, x0=-3.0, x1=3.0):
+    h = width / 2
+    return np.array(_line(x0, h, x1, h) + _line(x0, -h, x1, -h))
+
+
+def _replay(plan, pose=START):
+    """End pose of following ``plan`` exactly."""
+    x, y, th = pose.x, pose.y, pose.theta
+    for seg in plan:
+        assert seg.kind not in (mv.LEFT, mv.RIGHT), "turned in place"
+        if seg.kind in (mv.FORWARD, mv.BACK):
+            s = seg.amount if seg.kind == mv.FORWARD else -seg.amount
+            x, y = x + s * math.cos(th), y + s * math.sin(th)
+            continue
+        steps = round(seg.amount / mv.STEP_RAD)
+        d, st = mv.ARCS[seg.kind]
+        for _ in range(steps):
+            x, y, th = mv.arc_end(x, y, th, d, st, R)
+    return Pose2D(x, y, th)
+
+
+def test_hallway_turnaround_is_a_multi_point_turn():
+    pts = _corridor(2.5 * R)
+    plan = mv.plan_maneuver(_car_guard(), START, pts, Pose2D(-3.0, 0.0, 0.0))
+    assert plan is not None and len(plan) >= 3
+    end = _replay(plan)
+    bearing = math.atan2(-end.y, -3.0 - end.x) - end.theta
+    assert abs(math.atan2(math.sin(bearing), math.cos(bearing))) <= mv.GOAL_TOL_RAD
+
+
+def test_too_narrow_to_turn_has_no_plan():
+    assert (
+        mv.plan_maneuver(_car_guard(), START, _corridor(0.8), Pose2D(-3.0, 0.0, 0.0))
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "goal", [Pose2D(0.6, 0.4, math.pi / 2), Pose2D(0.05, 0.0, math.pi / 4)]
+)
+def test_reach_pose_parks_within_tolerance(goal):
+    g = _car_guard()
+    plan = mv.plan_maneuver(g, START, np.zeros((0, 2)), None, goal_pose=goal)
+    assert plan is not None
+    end = _replay(plan)
+    assert (
+        math.hypot(end.x - goal.x, end.y - goal.y)
+        <= max(g.cfg.goal_xy_tol_m, 2 * mv._CELL_M) + 1e-6
+    )
+    yaw = math.atan2(math.sin(end.theta - goal.theta), math.cos(end.theta - goal.theta))
+    assert abs(yaw) <= max(g.cfg.goal_yaw_tol_rad, 0.6 * mv.STEP_RAD) + 1e-6
+
+
+def test_car_search_is_fast_enough_for_the_control_loop():
+    # Worst case: closed all round, so the whole reachable space is searched.
+    box = np.array(
+        _line(-1.0, 0.6, 1.0, 0.6)
+        + _line(-1.0, -0.6, 1.0, -0.6)
+        + _line(1.0, -0.6, 1.0, 0.6)
+        + _line(-1.0, -0.6, -1.0, 0.6)
+    )
+    g = _car_guard()
+    mv.plan_maneuver(g, START, box, Pose2D(-3.0, 0.0, 0.0))  # warm numpy
+    t = time.perf_counter()
+    mv.plan_maneuver(g, START, box, Pose2D(-3.0, 0.0, 0.0))
+    mv.plan_maneuver(g, START, _corridor(2.5 * R), Pose2D(-3.0, 0.0, 0.0))
+    # ponytail: the Option B tripwire. Over budget -> Hybrid-A*, not tuning.
+    assert time.perf_counter() - t < 1.5
