@@ -183,6 +183,9 @@ class BuiltinSlamEngine:
         self._fk_scale = 1.0
         self._fk_scale_under = 1.0
         self._fine_info: Optional[np.ndarray] = None
+        # Each fit attempt since the pose was last placed: when, and whether
+        # the fit from the prediction held (``tracker_fit_health``).
+        self._fit_history: deque = deque(maxlen=256)
         self._last_odom_pose: Optional[conv.Pose2D] = None
         self._last_odom_pose_at: Optional[float] = None
         self._last_odom_time: Optional[float] = None
@@ -4038,8 +4041,9 @@ class BuiltinSlamEngine:
             self._ref_confirmed = False
             # A placed pose is only as good as whoever placed it: the next
             # fits may move it all the way. What was learned about the
-            # wheels (the scale) stays.
+            # wheels (the scale) stays; how the old pose fitted does not.
             self._fk_seed_locked()
+            self._fit_history.clear()
         else:
             self._ref_r0 = (self._DRIFT_ANCHOR_M, self._DRIFT_ANCHOR_RAD)
             self._drift_stats["anchors"] += 1
@@ -4147,6 +4151,32 @@ class BuiltinSlamEngine:
             there_cost < self._FINE_VET_RATIO * here_cost
             and there_inliers >= here_inliers
         )
+
+    # A fit from the prediction holds when this share of the scan sits on the
+    # walls; health is the share of fits that held over the last window.
+    _FIT_HEALTH_SHARE = 0.4
+    _FIT_HEALTH_WINDOW_S = 10.0
+    _FIT_HEALTH_MIN_FITS = 10
+
+    def tracker_fit_health(self) -> Optional[float]:
+        """Of the fits in the last 10 s, the share whose fit from the prediction held.
+
+        None when it cannot say (no local fit, a pose placed too recently).
+        Over seconds, a fit can hold at a wrong pose and fail at the right one
+        in a changed room; over 10 s on LILocBench's challenge runs, trackers
+        at the right pose held 100% of their fits and trackers 8-19 m off held
+        0-7%, while the lost filter's wall score preferred the wrong place.
+        """
+        if not self._fine_match_on():
+            return None
+        with self._lock:
+            now = time.monotonic()
+            recent = [
+                h for t, h in self._fit_history if now - t <= self._FIT_HEALTH_WINDOW_S
+            ]
+        if len(recent) < self._FIT_HEALTH_MIN_FITS:
+            return None
+        return sum(recent) / float(len(recent))
 
     def pose_reach_m(self) -> Optional[float]:
         """How far the robot can be from the published pose (None: not known).
@@ -4625,6 +4655,9 @@ class BuiltinSlamEngine:
         else:
             stats["applied"] += 1
         stats["s"] += perf_counter() - t0
+        held = self._fine_from_prior and self._fine_share >= self._FIT_HEALTH_SHARE
+        with self._lock:
+            self._fit_history.append((time.monotonic(), bool(held)))
         return out
 
     def _match_pose_on_grid(

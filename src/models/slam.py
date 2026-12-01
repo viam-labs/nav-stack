@@ -101,6 +101,24 @@ _SLAM_DO_ALIASES = build_alias_map(
 )
 
 
+def _engine_fit_health(engine) -> Optional[float]:
+    """The engine's recent fit health for the lost filter (None: it cannot say).
+
+    Only a real number counts: a stand-in engine without the method, or one
+    answering something else, gives None, as an engine that cannot say.
+    """
+    fn = getattr(engine, "tracker_fit_health", None)
+    if not callable(fn):
+        return None
+    try:
+        value = fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def _repair_apply_arg(value) -> object:
     """``repair_map`` ``apply``: ``"auto"`` (default), ``true``/``"force"``, ``false``."""
     if isinstance(value, bool):
@@ -685,6 +703,7 @@ class SlamService(SLAM):
                 engine.latest_scan(),
                 engine.get_pose(),
                 engine.pose_reach_m(),
+                _engine_fit_health(engine),
             )
             new = min(filt.log_count - logged, len(filt.log))
             for line in list(filt.log)[len(filt.log) - new :] if new > 0 else []:
