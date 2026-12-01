@@ -425,6 +425,13 @@ class LostFilter:
     # map than like itself: a check that settled there moved a tracker 3 cm
     # from the truth, fitting at 0.68, 11.7 m away to a place fitting at 0.87.
     KEEP_TRACKER_FIT = 0.45
+    # The tracker's own fits say more than the wall score, which in a changed
+    # room can prefer a wrong place over the right one (0.35 at a place 15 m
+    # off against 0.28 at the truth). Over the last 10 s the tracker held at
+    # least this share of its fits: kept. At most this share: it is lost, and
+    # the searched place replaces it whatever the wall scores.
+    TRACKER_HEALTHY = 0.5
+    TRACKER_FAILING = 0.2
     SAME_PLACE_M = 1.0
     SAME_PLACE_DEG = 20.0
     HISTORY_S = 10.0
@@ -496,11 +503,20 @@ class LostFilter:
     def _fit_is_bad(
         self, now: float, scan: conv.LaserScan2D, tracker: conv.Pose2D
     ) -> Optional[bool]:
-        """Whether the scan misses the walls at the tracker's pose (None: not checked now)."""
+        """Whether the scan misses the walls at the tracker's pose (None: not checked
+        now, or the map cannot judge this scan)."""
         if now - self._last_fit_at < self.FIT_EVERY_S:
             return None
         self._last_fit_at = now
-        self._last_fit = self._fit(scan, tracker)
+        score, judged = scan_match.wall_agreement(self.occ, scan, tracker)
+        if not judged or not math.isfinite(score):
+            # Too few returns land where the map knows anything (the robot
+            # looks into space the map never covered): no evidence either
+            # way. Counted as a miss, it withdrew both right hand-overs on
+            # OpenLORIS's office1-7.
+            self._last_fit = None
+            return None
+        self._last_fit = float(score)
         return self._last_fit < self.BAD_FIT
 
     def _settled(
@@ -573,12 +589,16 @@ class LostFilter:
         scan: Optional[conv.LaserScan2D],
         tracker: conv.Pose2D,
         reach: Optional[float] = None,
+        health: Optional[float] = None,
     ) -> Optional[Handover]:
         """Advance on the newest odometry and scan; a pose for the tracker, if any.
 
         ``reach``: how far the robot can be from ``tracker``, when the tracker
         knows (it was well confirmed a while ago and odometry has carried it
         since). A background check does not move the tracker farther.
+        ``health``: the share of the tracker's own recent fits that held
+        (None: it cannot say); a background check settles on it before the
+        wall score.
         """
         o = np.array([odom.x, odom.y, odom.theta], dtype=float)
         moved = self.pf.odometry(odom)
@@ -628,6 +648,26 @@ class LostFilter:
             return None
         new_fit = self._recent_fit(found, o)
         old_fit = self._recent_fit(tracker, o)
+        if health is not None and health >= self.TRACKER_HEALTHY:
+            self.phase = WATCHING
+            self._quiet_until = now + self.CHECK_COOLDOWN_S
+            self._note(
+                now,
+                f"background check found ({found.x:.2f}, {found.y:.2f}), {apart:.1f} m "
+                f"away, but the tracker's own fits hold ({100 * health:.0f}% of the "
+                "last 10 s); tracker kept",
+            )
+            return None
+        if health is not None and health <= self.TRACKER_FAILING:
+            if self._camera_holds(now, found, "move"):
+                return None
+            return self._hand_over(
+                now,
+                o,
+                found,
+                f"moved the tracker {apart:.1f} m (its own fits failing: "
+                f"{100 * health:.0f}% held) to",
+            )
         if old_fit >= self.KEEP_TRACKER_FIT:
             self.phase = WATCHING
             self._quiet_until = now + self.CHECK_COOLDOWN_S
@@ -683,13 +723,22 @@ class LostFilter:
             if self._bad_since is None:
                 self._bad_since = now
             if now - self._bad_since >= self.PROVISIONAL_BAD_S:
+                # Withdrawn, but not thrown away: the tracker keeps the pose and
+                # the search runs as a background check, which moves it only
+                # for a place that fits clearly better. In a room that changed,
+                # scans stop fitting the right pose too: of 10 hand-overs
+                # withdrawn across the challenge runs, 6 were right, and a
+                # fresh search then handed over the next place it settled on,
+                # 24 m off, in place of a tracker 2 cm from the truth.
                 self.withdrawn += 1
-                self.phase = FINDING
                 self.pf.scatter()
+                self.phase = CHECKING
+                self._check_started = now
                 self._agree, self._agree_from, self._bad_since = 0, None, None
                 self._note(
                     now,
-                    "scans stopped fitting right after the hand-over; searching again",
+                    "scans stopped fitting right after the hand-over; "
+                    "checking in the background, tracker kept",
                 )
             return
         if bad is False:

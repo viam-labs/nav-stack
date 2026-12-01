@@ -6,6 +6,7 @@ import math
 import time
 
 import numpy as np
+import pytest
 
 from src.config import SlamConfig
 from src.geom import conversions as conv
@@ -243,3 +244,21 @@ def test_with_fine_kalman_wheels_that_over_read_are_learned_as_scale(tmp_path):
         # A placed pose starts over on the pose, not on the wheels.
         engine._anchor_locked(conv.Pose2D(5.0, 5.0, 0.0), seed=True)  # noqa: SLF001
         assert abs(engine._fk_scale - 0.9) < 0.02  # noqa: SLF001
+
+
+def test_the_tracker_reports_how_many_of_its_recent_fits_held(tmp_path):
+    engine = _engine(tmp_path, fine_match=True)
+    engine.set_pose(conv.Pose2D(0.0, 0.0, 0.0))
+    assert engine.tracker_fit_health() is None  # nothing to judge yet
+    now = time.monotonic()
+    with engine._lock:  # noqa: SLF001
+        for k in range(12):
+            engine._fit_history.append((now - 0.3 * k, k % 4 != 0))  # noqa: SLF001
+        # Older than the window: not counted.
+        engine._fit_history.appendleft((now - 30.0, False))  # noqa: SLF001
+    assert engine.tracker_fit_health() == pytest.approx(9 / 12)
+    # A placed pose starts over.
+    engine.set_pose(conv.Pose2D(3.0, 0.0, 0.0))
+    assert engine.tracker_fit_health() is None
+    off = _engine(tmp_path, fine_match=False)
+    assert off.tracker_fit_health() is None

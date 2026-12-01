@@ -152,8 +152,66 @@ def test_a_hand_over_the_scans_stop_fitting_is_withdrawn():
     for k in range(1, 60):
         filt.step(t + k / 15.0, odom, _scan(truth, FEATURES), wrong)
     assert filt.withdrawn == 1
-    assert filt.phase == FINDING
-    assert any("searching again" in line for line in filt.log)
+    # The tracker keeps its pose; the search runs as a background check.
+    assert filt.phase == CHECKING
+    assert any("checking in the background" in line for line in filt.log)
+
+
+def test_a_withdrawn_hand_over_is_replaced_once_the_check_finds_a_better_fit():
+    filt = _filter(FEATURES)
+    handovers, (t, odom, truth) = _drive(
+        filt, FEATURES, seconds=23.0, until_handover=True
+    )
+    out = handovers[0][0]
+    wrong = conv.Pose2D(out.pose.x - 2.0, out.pose.y + 1.0, out.pose.theta + 0.5)
+    for k in range(1, 60):
+        filt.step(t + k / 15.0, odom, _scan(truth, FEATURES), wrong)
+    assert filt.phase == CHECKING
+    # Driving on down the room and back, the check settles on the true place,
+    # which fits far better than the wrong tracker: it moves the tracker there.
+    t0 = t + 4.0
+    start = truth
+    moved = None
+    for k in range(1, 80 * 15):
+        here = _back_and_forth(start, k / 15.0)
+        # Odometry carries on from where it was, along the true motion.
+        o = conv.compose_poses(odom, conv.compose_poses(conv.invert_pose(start), here))
+        got = filt.step(t0 + k / 15.0, o, _scan(here, FEATURES), wrong)
+        if got is not None:
+            moved = (got, here)
+            break
+    assert moved is not None
+    got, here = moved
+    assert math.hypot(got.pose.x - here.x, got.pose.y - here.y) < 0.3
+
+
+def _back_and_forth(start: conv.Pose2D, t: float) -> conv.Pose2D:
+    """Down the room at 0.5 m/s, turn around in 2 s at each end, and back."""
+    lo, hi, speed, turn_s = -5.0, 6.0, 0.5, 2.0
+    x, heading = start.x, 0.0
+    left = t
+    while True:
+        end = hi if heading == 0.0 else lo
+        leg = abs(end - x) / speed
+        if left <= leg:
+            step = speed * left * (1.0 if heading == 0.0 else -1.0)
+            return conv.Pose2D(x + step, start.y, heading)
+        left -= leg
+        x = end
+        if left <= turn_s:
+            return conv.Pose2D(x, start.y, heading + math.pi * left / turn_s)
+        left -= turn_s
+        heading = math.pi if heading == 0.0 else 0.0
+
+
+def test_a_scan_the_map_cannot_judge_is_no_evidence_of_a_bad_fit():
+    filt = _filter(FEATURES, has_pose=True)
+    # Every return lands outside the mapped room.
+    far = conv.LaserScan2D(np.full(360, 20.0), -math.pi, 2 * math.pi / 360, 0.05, 25.0)
+    outside = conv.Pose2D(30.0, 30.0, 0.0)
+    assert filt._fit_is_bad(10.0, far, outside) is None  # noqa: SLF001
+    # A scan that does land on the map, at a wrong pose, is still a bad fit.
+    assert filt._fit_is_bad(20.0, _scan(START, FEATURES), conv.Pose2D(2.0, -1.0, 1.0))  # noqa: SLF001
 
 
 def test_watching_a_tracker_that_fits_does_nothing_and_a_wrong_one_starts_a_check():
@@ -239,3 +297,37 @@ def test_a_check_does_not_move_the_tracker_past_where_the_robot_can_be():
     assert out is None
     assert filt.phase == WATCHING
     assert any("the robot is within 1.0 m" in line for line in filt.log)
+
+
+def _check_settles(filt, health):
+    """Watch a tracker 2 m off until a background check starts, then drive on
+    down the room and back; what the check does with ``health``."""
+    _handovers, (t, odom, truth) = _drive(
+        filt, FEATURES, seconds=6.0, tracker_after=START
+    )
+    wrong = conv.Pose2D(truth.x - 2.0, truth.y + 1.0, truth.theta + 0.5)
+    for k in range(1, 10 * 15):
+        filt.step(t + k / 15.0, odom, _scan(truth, FEATURES), wrong, None, health)
+    assert filt.phase == CHECKING
+    t0, start = t + 10.0, truth
+    for k in range(1, 80 * 15):
+        here = _back_and_forth(start, k / 15.0)
+        o = conv.compose_poses(odom, conv.compose_poses(conv.invert_pose(start), here))
+        got = filt.step(t0 + k / 15.0, o, _scan(here, FEATURES), wrong, None, health)
+        if got is not None or filt.phase != CHECKING:
+            return got, here
+    return None, None
+
+
+def test_a_check_keeps_a_tracker_whose_own_fits_hold():
+    filt = _filter(FEATURES, has_pose=True)
+    got, _here = _check_settles(filt, health=0.9)
+    assert got is None and filt.phase == WATCHING
+    assert any("own fits hold" in line for line in filt.log)
+
+
+def test_a_check_moves_a_tracker_whose_own_fits_fail():
+    filt = _filter(FEATURES, has_pose=True)
+    got, here = _check_settles(filt, health=0.0)
+    assert got is not None
+    assert math.hypot(got.pose.x - here.x, got.pose.y - here.y) < 0.3
