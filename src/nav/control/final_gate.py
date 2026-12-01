@@ -49,7 +49,13 @@ def run_final_gate(
     # single-step recoveries (corridor turn, undrivable-nose escape) must not
     # replace one of its moves with their own.
     maneuvering = progress.get("obstacle") == "maneuver"
-    if corridor_yaw is not None and not tick.loc_hold_motion and not maneuvering:
+    car = nav._guard is not None and nav._guard.cfg.min_turn_radius_m is not None  # noqa: SLF001
+    if (
+        corridor_yaw is not None
+        and not tick.loc_hold_motion
+        and not maneuvering
+        and not car
+    ):
         ep.escape_m.yaw_sign = math.copysign(1.0, corridor_yaw)
         if abs(corridor_yaw) >= CORRIDOR_ALIGN_RAD or cmd.vx < LIN_EPS_MPS:
             cmd, label = nav._corridor_motion(  # noqa: SLF001

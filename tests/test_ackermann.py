@@ -20,6 +20,7 @@ from src.nav.control.controller import (
     _ackermann_goal_command,
     pursuit_command,
 )
+from src.nav.control.escape import EscapeMachine
 from src.nav.control.footprint_guard import FootprintGuard, GuardConfig, _rect_dist
 from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
@@ -385,3 +386,13 @@ def test_parking_holds_while_a_maneuver_runs_however_far():
     assert park and cmd.vx == 0.0
     _cmd, _rot, park = _ackermann_goal_command(START, goal, maneuver_active=False, **kw)
     assert not park
+
+
+def test_escape_never_sees_room_to_spin_for_a_car():
+    m = EscapeMachine()
+    sense = SimpleNamespace(
+        guard=_car_guard(), guard_pts=np.zeros((0, 2)), scan=object()
+    )
+    # Open floor: a diff-drive robot would be clear to spin here.
+    assert m._spin_clear(sense) is False
+    assert m._guard_spin_clear(sense, 1.0) is False

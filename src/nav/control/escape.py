@@ -357,6 +357,11 @@ class EscapeResult:
     reset_block_count: bool = False
 
 
+def _turns_in_place(sense: "EscapeSense") -> bool:
+    """False for a car-like base: its turning belongs to the guard's maneuver."""
+    return sense.guard is None or sense.guard.cfg.min_turn_radius_m is None
+
+
 class EscapeMachine:
     """One nose-escape state machine for bumper / wait-unstick / undrivable.
 
@@ -428,6 +433,8 @@ class EscapeMachine:
         )
 
     def _spin_clear(self, sense: EscapeSense) -> bool:
+        if not _turns_in_place(sense):
+            return False
         if sense.scan is None:
             return False
         from ..motion.simple_motion import spin_clearance_m
@@ -452,6 +459,8 @@ class EscapeMachine:
         return clear
 
     def _guard_spin_clear(self, sense: EscapeSense, bearing: float) -> bool:
+        if not _turns_in_place(sense):
+            return False
         if sense.guard is None or sense.guard_pts is None or abs(bearing) <= 1e-3:
             return False
         sign = 1.0 if bearing >= 0.0 else -1.0
@@ -616,7 +625,7 @@ class EscapeMachine:
                 nose_clear=sense.nose_clear,
                 rear_open=rev is not None,
                 spin_clear=self._spin_clear(sense),
-                heading_open=sense.heading_open,
+                heading_open=sense.heading_open and _turns_in_place(sense),
             )
             if choice == REVERSE and rev is not None:
                 self._enter(MODE_REVERSE, sense.pose, "blocked_nose_unstick")
