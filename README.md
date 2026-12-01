@@ -995,7 +995,7 @@ the current results.
 ## Scope / notes
 
 - 2D ground-robot navigation. One base per service.
-- Differential and omnidirectional kinematics supported; Ackermann is out of scope.
+- Differential, omnidirectional and car-like (Ackermann) kinematics; see "Car-like (Ackermann) bases" under Navigation service.
 - Multi-lidar merging for SLAM assumes roughly coplanar lidars with accurate mount
   transforms; all lidars still contribute to builtin obstacle avoidance
   regardless. Set ``"obstacles_only": true`` on a lidar (e.g. a short-range depth

@@ -426,7 +426,7 @@ class ManeuverRunner:
         self._plan = plan
         self.plans_made += 1
         LOGGER.info(
-            "maneuver (%s): turn blocked at (%.2f, %.2f, %.0f deg); plan %s",
+            "maneuver (%s) at (%.2f, %.2f, %.0f deg); plan %s",
             "reach_pose" if goal_pose is not None else "face_route",
             pose.x,
             pose.y,
