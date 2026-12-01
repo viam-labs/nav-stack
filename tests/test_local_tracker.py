@@ -90,6 +90,27 @@ def test_a_placed_pose_restarts_the_budget_with_room_to_settle(tmp_path):
     assert r_xy == engine._DRIFT_SEED_M  # noqa: SLF001
 
 
+def test_a_placed_pose_s_heading_doubt_widens_the_budget_as_the_robot_drives(tmp_path):
+    # A pose placed 12 degrees off and corrected by the fit: the reference left
+    # behind walks sideways as it is carried along, and the right pose must
+    # stay inside the radius.
+    engine = _engine(tmp_path, fine_match=True)
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(conv.Pose2D(0.0, 0.0, math.radians(-12.0)), seed=True)  # noqa: SLF001
+    engine._odom_chain = conv.Pose2D(4.0, 0.0, 0.0)  # noqa: SLF001
+    engine._ref_path = 4.0  # noqa: SLF001
+    # Carried 4 m, the reference sits 83 cm to the side of the truth.
+    truth = conv.Pose2D(4.0, 0.0, 0.0)
+    assert not engine._outside_drift(truth)  # noqa: SLF001
+    assert engine._within_drift(truth) == truth  # noqa: SLF001
+    # Once the map confirms a pose, its heading is known and it does not widen.
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(conv.Pose2D(0.0, 0.0, 0.0), seed=False)  # noqa: SLF001
+    engine._ref_path = 4.0  # noqa: SLF001
+    r_xy, _r_yaw = engine._drift_radius()  # noqa: SLF001
+    assert abs(r_xy - (engine._DRIFT_ANCHOR_M + 4.0 * engine._DRIFT_PER_M)) < 1e-9  # noqa: SLF001
+
+
 def test_the_lost_filter_is_told_how_far_the_robot_can_be(tmp_path):
     off = _engine(tmp_path, fine_match=False)
     off.set_pose(conv.Pose2D(0.0, 0.0, 0.0))
