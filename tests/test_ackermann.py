@@ -333,3 +333,49 @@ def test_guard_never_offers_a_spin_or_a_tight_arc():
     )
     assert not (res.vx == 0.0 and res.vtheta != 0.0)
     assert res.vx == 0.0 or abs(res.vtheta) <= abs(res.vx) / R + 1e-9
+
+
+from dataclasses import replace  # noqa: E402
+
+from src.nav.control.controller import (  # noqa: E402
+    FollowerConfig,
+    _ackermann_goal_command,
+    pursuit_command,
+)
+
+
+def _car_follower():
+    return replace(FollowerConfig(), ackermann=True, min_turn_radius_m=R)
+
+
+def test_pursuit_arcs_up_to_100_degrees_instead_of_spinning():
+    cmd, rotating = pursuit_command(START, Pose2D(0.0, 1.0, 0.0), cfg=_car_follower())
+    assert not rotating and cmd.vx > 0.0
+    assert abs(cmd.vtheta) <= cmd.vx / R + 1e-9
+
+
+def test_pursuit_past_100_degrees_asks_for_a_maneuver():
+    cmd, rotating = pursuit_command(START, Pose2D(-1.0, 0.2, 0.0), cfg=_car_follower())
+    assert rotating and cmd.vx == 0.0 and cmd.vtheta != 0.0  # intent for the guard
+
+
+def test_parking_does_not_drop_back_to_pursuit_just_past_r():
+    goal = Pose2D(0.9, 0.0, math.pi / 2)  # 0.9 m: past R, inside 1.5·R
+    cmd, rotating, park = _ackermann_goal_command(
+        START,
+        goal,
+        cfg=_car_follower(),
+        rotate_active=True,
+        prev_cmd=None,
+        speed_mps=None,
+    )
+    assert park and rotating and cmd.vx == 0.0
+    _cmd, _rot, park = _ackermann_goal_command(
+        START,
+        goal,
+        cfg=_car_follower(),
+        rotate_active=False,
+        prev_cmd=None,
+        speed_mps=None,
+    )
+    assert not park

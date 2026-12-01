@@ -415,7 +415,8 @@ def pursuit_command(
         return DriveCommand(0.0, 0.0, 0.0, False), False
     alpha = math.atan2(y_l, x_l)
 
-    enter = abs(alpha) > cfg.rotate_in_place_rad
+    enter_rad = cfg.ackermann_arc_max_rad if cfg.ackermann else cfg.rotate_in_place_rad
+    enter = abs(alpha) > enter_rad
     stay = rotate_active and abs(alpha) > cfg.rotate_exit_rad
     if enter or stay:
         rot_max = min(float(cfg.rotate_vel_rad_s), max_angular)
@@ -591,6 +592,47 @@ def compute_follow_command(
     return apply_velocity_floor(cmd, motion)
 
 
+def _ackermann_goal_command(
+    current: Pose2D,
+    goal: Pose2D,
+    *,
+    cfg: FollowerConfig,
+    rotate_active: bool,
+    prev_cmd: Optional[DriveCommand],
+    speed_mps: Optional[float],
+) -> Tuple[DriveCommand, bool, bool]:
+    """Car-like approach: pursue the goal point, then park.
+
+    Returns ``(cmd, rotating, park)``. Farther than R_min out it drives
+    pursuit at the goal point. Inside R_min (so the goal sits inside the
+    maneuver search radius of 1.5·R_min) it sends turn intent with
+    ``park=True``; the guard turns that into a reach-pose maneuver.
+    """
+    motion = cfg.motion
+    dist = distance_m(current, goal)
+    yaw_err = heading_error_rad(current.theta, goal.theta)
+    if dist <= motion.xy_tolerance_m and abs(yaw_err) <= motion.yaw_tolerance_rad:
+        return DriveCommand(0.0, 0.0, 0.0, True), False, False
+    r = cfg.effective_min_turn_radius_m()
+    # Hysteresis: a parking plan can swing out to R and a bit past it. Once
+    # parking (rotate_active fed back from last tick), only fall back to
+    # pursuit past the search radius, or the guard would cancel the plan.
+    # rotate_active is also set by pursuit's own turn intent, so parking can
+    # start from up to 1.5·R; the goal is still inside the search radius.
+    leave = 1.5 * r if rotate_active else r
+    if dist > leave:
+        cmd, rotating = pursuit_command(
+            current,
+            Pose2D(goal.x, goal.y, 0.0),
+            cfg=cfg,
+            rotate_active=rotate_active,
+            prev_cmd=prev_cmd,
+            speed_mps=speed_mps,
+        )
+        return apply_velocity_floor(cmd, motion), rotating, False
+    return DriveCommand(0.0, 0.0, math.copysign(0.3, yaw_err or 1.0), False), True, True
+
+
 def compute_path_command(
     current: Pose2D,
     path: Path2D,
@@ -672,6 +714,7 @@ def compute_path_command(
     )
     crosstrack, _path_yaw = signed_crosstrack_m(current, path)
     rotating = False
+    park_pose: Optional[Pose2D] = None
 
     local_active = False
     bearing_ok = abs(bearing) <= cfg.rotate_in_place_rad or force_local_planner
@@ -701,7 +744,19 @@ def compute_path_command(
             local_active = True
 
     if not local_active:
-        if is_final or near_goal:
+        if (is_final or near_goal) and cfg.ackermann:
+            goal = Pose2D(path.points[-1][0], path.points[-1][1], path.goal_theta)
+            cmd, rotating, park = _ackermann_goal_command(
+                current,
+                goal,
+                cfg=cfg,
+                rotate_active=rotate_active,
+                prev_cmd=prev_cmd,
+                speed_mps=speed_mps,
+            )
+            park_pose = goal if park else None
+            bearing = heading_error_rad(current.theta, path.goal_theta)
+        elif is_final or near_goal:
             goal = Pose2D(path.points[-1][0], path.points[-1][1], path.goal_theta)
             cmd = compute_follow_command(
                 current, goal, cfg=cfg, final_yaw=path.goal_theta
@@ -754,6 +809,7 @@ def compute_path_command(
             prev_cmd=prev_cmd,
             pts=guard_pts,
             allow_maneuver=allow_maneuver,
+            goal_pose=park_pose,
             meta={
                 "tight": tight,
                 "waypoint_index": idx,
@@ -1130,6 +1186,7 @@ def _guarded_command(
     pts,
     meta: dict,
     allow_maneuver: bool = True,
+    goal_pose: Optional[Pose2D] = None,
 ) -> Tuple[DriveCommand, dict]:
     obstacle_on = cfg.obstacle is not None and cfg.obstacle.enabled
     straight = guard.free_distance(current, 0.2, 0.0, pts, 2.0)
@@ -1158,6 +1215,7 @@ def _guarded_command(
             allow_steer=not in_tolerance,
             plan=True,
             maneuver_ok=allow_maneuver,
+            goal_pose=goal_pose,
         )
         spin_blocked = res.rotation_blocked
         state = _GUARD_STATE[res.state]
