@@ -2,7 +2,7 @@
 
     python tools/regress_lilocbench.py              # run, compare with the baselines, exit 1 on a regression
     python tools/regress_lilocbench.py --update     # run and store the results as the new baselines
-    python tools/regress_lilocbench.py --full       # also front-lidar tracking and both-lidar challenge
+    python tools/regress_lilocbench.py --full       # also front-lidar tracking
     python tools/regress_lilocbench.py --slam fine_match=false   # judge a setting before it is a default
     python tools/regress_lilocbench.py --dataset openloris       # OpenLORIS-Scene's office runs
 
@@ -13,7 +13,10 @@ What it runs (each a separate tools/eval_vision.py process, ``--jobs`` at a time
   service as on a robot), as replayed and again with a navigation goal in
   flight (``_driving``): position error.
 - **challenge** (no initial pose, banded score) with the service's lost
-  filter: score per run and overall.
+  filter: score per run and overall, with the front lidar alone and with
+  both lidars (how a two-lidar robot runs). The two can move apart: the
+  local tracker's Kalman update (#125) left the front-lidar score better
+  and the both-lidar one worse, which the front lidar alone did not show.
 
 On LILocBench: mapping on ``mapping``, ``static_0`` and ``dynamics_0``
 (people walking); localization on ``static_0``, ``dynamics_0``,
@@ -64,7 +67,7 @@ DATASETS = {
         "mapping": ("mapping", "static_0", "dynamics_0"),
         "localize": ("static_0", "dynamics_0", "lt_changes_0", "lt_changes_dynamics_0"),
         "tracking": (("both",), ("both", "front")),
-        "challenge": (("front",), ("front", "both")),
+        "challenge": (("front", "both"), ("front", "both")),
         "fetch": "tools/fetch_lilocbench.py",
     },
     # Office scene only (motion-capture ground truth). The map is drawn from

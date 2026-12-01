@@ -961,8 +961,9 @@ rather than a lidar's delay (`--no-restamp` keeps them as recorded,
 
 Before a SLAM change, run the regression check. It maps `mapping`,
 `static_0` and `dynamics_0` (people walking) from scratch, and runs
-`tracking` and `challenge` (with the lost filter) on `static_0`,
-`dynamics_0`, `lt_changes_0` and `lt_changes_dynamics_0` (furniture moved),
+`tracking` and `challenge` (with the lost filter; the challenge with the
+front lidar alone and with both) on `static_0`, `dynamics_0`,
+`lt_changes_0` and `lt_changes_dynamics_0` (furniture moved),
 in parallel in a few minutes, and exits 1 when a result got worse than the
 stored baselines (an error up by more than 0.5 cm and 5%, a run's challenge
 score down by more than 2):
