@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from src.config import ACKERMANN, NavConfig
+from src.nav.motion import base_envelope as env
+from src.nav.motion.simple_motion import DriveCommand
 
 ACK = {"kinematics": "ackermann", "min_turning_radius_m": 0.8}
 
@@ -27,3 +31,61 @@ def test_ackermann_without_radius_is_rejected(radius):
 
 def test_radius_is_ignored_for_differential():
     assert _nav(min_turning_radius_m=0.8).min_turning_radius_m is None
+
+
+R = 0.8
+
+
+def test_limit_to_turn_radius_never_spins_or_strafes():
+    rng = random.Random(0)
+    for _ in range(5000):
+        vx, vy, vt = rng.uniform(-0.5, 0.5), rng.uniform(-0.2, 0.2), rng.uniform(-2, 2)
+        for fn in (env.limit_to_turn_radius, env.sanitize_base_cmd):
+            ox, oy, ot = fn(vx, vy, vt, min_turn_radius_m=R)
+            assert oy == 0.0
+            assert ox != 0.0 or ot == 0.0
+            assert abs(ot) <= abs(ox) / R + 1e-9
+
+
+def test_slow_arc_keeps_its_curvature():
+    # 0.06 m/s on R=0.8 is 0.075 rad/s: under the diff-drive yaw deadband,
+    # which would have driven this arc straight.
+    vx, _, vt = env.sanitize_base_cmd(0.06, 0.0, 0.075, min_turn_radius_m=R)
+    assert vx == 0.06 and abs(vt - 0.075) < 1e-12
+
+
+def test_reverse_arc_keeps_its_sign():
+    vx, _, vt = env.sanitize_base_cmd(-0.2, 0.0, -0.9, min_turn_radius_m=R)
+    assert vx == -0.2 and abs(vt + 0.25) < 1e-12
+
+
+def test_limit_to_turn_radius_is_identity_without_radius():
+    assert env.limit_to_turn_radius(0.01, 0.3, 2.0, min_turn_radius_m=None) == (
+        0.01,
+        0.3,
+        2.0,
+    )
+
+
+def test_keep_arc_inside_envelope_clamps_by_radius():
+    assert env.keep_arc_inside_envelope(0.1, 1.0, min_turn_radius_m=R) == (0.1, 0.125)
+    assert env.keep_arc_inside_envelope(-0.1, 1.0, min_turn_radius_m=R) == (
+        -0.1,
+        0.125,
+    )
+
+
+def test_lift_sub_deadband_never_spins_with_radius():
+    blocked_arc = DriveCommand(0.13, 0.0, 0.0325, False)
+    out = env.lift_sub_deadband(
+        blocked_arc, forward_clearance_m=0.36, body_length_m=0.72, min_turn_radius_m=R
+    )
+    assert out == blocked_arc  # yaw survives the sanitizer; no spin substitute
+    tiny_yaw = env.lift_sub_deadband(
+        DriveCommand(0.0, 0.0, 0.03, False), min_turn_radius_m=R
+    )
+    assert tiny_yaw == DriveCommand(0.0, 0.0, 0.0, False)
+    tiny_rev = env.lift_sub_deadband(
+        DriveCommand(-0.03, 0.0, 0.0, False), min_turn_radius_m=R
+    )
+    assert tiny_rev.vx <= -0.10 and tiny_rev.vtheta == 0.0
