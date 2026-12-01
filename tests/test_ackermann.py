@@ -292,3 +292,44 @@ def test_reach_pose_outside_search_radius_returns_none_fast():
     )
     assert plan is None
     assert time.perf_counter() - t0 < 0.05
+
+
+def test_guard_turns_a_turn_request_into_a_maneuver():
+    g = _car_guard()
+    res = g.guard(
+        START,
+        0.0,
+        0.6,
+        _corridor(2.5 * R),
+        target=Pose2D(-3.0, 0.0, 0.0),
+        max_dist_m=3.0,
+        plan=True,
+    )
+    assert res.state == "maneuver"
+    assert res.vx != 0.0  # never a spin
+
+
+def test_guard_parks_even_inside_xy_tolerance():
+    g = _car_guard()
+    res = g.guard(
+        START,
+        0.0,
+        0.3,
+        np.zeros((0, 2)),
+        target=Pose2D(0.0, 0.0, 0.0),
+        max_dist_m=0.0,
+        plan=True,
+        allow_steer=False,
+        goal_pose=Pose2D(0.0, 0.0, math.pi / 4),
+    )
+    assert res.state == "maneuver" and res.vx != 0.0
+
+
+def test_guard_never_offers_a_spin_or_a_tight_arc():
+    g = _car_guard()
+    wall = np.array(_line(HL + 0.06, -1.0, HL + 0.06, 1.0))  # nose to a wall
+    res = g.guard(
+        START, 0.2, 0.0, wall, target=Pose2D(3.0, 0.0, 0.0), max_dist_m=3.0, plan=True
+    )
+    assert not (res.vx == 0.0 and res.vtheta != 0.0)
+    assert res.vx == 0.0 or abs(res.vtheta) <= abs(res.vx) / R + 1e-9

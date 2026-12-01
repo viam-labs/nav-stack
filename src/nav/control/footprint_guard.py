@@ -421,7 +421,12 @@ class FootprintGuard:
 
     def _drivable(self, v: float, w: float) -> Tuple[float, float]:
         """Keep an arc that the base sanitizer will not turn into a spin."""
-        return keep_arc_inside_envelope(v, w, spin_vx_floor=self.cfg.base_spin_vx_floor)
+        return keep_arc_inside_envelope(
+            v,
+            w,
+            spin_vx_floor=self.cfg.base_spin_vx_floor,
+            min_turn_radius_m=self.cfg.min_turn_radius_m,
+        )
 
     def guard(
         self,
@@ -436,6 +441,7 @@ class FootprintGuard:
         allow_steer: bool = True,
         plan: bool = False,
         maneuver_ok: bool = True,
+        goal_pose: Optional[Pose2D] = None,
     ) -> GuardResult:
         """Shape one command so the rectangle does not hit anything.
 
@@ -445,6 +451,8 @@ class FootprintGuard:
         ``maneuver_ok=False`` says something else owns the turn this tick
         (the blocked-path logic is steering round an obstacle): no maneuver
         is started and a running one is dropped.
+        ``goal_pose`` (car-like base near its goal) asks for a parking
+        maneuver to that pose, even inside the xy tolerance.
         """
         cfg = self.cfg
         if plan:
@@ -471,6 +479,21 @@ class FootprintGuard:
                 # A plan was just abandoned. Stand still for a moment, then
                 # plan again from where the robot now is.
                 return GuardResult(0.0, 0.0, "maneuver", math.inf, False)
+            if cfg.min_turn_radius_m is not None:
+                # A car cannot turn where it stands: every turn is a maneuver.
+                if plan and maneuver_ok and (allow_steer or goal_pose is not None):
+                    move = self.maneuver.start(
+                        self, pose, pts, target, goal_pose=goal_pose
+                    )
+                    if move is not None:
+                        return GuardResult(
+                            move[0], move[1], "maneuver", math.inf, False
+                        )
+                if allow_steer:
+                    alt = self.best_forward_arc(pose, pts, target, horizon, prefer_sign)
+                    if alt is not None:
+                        return GuardResult(alt[0], alt[1], "steer", alt[2], True)
+                return GuardResult(0.0, 0.0, "blocked", 0.0, True)
             free = self.free_rotation(pose, math.copysign(1.0, vtheta), pts)
             if free >= min(cfg.rot_horizon_rad, abs(vtheta) * 0.5 + cfg.rot_step_rad):
                 return GuardResult(0.0, vtheta, "clear", math.inf, False)
@@ -524,7 +547,7 @@ class FootprintGuard:
                 if twist_reaches_base(v, w):
                     return GuardResult(v, w, "slow", free, False)
             # Nothing forward: rotate toward the target only if the sweep is free.
-            if target is not None:
+            if target is not None and cfg.min_turn_radius_m is None:
                 bearing = conv.normalize_angle(
                     math.atan2(target.y - pose.y, target.x - pose.x) - pose.theta
                 )
@@ -549,9 +572,10 @@ class FootprintGuard:
     ) -> Optional[Tuple[float, float, float]]:
         cfg = self.cfg
         v = max(cfg.alt_speed_mps, min(float(speed), 0.25))
-        kappas = np.linspace(
-            -cfg.alt_max_curvature, cfg.alt_max_curvature, cfg.alt_samples
-        )
+        kmax = cfg.alt_max_curvature
+        if cfg.min_turn_radius_m is not None:
+            kmax = min(kmax, 1.0 / float(cfg.min_turn_radius_m))
+        kappas = np.linspace(-kmax, kmax, cfg.alt_samples)
         frees = self._free_distances_batch(pose, v, kappas, pts, horizon)
         best = None
         best_score = math.inf
@@ -578,7 +602,10 @@ class FootprintGuard:
                 v_cmd, w_cmd = self._drivable(v_ok, w * v_ok / v)
                 # |w| under the base deadband is deleted, so this arc is
                 # driven straight. Do not offer it as a way around a bumper.
-                if 0.0 < abs(w_cmd) < BASE_ANG_EPS_RAD_S:
+                if (
+                    cfg.min_turn_radius_m is None
+                    and 0.0 < abs(w_cmd) < BASE_ANG_EPS_RAD_S
+                ):
                     continue
                 best_score = score
                 best = (v_cmd, w_cmd, free)

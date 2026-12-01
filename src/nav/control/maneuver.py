@@ -201,9 +201,11 @@ def plan_maneuver(
     r = guard.cfg.min_turn_radius_m
     if r is not None:
         radius_m = max(radius_m, 1.5 * float(r))
-    if goal_pose is not None and math.hypot(
-        goal_pose.x - pose.x, goal_pose.y - pose.y
-    ) > radius_m + max(guard.cfg.goal_xy_tol_m, 2 * _CELL_M):
+    xy_tol = max(guard.cfg.goal_xy_tol_m, 2 * _CELL_M)
+    if (
+        goal_pose is not None
+        and math.hypot(goal_pose.x - pose.x, goal_pose.y - pose.y) > radius_m + xy_tol
+    ):
         return None  # outside the search area: don't burn the expansion budget
     if max_expansions is None:
         max_expansions = MAX_EXPANSIONS if r is None else ACKERMANN_MAX_EXPANSIONS
@@ -229,7 +231,6 @@ def plan_maneuver(
     else:
         # ponytail: tolerances floored at the lattice (2.5 cm, 5 deg); the
         # follower re-plans from the new pose if the residual is still out.
-        xy_tol = max(guard.cfg.goal_xy_tol_m, 2 * _CELL_M)
         yaw_tol = max(guard.cfg.goal_yaw_tol_rad, 0.6 * STEP_RAD)
         step_len = STEP_M if r is None else float(r) * STEP_RAD
 
