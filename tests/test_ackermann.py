@@ -25,7 +25,11 @@ from src.nav.control.footprint_guard import FootprintGuard, GuardConfig, _rect_d
 from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
 from src.nav.motion import base_envelope as env
-from src.nav.motion.simple_motion import DriveCommand
+from src.nav.motion.simple_motion import (
+    DriveCommand,
+    compute_drive_command,
+    config_from_nav,
+)
 from src.nav.types import Pose2D
 
 ACK = {"kinematics": "ackermann", "min_turning_radius_m": 0.8}
@@ -396,3 +400,11 @@ def test_escape_never_sees_room_to_spin_for_a_car():
     # Open floor: a diff-drive robot would be clear to spin here.
     assert m._spin_clear(sense) is False
     assert m._guard_spin_clear(sense, 1.0) is False
+
+
+def test_simple_motion_finishes_at_the_point_without_final_heading():
+    cfg = config_from_nav(max_vel_x=0.3, max_vel_theta=0.8, final_heading=False)
+    cmd = compute_drive_command(
+        START, Pose2D(0.0, 0.0, math.pi / 2), cfg=cfg, linear_mps=0.3
+    )
+    assert cmd.done

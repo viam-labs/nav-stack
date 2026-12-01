@@ -41,6 +41,9 @@ class SimpleMotionConfig:
     stall_progress_m: float = 0.025
     stall_progress_rad: float = math.radians(2.0)
     timeout_s: float = 120.0
+    # Turn in place to the goal heading at the end. False for car-like bases:
+    # simple motion has no maneuver search, so it stops at the point.
+    final_heading: bool = True
 
 
 @dataclass
@@ -406,7 +409,7 @@ def compute_drive_command(
 
     at_xy = dist <= cfg.xy_tolerance_m
     at_heading = abs(final_heading_error) <= cfg.yaw_tolerance_rad
-    if at_xy and at_heading:
+    if at_xy and (at_heading or not cfg.final_heading):
         return DriveCommand(0.0, 0.0, 0.0, True)
 
     max_linear = min(abs(linear_mps), cfg.max_linear_mps)
@@ -434,6 +437,7 @@ def config_from_nav(
     timeout_s: float = 120.0,
     min_linear_mps: float = 0.0,
     min_angular_rad_s: float = 0.0,
+    final_heading: bool = True,
 ) -> SimpleMotionConfig:
     return SimpleMotionConfig(
         default_linear_mps=max_vel_x,
@@ -444,6 +448,7 @@ def config_from_nav(
         xy_tolerance_m=xy_tolerance_m,
         yaw_tolerance_rad=yaw_tolerance_rad,
         timeout_s=timeout_s,
+        final_heading=final_heading,
     )
 
 

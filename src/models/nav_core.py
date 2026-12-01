@@ -2343,6 +2343,7 @@ class NavServiceBase(NavigationApi, Navigation):
             yaw_tolerance_rad=cfg.builtin.yaw_goal_tolerance,
             min_linear_mps=cfg.min_cmd_vel_x,
             min_angular_rad_s=cfg.min_cmd_vel_theta,
+            final_heading=cfg.min_turning_radius_m is None,
         )
         cancel_event = asyncio.Event()
         self._simple_nav_cancel = cancel_event
