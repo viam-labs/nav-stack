@@ -240,6 +240,7 @@ class NavigationService(NavServiceBase):
             cameras=slam_rt.cameras,
             lidars=slam_rt.slam_cfg.lidars,
             base_velocity_convention=slam_rt.slam_cfg.base_velocity_convention,
+            min_turn_radius_m=cfg.min_turning_radius_m,
             viz=viz,
             shm_lidar=slam_rt.shm_lidar,
             scan_max_age_s=float(

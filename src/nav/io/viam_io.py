@@ -119,6 +119,7 @@ class ViamWorldIO:
         localization_hold_provider: Optional[Callable[[], Optional[dict]]] = None,
         localization_check_provider: Optional[Callable[[], Optional[dict]]] = None,
         slam_mode_provider: Optional[Callable[[], Optional[str]]] = None,
+        min_turn_radius_m: Optional[float] = None,
     ):
         self._slam = slam
         self._base = base
@@ -129,6 +130,7 @@ class ViamWorldIO:
         self._cameras = dict(cameras or {})
         self._lidars = list(lidars or [])
         self._convention = base_velocity_convention
+        self._min_turn_radius_m = min_turn_radius_m
         self._viz = viz
         self._shm_lidar = shm_lidar
         self._scan_max_age_s = float(scan_max_age_s)
@@ -1070,7 +1072,9 @@ class ViamWorldIO:
             return None
 
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
-        vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
+        vx, vy, vtheta = _sanitize_base_cmd(
+            vx, vy, vtheta, min_turn_radius_m=self._min_turn_radius_m
+        )
         lx_mm, ly_mm, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, self._convention
         )
@@ -1282,7 +1286,11 @@ class ViamWorldIO:
 
 
 def _sanitize_base_cmd(
-    vx: float, vy: float, vtheta: float
+    vx: float,
+    vy: float,
+    vtheta: float,
+    *,
+    min_turn_radius_m: Optional[float] = None,
 ) -> tuple[float, float, float]:
     """Snap sub-deadband speeds to zero so Viam wheeled bases don't reject RPM.
 
@@ -1291,7 +1299,7 @@ def _sanitize_base_cmd(
     """
     from ..motion.base_envelope import sanitize_base_cmd
 
-    return sanitize_base_cmd(vx, vy, vtheta)
+    return sanitize_base_cmd(vx, vy, vtheta, min_turn_radius_m=min_turn_radius_m)
 
 
 def _is_near_zero_rpm_error(exc: BaseException) -> bool:

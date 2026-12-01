@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from src.config import ACKERMANN, NavConfig
+from src.nav.io.viam_io import ViamWorldIO
 from src.nav.motion import base_envelope as env
 from src.nav.motion.simple_motion import DriveCommand
 
@@ -89,3 +93,29 @@ def test_lift_sub_deadband_never_spins_with_radius():
         DriveCommand(-0.03, 0.0, 0.0, False), min_turn_radius_m=R
     )
     assert tiny_rev.vx <= -0.10 and tiny_rev.vtheta == 0.0
+
+
+@pytest.mark.asyncio
+async def test_viam_world_io_never_sends_a_spin_with_radius():
+    loop = asyncio.get_event_loop()
+    base = MagicMock()
+    base.name = "car"
+    base.set_velocity = AsyncMock()
+    slam = MagicMock(spec=["get_position", "do_command"])
+    slam.get_position = AsyncMock(
+        return_value=SimpleNamespace(
+            x=0.0, y=0.0, z=0.0, o_x=0.0, o_y=0.0, o_z=1.0, theta=0.0
+        )
+    )
+    world = ViamWorldIO(
+        slam=slam,
+        base=base,
+        loop=loop,
+        cameras={},
+        lidars=[],
+        base_velocity_convention="viam",
+        min_turn_radius_m=R,
+    )
+    await asyncio.to_thread(world.set_velocity, 0.0, 0.0, 0.6)
+    angular = base.set_velocity.await_args.kwargs["angular"]
+    assert angular.z == 0.0

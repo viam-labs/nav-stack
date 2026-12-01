@@ -51,6 +51,7 @@ from viam.utils import ValueTypes
 
 from ..config import NavConfig, body_twist_to_viam_set_velocity
 from ..geom import conversions as conv
+from ..nav.motion.base_envelope import limit_to_turn_radius
 from ..nav.motion.motion_summary import summarize_nav_motion
 from ..nav.motion.simple_motion import (
     ObstacleConfig,
@@ -2246,6 +2247,8 @@ class NavServiceBase(NavigationApi, Navigation):
         ):
             vtheta = math.radians(float(command["angular_z_deg_s"]))
         duration_s = max(0.1, min(float(command.get("duration_s", 1.5)), 5.0))
+        radius = self._cfg.min_turning_radius_m if self._cfg is not None else None
+        vx, vy, vtheta = limit_to_turn_radius(vx, vy, vtheta, min_turn_radius_m=radius)
 
         lx, ly, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, runtime.slam_cfg.base_velocity_convention
@@ -2352,6 +2355,9 @@ class NavServiceBase(NavigationApi, Navigation):
         convention = runtime.slam_cfg.base_velocity_convention
 
         async def _set_velocity(vx: float, vy: float, vtheta: float) -> None:
+            vx, vy, vtheta = limit_to_turn_radius(
+                vx, vy, vtheta, min_turn_radius_m=cfg.min_turning_radius_m
+            )
             node = getattr(runtime.manager, "node", None)
             if node is not None:
                 node.record_cmd_vel(vx, vy, vtheta, source="simple")

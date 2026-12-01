@@ -181,6 +181,7 @@ class ExternalNavigationService(NavServiceBase):
             cameras=cameras,
             lidars=ext.bridge.lidars,
             base_velocity_convention=ext.bridge.base_velocity_convention,
+            min_turn_radius_m=ext.nav.min_turning_radius_m,
             viz=viz,
             shm_lidar=self._shm_lidar,
             scan_max_age_s=float(ext.bridge.scan_max_age_s or 2.0),
