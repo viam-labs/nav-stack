@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.config import ACKERMANN, NavConfig
+from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
 from src.nav.motion import base_envelope as env
 from src.nav.motion.simple_motion import DriveCommand
@@ -119,3 +120,30 @@ async def test_viam_world_io_never_sends_a_spin_with_radius():
     await asyncio.to_thread(world.set_velocity, 0.0, 0.0, 0.6)
     angular = base.set_velocity.await_args.kwargs["angular"]
     assert angular.z == 0.0
+
+
+def test_ackermann_requires_the_footprint_guard():
+    with pytest.raises(ValueError, match="footprint guard"):
+        NavSupervisor(MagicMock(), _nav(**ACK), footprint_guard=False)
+
+
+def test_supervisor_passes_radius_to_guard_and_follower():
+    sup = NavSupervisor(
+        MagicMock(),
+        _nav(**ACK, footprint_length_m=0.72, footprint_width_m=0.59),
+        nav_loc_refine_on_disagree=False,
+    )
+    assert sup._guard.cfg.min_turn_radius_m == R
+    assert sup._follower.ackermann is True
+    assert sup._follower.min_turn_radius_m == R
+    # Body-center pivot: padding grows by d²/2R with d = length / 4.
+    plain = NavSupervisor(
+        MagicMock(),
+        _nav(footprint_length_m=0.72, footprint_width_m=0.59),
+        nav_loc_refine_on_disagree=False,
+    )
+    d = 0.72 / 4.0
+    assert (
+        abs(sup._guard.cfg.padding_m - plain._guard.cfg.padding_m - d * d / (2 * R))
+        < 1e-9
+    )

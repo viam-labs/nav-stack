@@ -85,6 +85,10 @@ class FollowerConfig:
     wheel_half_track_m: float = 0.27
     wheel_min_speed_mps: float = 0.06
     min_turn_radius_m: Optional[float] = None
+    # Car-like base: arcs up to ``ackermann_arc_max_rad`` off the nose instead
+    # of stopping to turn; past that, turn intent for the guard's maneuver.
+    ackermann: bool = False
+    ackermann_arc_max_rad: float = math.radians(100.0)
     # Command slew limits. The base has no onboard ramp, so every handoff
     # between command sources (pursuit / DWA / reactive avoid / planning stop)
     # used to step vx and vθ in a single tick — that is the visible jerk.

@@ -79,6 +79,11 @@ class GuardConfig:
     # Defaults come from ``base_envelope`` so every layer agrees.
     base_spin_vx_floor: float = 0.125  # CRAWL_FLOOR_MPS
     base_spin_w_cap: float = 0.25  # SPIN_W_CAP_RAD_S
+    # Car-like base: tightest drivable arc. None = can turn in place.
+    min_turn_radius_m: Optional[float] = None
+    # Goal tolerances for a reach-pose (parking) maneuver.
+    goal_xy_tol_m: float = 0.1
+    goal_yaw_tol_rad: float = math.radians(10.0)
 
 
 @dataclass
