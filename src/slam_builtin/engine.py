@@ -4034,8 +4034,16 @@ class BuiltinSlamEngine:
         r_xy, r_yaw = self._ref_r0
         # Wider on a robot whose odometry was measured to drift faster.
         k = self._cal.applied_drift_scale if self._calibration_on() else 1.0
+        # A placed pose's heading is only known to within the seed radius, and
+        # carried along odometry a heading error turns into a sideways one at
+        # every meter driven. On LILocBench a start placed 12 degrees off was
+        # corrected by the fit within 2 s, but the reference it left behind
+        # walked 22 cm sideways per meter; 8 m on, every right match lay
+        # outside the radius and the pose was held 2 m off.
+        lever = 0.0 if self._ref_confirmed else math.sin(r_yaw) * self._ref_path
         return (
             r_xy
+            + lever
             + k * self._DRIFT_PER_M * self._ref_path
             + k * self._DRIFT_M_PER_RAD * self._ref_turn,
             r_yaw
