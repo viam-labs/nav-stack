@@ -976,6 +976,12 @@ class SlamConfig:
     # worth of good fits agree, and keep them in ``maps_dir`` for the next
     # start (slam_builtin/calibration.py).
     sensor_calibration: bool = True
+    # With ``fine_match``: weigh each fit against how far odometry can have
+    # drifted since the pose was last confirmed (a Kalman gain), instead of
+    # taking a fixed share of it, so a run of scans pulled one way by moved
+    # furniture or people cannot walk a confirmed pose off; large corrections
+    # far outside that uncertainty wait until it widens (slam_builtin/engine.py).
+    fine_kalman: bool = True
     # Periodic localization drift watchdog (localizing mode only). Runs a cheap
     # local scan-match on an interval and re-localizes when pose has drifted.
     periodic_relocalize: bool = True

@@ -174,6 +174,15 @@ class BuiltinSlamEngine:
         self._anchor_streak = 0
         self._fine_share = float("nan")
         self._drift_stats = {"clipped": 0, "refused": 0, "anchors": 0}
+        # ``fine_kalman``: the covariance of the pose (x, y, heading; map
+        # frame) and of odometry's distance scale, the scale itself (true
+        # distance over what odometry reports, after the calibration's own
+        # correction), the calibration correction it was learned under, and
+        # the information of the fit just made (None: no fit).
+        self._fk_P: Optional[np.ndarray] = None
+        self._fk_scale = 1.0
+        self._fk_scale_under = 1.0
+        self._fine_info: Optional[np.ndarray] = None
         self._last_odom_pose: Optional[conv.Pose2D] = None
         self._last_odom_pose_at: Optional[float] = None
         self._last_odom_time: Optional[float] = None
@@ -3081,6 +3090,7 @@ class BuiltinSlamEngine:
                     },
                 },
                 "sensor_calibration": self._calibration_status(),
+                "fine_kalman": self._fk_status(),
                 "lidar_odometry": {
                     "enabled": self._lidar_odom_enabled(),
                     "accepts": self._lo_accepts,
@@ -3245,6 +3255,7 @@ class BuiltinSlamEngine:
             prev_pose, prev_at = self._last_tick_pose, self._last_tick_at
             before = self._pose
             predicted = self._correct_odometry(before, self._predict(odom, now), now)
+            predicted = self._fk_predict(before, predicted)
             self._pose = predicted
             if self._paint_miss_since is not None:
                 self._paint_miss_travel_m += math.hypot(
@@ -4025,6 +4036,10 @@ class BuiltinSlamEngine:
             self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
             self._anchor_streak = 0
             self._ref_confirmed = False
+            # A placed pose is only as good as whoever placed it: the next
+            # fits may move it all the way. What was learned about the
+            # wheels (the scale) stays.
+            self._fk_seed_locked()
         else:
             self._ref_r0 = (self._DRIFT_ANCHOR_M, self._DRIFT_ANCHOR_RAD)
             self._drift_stats["anchors"] += 1
@@ -4179,6 +4194,238 @@ class BuiltinSlamEngine:
         return conv.Pose2D(
             ref.x + dx, ref.y + dy, conv.normalize_angle(ref.theta + dth)
         )
+
+    # -- uncertainty-weighted correction (``fine_kalman``) ---------------------
+    # The fixed blend moved the pose 60% of the way to every fit, three
+    # times a second. Where most of a scan falls on moved furniture or
+    # people, the fits lean the same way scan after scan, and the blend
+    # followed: on LILocBench's moved-furniture-and-people run, 2-9 cm a
+    # fit along the direction the walls pinned least, 30-50 cm in 20 s,
+    # while odometry alone stayed within 2-20 cm. Here the pose carries a
+    # covariance that odometry grows (per meter driven and radian turned)
+    # and each fit shrinks, and a fit moves the pose by the Kalman gain:
+    # little right after the map confirmed it, all the way after a placed
+    # pose, a long turn or a stretch without fits.
+    #
+    # Odometry noise, one sigma: along and across per meter, heading per
+    # radian turned and per meter driven. Scaled by the drift the
+    # calibration measured on this robot.
+    _FK_ALONG_PER_M = 0.015
+    _FK_SIDE_PER_M = 0.015
+    _FK_YAW_PER_RAD = 0.03
+    _FK_YAW_PER_M = math.radians(0.3)
+    # A fit: each return's distance to its wall is good to this, neighbouring
+    # returns err together over this many (one wall, one chair), and the map
+    # itself is no better than the floor (cells, drawing, the scan's timing).
+    _FK_RETURN_M = 0.03
+    _FK_RETURNS_TOGETHER = 10.0
+    _FK_FLOOR_M = 0.04
+    # Heading is held to this: at 0.5 degrees a 2 degree error from a turn
+    # was closed so slowly on LILocBench's people-walking run (front lidar)
+    # that it grew into 10 cm.
+    _FK_FLOOR_RAD = math.radians(0.25)
+    # Never surer than this, so a long still spell cannot freeze the pose.
+    _FK_MIN_M = 0.01
+    _FK_MIN_RAD = math.radians(0.3)
+    # After a large correction the pose had been wrong: at least this unsure.
+    _FK_JUMP_M = 0.10
+    _FK_JUMP_RAD = math.radians(3.0)
+    # Pivoting (turning tighter than this radius) the wheels skid: on
+    # LILocBench a 70 degree turn while driving 0.3 m left odometry 17 cm
+    # off in 2 s. A skid is a bias, not noise, so it widens the position's
+    # sigma linearly: up to this much per radian, all of it turning in place
+    # and none at the radius. Gentle turns (1 m and wider, where moved
+    # furniture pulled the fits) add nothing.
+    _FK_PIVOT_M_PER_RAD = 0.4
+    _FK_PIVOT_RADIUS_M = 0.5
+
+    # Odometry's distance scale is part of the state. A robot whose wheels
+    # over-read by a few percent was otherwise held to its odometry and
+    # fell behind its fits (10% over: 16 cm rms in 16 s and growing, where
+    # the blend stayed at 3 cm); as a state, a steady along-track pull that
+    # grows with distance is learned as scale within a few meters. One
+    # sigma: what it may be before anything is learned, how fast it may
+    # wander per square-root meter driven, and its bounds.
+    _FK_SCALE_PRIOR = 0.06
+    _FK_SCALE_WALK = 0.002
+    _FK_SCALE_MIN = 0.8
+    _FK_SCALE_MAX = 1.25
+
+    def _fine_kalman_on(self) -> bool:
+        return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
+
+    def _fk_status(self) -> dict:
+        """What the uncertainty-weighted correction holds (for status)."""
+        P = self._fk_P
+        return {
+            "enabled": self._fine_kalman_on(),
+            # True distance over what odometry reports, on top of the
+            # calibration's own correction.
+            "odom_dist_scale": round(self._fk_scale, 4),
+            "odom_dist_scale_sigma": (
+                round(math.sqrt(max(float(P[3, 3]), 0.0)), 4) if P is not None else None
+            ),
+            "pose_sigma_m": (
+                round(
+                    math.sqrt(max(float(np.linalg.eigvalsh(P[:2, :2]).max()), 0.0)), 4
+                )
+                if P is not None
+                else None
+            ),
+            "heading_sigma_deg": (
+                round(math.degrees(math.sqrt(max(float(P[2, 2]), 0.0))), 3)
+                if P is not None
+                else None
+            ),
+            "gated": int(self._drift_stats.get("gated", 0)),
+        }
+
+    def _fk_seed_locked(self) -> None:
+        """Covariance of a placed pose; the learned scale and its spread stay."""
+        pose = np.diag(
+            [
+                (0.5 * self._DRIFT_SEED_M) ** 2,
+                (0.5 * self._DRIFT_SEED_M) ** 2,
+                (0.5 * self._DRIFT_SEED_RAD) ** 2,
+            ]
+        )
+        scale_var = (
+            float(self._fk_P[3, 3])
+            if self._fk_P is not None
+            else self._FK_SCALE_PRIOR**2
+        )
+        P = np.zeros((4, 4))
+        P[:3, :3] = pose
+        P[3, 3] = scale_var
+        self._fk_P = P
+
+    def _fk_predict(self, before: conv.Pose2D, after: conv.Pose2D) -> conv.Pose2D:
+        """One odometry step: the pose it leads to at the learned scale, and the
+        covariance grown by it (lock held). ``after`` as is when off."""
+        if self._fk_P is None or not self._fine_kalman_on():
+            return after
+        # The calibration's own distance correction is already in ``after``:
+        # when it changes, the scale learned on top of the old one is restated.
+        under = self._cal.dist_correction if self._calibration_on() else 1.0
+        if under != self._fk_scale_under and under > 0.0:
+            self._fk_scale *= self._fk_scale_under / under
+            self._fk_scale_under = under
+        raw = conv.compose_poses(conv.invert_pose(before), after)
+        if math.hypot(raw.x, raw.y) < 1e-6 and abs(raw.theta) < 1e-6:
+            return after
+        sc = self._fk_scale
+        step = conv.Pose2D(sc * raw.x, sc * raw.y, raw.theta)
+        moved = conv.compose_poses(before, step)
+        d = math.hypot(step.x, step.y)
+        k = self._cal.applied_drift_scale if self._calibration_on() else 1.0
+        c, s = math.cos(before.theta), math.sin(before.theta)
+        F = np.eye(4)
+        F[0, 2] = -s * step.x - c * step.y
+        F[1, 2] = c * step.x - s * step.y
+        # Where the step lands moves with the scale along the raw step.
+        F[0, 3] = c * raw.x - s * raw.y
+        F[1, 3] = s * raw.x + c * raw.y
+        yaw_sd = k * (self._FK_YAW_PER_RAD * abs(step.theta) + self._FK_YAW_PER_M * d)
+        q_body = np.diag(
+            [
+                (k * self._FK_ALONG_PER_M * d) ** 2,
+                (k * self._FK_SIDE_PER_M * d) ** 2,
+                yaw_sd**2,
+            ]
+        )
+        rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        Q = np.zeros((4, 4))
+        Q[:3, :3] = rot @ q_body @ rot.T
+        Q[3, 3] = self._FK_SCALE_WALK**2 * d
+        P = F @ self._fk_P @ F.T + Q
+        turn = abs(step.theta)
+        if turn > 1e-6:
+            tight = max(0.0, 1.0 - (d / turn) / self._FK_PIVOT_RADIUS_M)
+            extra = k * self._FK_PIVOT_M_PER_RAD * turn * tight
+            if extra > 0.0:
+                for i in (0, 1):
+                    P[i, i] = (math.sqrt(max(P[i, i], 0.0)) + extra) ** 2
+        self._fk_P = P
+        return moved
+
+    def _fk_update(
+        self, predicted: conv.Pose2D, fit: conv.Pose2D, info: np.ndarray
+    ) -> conv.Pose2D:
+        """``predicted`` moved toward ``fit`` by the Kalman gain; the scale too (lock held)."""
+        P = self._fk_P
+        fit_info = info / (self._FK_RETURNS_TOGETHER * self._FK_RETURN_M**2)
+        R = np.linalg.inv(fit_info + 1e-9 * np.eye(3)) + np.diag(
+            [self._FK_FLOOR_M**2, self._FK_FLOOR_M**2, self._FK_FLOOR_RAD**2]
+        )
+        S = P[:3, :3] + R
+        gain = P[:, :3] @ np.linalg.inv(S)
+        innov = np.array(
+            [
+                fit.x - predicted.x,
+                fit.y - predicted.y,
+                conv.normalize_angle(fit.theta - predicted.theta),
+            ]
+        )
+        step = gain @ innov
+        P = P - gain @ P[:3, :]
+        P = 0.5 * (P + P.T)
+        floor = np.array([self._FK_MIN_M**2, self._FK_MIN_M**2, self._FK_MIN_RAD**2])
+        P[:3, :3] += np.diag(np.maximum(floor - np.diag(P[:3, :3]), 0.0))
+        self._fk_P = P
+        self._fk_scale = min(
+            self._FK_SCALE_MAX, max(self._FK_SCALE_MIN, self._fk_scale + float(step[3]))
+        )
+        return conv.Pose2D(
+            predicted.x + float(step[0]),
+            predicted.y + float(step[1]),
+            conv.normalize_angle(predicted.theta + float(step[2])),
+        )
+
+    # A large correction is taken only within this many standard deviations
+    # of the pose's uncertainty (with the floor added); chi-square, 3 degrees
+    # of freedom: 16.3 holds 99.9% of right ones.
+    _FK_GATE_CHI2 = 16.3
+
+    def _fk_beyond_gate(self, predicted: conv.Pose2D, matched: conv.Pose2D) -> bool:
+        """Whether a large correction lies outside what the covariance allows (lock held)."""
+        if not self._fine_kalman_on() or self._fk_P is None:
+            return False
+        innov = np.array(
+            [
+                matched.x - predicted.x,
+                matched.y - predicted.y,
+                conv.normalize_angle(matched.theta - predicted.theta),
+            ]
+        )
+        S = self._fk_P[:3, :3] + np.diag(
+            [self._FK_FLOOR_M**2, self._FK_FLOOR_M**2, self._FK_FLOOR_RAD**2]
+        )
+        return float(innov @ np.linalg.solve(S, innov)) > self._FK_GATE_CHI2
+
+    # Each gated proposal while the prediction's own fit fails widens the
+    # position covariance this much: a correction the covariance cannot
+    # explain is evidence that it is too sure. From 2 cm, a 46 cm correction
+    # passes the gate after about 9 such scans (3 s); a wrong proposal that
+    # lasts two scans changes little.
+    _FK_WIDEN = 1.5
+
+    def _fk_widen(self) -> None:
+        """Widen the position covariance after an unexplained correction (lock held)."""
+        if self._fk_P is None:
+            return
+        # Rows and columns of x and y scaled alike keep the matrix a covariance.
+        r = math.sqrt(self._FK_WIDEN)
+        widen = np.diag([r, r, 1.0, 1.0])
+        self._fk_P = widen @ self._fk_P @ widen
+
+    def _fk_after_jump(self) -> None:
+        """A large correction was applied: the pose had been wrong (lock held)."""
+        if self._fk_P is None:
+            return
+        floor = np.array([self._FK_JUMP_M**2, self._FK_JUMP_M**2, self._FK_JUMP_RAD**2])
+        P = self._fk_P
+        P[:3, :3] += np.diag(np.maximum(floor - np.diag(P[:3, :3]), 0.0))
+        self._fk_P = P
 
     # -- sensor calibration (localizing mode, with ``fine_match``) -----------------
     # Saved this often at most, once confident.
@@ -4339,6 +4586,7 @@ class BuiltinSlamEngine:
         self._fine_from_prior = False
         self._fine_vetted = False
         self._fine_share = float("nan")
+        self._fine_info = None
         t0 = perf_counter()
         field = self._fine_field_for(occ_map)
         if field is None:
@@ -4363,11 +4611,13 @@ class BuiltinSlamEngine:
             if cost < self._FINE_VET_RATIO * local_cost and inliers >= local_inliers:
                 stats["vetted"] += 1
                 self._fine_vetted = True
+                self._fine_info = closed.info if closed is not None else None
                 out = (cand, score, prior_score, rival, used)
         if out is None and local is not None:
             stats["from_prior"] += 1
             self._fine_from_prior = True
             self._fine_share = local.inliers / float(max(1, local.points))
+            self._fine_info = local.info
             out = (local.pose, score, prior_score, rival, used)
         if out is None:
             stats["refused"] += 1
@@ -5229,20 +5479,39 @@ class BuiltinSlamEngine:
             # Bad prior while idle/paused: never creep toward twins.
             if not prior_ok:
                 return self._hold(predicted)
-            if driving and not (
-                prior >= self._DRIVE_TRUST_SCORE and self._peak_is_unique()
+            weighed = (
+                self._fine_kalman_on()
+                and self._fk_P is not None
+                and self._fine_info is not None
+            )
+            # The grid score stands guard while driving, unless the fit's
+            # own uncertainty weighs the correction: in a room whose
+            # furniture moved it is low at the true pose too, and after a
+            # skid in a pivot it held every right fit until the pose was
+            # 20 cm off and out of the fit's reach.
+            if (
+                driving
+                and not weighed
+                and not (prior >= self._DRIVE_TRUST_SCORE and self._peak_is_unique())
             ):
                 return self._hold(predicted)
             # Continuous drift correction: no confirmation needed.
             self._pending_match = None
             self._pending_count = 0
-            self._pose = self._blend_pose(
-                predicted,
-                matched,
-                alpha=self._DRIFT_BLEND,
-                max_xy=self._SMALL_CORRECTION_M,
-                max_yaw=self._SMALL_CORRECTION_RAD,
-            )
+            if (
+                self._fine_kalman_on()
+                and self._fk_P is not None
+                and self._fine_info is not None
+            ):
+                self._pose = self._fk_update(predicted, matched, self._fine_info)
+            else:
+                self._pose = self._blend_pose(
+                    predicted,
+                    matched,
+                    alpha=self._DRIFT_BLEND,
+                    max_xy=self._SMALL_CORRECTION_M,
+                    max_yaw=self._SMALL_CORRECTION_RAD,
+                )
             if self._drift_budget_on():
                 self._pose = self._within_drift(self._pose)
                 self._note_fit_for_anchor()
@@ -5264,6 +5533,19 @@ class BuiltinSlamEngine:
             # Farther than odometry can have drifted: not a correction. A
             # robot that is truly elsewhere is the lost filter's to find.
             self._drift_stats["refused"] += 1
+            return self._hold(predicted)
+        if self._fk_beyond_gate(predicted, matched):
+            # Far outside what the pose's own uncertainty allows: in a room
+            # whose furniture moved, mid-turn, a proposal 40 cm and 5-10
+            # degrees off passed the fit's vetting twice running while the
+            # pose was 2 cm from the truth.
+            self._drift_stats["gated"] = self._drift_stats.get("gated", 0) + 1
+            if not self._fine_from_prior:
+                # No fit from the prediction either: the covariance may be
+                # what is wrong. On LILocBench a pose 46 cm off, sure to 2 cm,
+                # refused the right proposal 60 times running until the lost
+                # filter moved it to a pose turned half around.
+                self._fk_widen()
             return self._hold(predicted)
 
         expected = self._pending_carried(predicted)
@@ -5291,6 +5573,8 @@ class BuiltinSlamEngine:
         if self._drift_budget_on():
             self._pose = self._within_drift(self._pose)
             self._anchor_streak = 0
+        if self._fine_kalman_on():
+            self._fk_after_jump()
         self._pending_from = self._pose
         # Keep the streak so a persistent target keeps applying every match.
         self._pending_count = 2
