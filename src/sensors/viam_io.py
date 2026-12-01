@@ -83,6 +83,11 @@ def build_io_provider(
         cam = cameras[name]
         lidar_cfg = next((lidar for lidar in cfg.lidars if lidar.name == name), None)
         scan_source = lidar_cfg.scan_source if lidar_cfg is not None else "auto"
+        mount = (
+            conv.Pose2D(lidar_cfg.x, lidar_cfg.y, lidar_cfg.theta)
+            if lidar_cfg is not None
+            else None
+        )
 
         async def _points_from_pcd(
             raw: bytes, *, age_s: Optional[float] = None
@@ -163,7 +168,7 @@ def build_io_provider(
                 raise NotImplementedError(
                     f"lidar {name} do_command did not return get_laser_scan data"
                 )
-            mir_pts = conv.points_from_mir_laser_scan_payload(payload)
+            mir_pts = conv.points_from_mir_laser_scan_payload(payload, mount=mount)
             if mir_pts.base_link.size > 0 or (
                 mir_pts.sensor_scan is not None
                 and conv.scan_has_returns(mir_pts.sensor_scan)
@@ -183,7 +188,7 @@ def build_io_provider(
                 raise NotImplementedError(
                     f"lidar {name} do_command did not return get_laser_scan data"
                 )
-            mir_pts = conv.points_from_mir_laser_scan_payload(payload)
+            mir_pts = conv.points_from_mir_laser_scan_payload(payload, mount=mount)
             if mir_pts.base_link.size > 0 or (
                 mir_pts.sensor_scan is not None
                 and conv.scan_has_returns(mir_pts.sensor_scan)
