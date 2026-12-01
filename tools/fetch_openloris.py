@@ -69,12 +69,16 @@ MAP_RESOLUTION = 0.05
 START_EVERY_S = 15.0
 START_LEAVES_S = 15.0
 # Scan clock check: shifts tried, the turn rate that makes a shift show, and
-# the smallest measured shift that is corrected (the steps are 25 ms; across a
-# run's turning scans the measurements spread about 30 ms).
+# the smallest measured shift that is corrected. Below it a shift is a delay
+# any lidar may have, and the localizers must cope with it (LILocBench's front
+# lidar runs 100 ms late; nav-stack's calibration learns up to 250 ms). The
+# small shifts measured here also disagreed with a second measurement against
+# each run's own still scans (office1-5: +0.15 s against the reference map,
+# +0.025 s against its own), while office1-6 read +0.825 / +0.775 s.
 SHIFTS_S = np.arange(-1.2, 1.2001, 0.025)
 SHIFT_MIN_TURN_DEG_S = 12.0
 SHIFT_MIN_SCANS = 10
-SHIFT_MIN_S = 0.05
+SHIFT_MIN_S = 0.25
 
 
 def _stamp(header) -> float:
@@ -454,10 +458,13 @@ def restamp_scans(data: Path, run: str) -> Optional[float]:
     early against odometry and ground truth (which agree within 20 ms in
     every run); a localizer fed them matches each turning scan at a pose a
     quarter turn back. The bags carry no other clock (their record times are
-    the header stamps), so the shift is measured from the data. The stamps in
+    the header stamps), so the shift is measured from the data. A shift past
+    ``SHIFT_MIN_S`` is a clock fault, not a lidar's delay: the stamps in
     ``ranges.txt`` are moved by it and the total is kept in
-    ``laser_specs.yaml`` as ``stamp_shift_s``. Returns the shift applied
-    (None: none needed or measurable).
+    ``laser_specs.yaml`` as ``stamp_shift_s``. In office1-7 the shift also
+    varies along the run (0.55-1.0 s from turn to turn), so the correction
+    is the run's median. Returns the shift applied (None: none needed or
+    measurable).
     """
     from tools.vision_eval.lilocbench import LilocSequence, load_reference_map
 
