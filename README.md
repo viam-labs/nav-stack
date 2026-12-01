@@ -294,7 +294,7 @@ locations, routes, zones, and motion.
 }
 ```
 
-### Car-like (Ackermann) bases
+#### Car-like (Ackermann) bases
 
 For bases that cannot turn in place, set `"kinematics": "ackermann"` and the
 tightest radius the base can drive (set it a little above the mechanical minimum):
