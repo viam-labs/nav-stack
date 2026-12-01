@@ -886,6 +886,10 @@ class FineFit:
     points: int
     cost: float
     start_cost: float
+    # How firmly the inliers pin x, y and heading: the sum over them of the
+    # field slope's outer product (``J^T J``, world frame, heading about the
+    # pose). Its eigenvalues count the returns pinning each direction.
+    info: Optional[np.ndarray] = None
 
 
 def _field_at(
@@ -984,6 +988,7 @@ def fine_fit(
     state = x0.copy()
     inv_noise = 1.0 / FINE_NOISE_M**2
     need = max(FINE_MIN_INLIERS, int(FINE_MIN_INLIER_SHARE * n))
+    jac = np.zeros((0, 3))
     for _ in range(int(iterations)):
         c, s = math.cos(state[2]), math.sin(state[2])
         rx = c * px - s * py
@@ -1022,4 +1027,5 @@ def fine_fit(
         points=n,
         cost=cost,
         start_cost=start_cost,
+        info=jac.T @ jac,
     )

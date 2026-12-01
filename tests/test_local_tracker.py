@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import time
 
+import numpy as np
+
 from src.config import SlamConfig
 from src.geom import conversions as conv
 from src.nav.stores.maps import MapStore
@@ -163,3 +165,81 @@ def test_a_placed_pose_gives_no_reach_until_the_map_confirms_it(tmp_path):
     with engine._lock:  # noqa: SLF001
         engine._anchor_locked(conv.Pose2D(5.0, 2.0, 1.0), seed=False)  # noqa: SLF001
     assert engine.pose_reach_m() is not None
+
+
+def _wall_info(returns: float = 200.0):
+    """A fit's information when ``returns`` pin x, y and heading alike."""
+    return np.diag([returns, returns, returns * 4.0])
+
+
+def test_with_fine_kalman_a_confirmed_pose_is_only_nudged_by_one_fit(tmp_path):
+    engine = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    here = conv.Pose2D(1.0, 1.0, 0.0)
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(here, seed=True)  # noqa: SLF001
+        # Many good fits since: the pose is known to about a centimeter.
+        engine._fk_P = np.diag([0.01**2, 0.01**2, math.radians(0.3) ** 2, 0.06**2])  # noqa: SLF001
+        pulled = conv.Pose2D(1.08, 1.0, 0.0)
+        after = engine._fk_update(here, pulled, _wall_info())  # noqa: SLF001
+    assert 0.0 < after.x - here.x < 0.01
+
+
+def test_with_fine_kalman_a_placed_pose_follows_the_fit(tmp_path):
+    engine = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    here = conv.Pose2D(1.0, 1.0, 0.0)
+    engine.set_pose(here)
+    with engine._lock:  # noqa: SLF001
+        after = engine._fk_update(here, conv.Pose2D(1.08, 1.0, 0.0), _wall_info())  # noqa: SLF001
+    assert after.x - here.x > 0.07
+
+
+def test_with_fine_kalman_driving_makes_the_pose_less_sure(tmp_path):
+    engine = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    start = conv.Pose2D(0.0, 0.0, 0.0)
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(start, seed=True)  # noqa: SLF001
+        engine._fk_P = np.diag([0.01**2, 0.01**2, math.radians(0.3) ** 2, 0.06**2])  # noqa: SLF001
+        before = np.trace(engine._fk_P[:2, :2])  # noqa: SLF001
+        pose = start
+        for _ in range(20):  # 4 m, a quarter turn
+            nxt = conv.compose_poses(pose, conv.Pose2D(0.2, 0.0, math.radians(4.5)))
+            engine._fk_predict(pose, nxt)  # noqa: SLF001
+            pose = nxt
+        after = np.trace(engine._fk_P[:2, :2])  # noqa: SLF001
+    assert after > 4.0 * before
+
+
+def test_with_fine_kalman_a_far_jump_is_refused_until_the_pose_is_unsure(tmp_path):
+    engine = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    here = conv.Pose2D(1.0, 1.0, 0.0)
+    far = conv.Pose2D(1.4, 1.0, math.radians(-5.0))
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(here, seed=True)  # noqa: SLF001
+        assert not engine._fk_beyond_gate(here, far)  # noqa: SLF001
+        engine._fk_P = np.diag([0.02**2, 0.02**2, math.radians(1.0) ** 2, 0.06**2])  # noqa: SLF001
+        assert engine._fk_beyond_gate(here, far)  # noqa: SLF001
+    off = _engine(tmp_path, fine_match=True, fine_kalman=False)
+    with off._lock:  # noqa: SLF001
+        off._anchor_locked(here, seed=True)  # noqa: SLF001
+        off._fk_P = np.diag([0.02**2, 0.02**2, math.radians(1.0) ** 2, 0.06**2])  # noqa: SLF001
+        assert not off._fk_beyond_gate(here, far)  # noqa: SLF001
+
+
+def test_with_fine_kalman_wheels_that_over_read_are_learned_as_scale(tmp_path):
+    # Odometry says 10 cm a step, the robot drives 9: the fits keep pulling
+    # it back along the way, and that pull is learned as scale.
+    engine = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    truth = conv.Pose2D(0.0, 0.0, 0.3)
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(truth, seed=True)  # noqa: SLF001
+        pose = truth
+        for _ in range(60):  # 6 m by odometry
+            odo = conv.compose_poses(pose, conv.Pose2D(0.10, 0.0, 0.0))
+            pose = engine._fk_predict(pose, odo)  # noqa: SLF001
+            truth = conv.compose_poses(truth, conv.Pose2D(0.09, 0.0, 0.0))
+            pose = engine._fk_update(pose, truth, _wall_info())  # noqa: SLF001
+        assert abs(engine._fk_scale - 0.9) < 0.02  # noqa: SLF001
+        assert _off(pose, truth) < 0.02
+        # A placed pose starts over on the pose, not on the wheels.
+        engine._anchor_locked(conv.Pose2D(5.0, 5.0, 0.0), seed=True)  # noqa: SLF001
+        assert abs(engine._fk_scale - 0.9) < 0.02  # noqa: SLF001
