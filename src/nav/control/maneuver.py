@@ -201,6 +201,10 @@ def plan_maneuver(
     r = guard.cfg.min_turn_radius_m
     if r is not None:
         radius_m = max(radius_m, 1.5 * float(r))
+    if goal_pose is not None and math.hypot(
+        goal_pose.x - pose.x, goal_pose.y - pose.y
+    ) > radius_m + max(guard.cfg.goal_xy_tol_m, 2 * _CELL_M):
+        return None  # outside the search area: don't burn the expansion budget
     if max_expansions is None:
         max_expansions = MAX_EXPANSIONS if r is None else ACKERMANN_MAX_EXPANSIONS
     if pts.size:
@@ -403,19 +407,26 @@ class ManeuverRunner:
         pose: Pose2D,
         pts: np.ndarray,
         target: Optional[Pose2D],
+        *,
+        goal_pose: Optional[Pose2D] = None,
     ) -> Optional[Tuple[float, float]]:
         """Plan from ``pose`` and return the first command, or None."""
         self.cancel()
-        if target is None or self._retry_in > 0 or self._hold > 0:
+        if (
+            (target is None and goal_pose is None)
+            or self._retry_in > 0
+            or self._hold > 0
+        ):
             return None
-        plan = plan_maneuver(guard, pose, pts, target)
+        plan = plan_maneuver(guard, pose, pts, target, goal_pose=goal_pose)
         if not plan:
             self._retry_in = self.RETRY_TICKS
             return None
         self._plan = plan
         self.plans_made += 1
         LOGGER.info(
-            "maneuver: turn blocked at (%.2f, %.2f, %.0f deg); plan %s",
+            "maneuver (%s): turn blocked at (%.2f, %.2f, %.0f deg); plan %s",
+            "reach_pose" if goal_pose is not None else "face_route",
             pose.x,
             pose.y,
             math.degrees(pose.theta),
@@ -437,6 +448,34 @@ class ManeuverRunner:
                 self._last_theta = pose.theta
                 self._turned = 0.0
             s0 = self._seg_start
+            if seg.kind in ARCS:
+                d, st = ARCS[seg.kind]
+                r = float(cfg.min_turn_radius_m)
+                self._turned += (
+                    d * st * conv.normalize_angle(pose.theta - self._last_theta)
+                )
+                self._last_theta = pose.theta
+                remaining = seg.amount - self._turned
+                if remaining <= _SEG_DONE_RAD:
+                    self._next_segment()
+                    continue
+                free = guard.free_distance(
+                    pose,
+                    d * SPEED_MPS,
+                    d * st * SPEED_MPS / r,
+                    pts,
+                    min(cfg.horizon_m, remaining * r + 0.3),
+                )
+                v = min(SPEED_MPS, max(MIN_SPEED_MPS, remaining * r * 1.5))
+                if math.isfinite(free):
+                    v = min(v, 0.9 * (free - cfg.stop_gap_m) / cfg.time_to_collision_s)
+                if v < LIN_EPS_MPS:
+                    if remaining <= STEP_RAD:
+                        self._next_segment()
+                        continue
+                    self._abort()
+                    return None
+                return d * v, d * st * v / r
             if seg.kind in (FORWARD, BACK):
                 sign = 1.0 if seg.kind == FORWARD else -1.0
                 travelled = sign * (

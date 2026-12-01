@@ -14,7 +14,7 @@ import pytest
 
 from src.config import ACKERMANN, NavConfig
 from src.nav.control import maneuver as mv
-from src.nav.control.footprint_guard import FootprintGuard, GuardConfig
+from src.nav.control.footprint_guard import FootprintGuard, GuardConfig, _rect_dist
 from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
 from src.nav.motion import base_envelope as env
@@ -242,3 +242,53 @@ def test_car_search_is_fast_enough_for_the_control_loop():
     mv.plan_maneuver(g, START, _corridor(2.5 * R), Pose2D(-3.0, 0.0, 0.0))
     # ponytail: the Option B tripwire. Over budget -> Hybrid-A*, not tuning.
     assert time.perf_counter() - t < 1.5
+
+
+def _drive(g, pose, cmd_fn, ticks=2000, dt=0.05, pts=np.zeros((0, 2))):
+    """Ideal car kinematics under the sanitizer; returns final pose, closest."""
+    closest = math.inf
+    for _ in range(ticks):
+        out = cmd_fn(pose)
+        if out is None:
+            break
+        vx, _, w = env.sanitize_base_cmd(out[0], 0.0, out[1], min_turn_radius_m=R)
+        th = pose.theta + w * dt
+        pose = Pose2D(
+            pose.x + vx * math.cos(th) * dt, pose.y + vx * math.sin(th) * dt, th
+        )
+        if len(pts):
+            here = np.array([[pose.x, pose.y, pose.theta]])
+            closest = min(closest, float(_rect_dist(here, pts, HL, HW).min()))
+    return pose, closest
+
+
+def test_runner_drives_a_parking_plan():
+    g = _car_guard()
+    goal = Pose2D(0.6, 0.4, math.pi / 2)
+    first = g.maneuver.start(g, START, np.zeros((0, 2)), None, goal_pose=goal)
+    assert first is not None
+    end, _ = _drive(g, START, lambda p: g.maneuver.step(g, p, np.zeros((0, 2))))
+    assert math.hypot(end.x - goal.x, end.y - goal.y) < 0.15
+    yaw = math.atan2(math.sin(end.theta - goal.theta), math.cos(end.theta - goal.theta))
+    assert abs(yaw) < math.radians(15)
+
+
+def test_runner_turns_around_in_a_hallway_without_touching():
+    g = _car_guard()
+    pts = _corridor(2.5 * R)
+    target = Pose2D(-3.0, 0.0, 0.0)
+    assert g.maneuver.start(g, START, pts, target) is not None
+    end, closest = _drive(g, START, lambda p: g.maneuver.step(g, p, pts), pts=pts)
+    assert closest > 0.0
+    bearing = math.atan2(target.y - end.y, target.x - end.x) - end.theta
+    assert abs(math.atan2(math.sin(bearing), math.cos(bearing))) < math.radians(25)
+
+
+def test_reach_pose_outside_search_radius_returns_none_fast():
+    g = _car_guard()
+    t0 = time.perf_counter()
+    plan = mv.plan_maneuver(
+        g, START, np.zeros((0, 2)), None, goal_pose=Pose2D(3.0, 0.0, 0.0)
+    )
+    assert plan is None
+    assert time.perf_counter() - t0 < 0.05
