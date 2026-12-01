@@ -600,6 +600,7 @@ def _ackermann_goal_command(
     rotate_active: bool,
     prev_cmd: Optional[DriveCommand],
     speed_mps: Optional[float],
+    maneuver_active: bool = False,
 ) -> Tuple[DriveCommand, bool, bool]:
     """Car-like approach: pursue the goal point, then park.
 
@@ -614,13 +615,14 @@ def _ackermann_goal_command(
     if dist <= motion.xy_tolerance_m and abs(yaw_err) <= motion.yaw_tolerance_rad:
         return DriveCommand(0.0, 0.0, 0.0, True), False, False
     r = cfg.effective_min_turn_radius_m()
-    # Hysteresis: a parking plan can swing out to R and a bit past it. Once
-    # parking (rotate_active fed back from last tick), only fall back to
-    # pursuit past the search radius, or the guard would cancel the plan.
-    # rotate_active is also set by pursuit's own turn intent, so parking can
-    # start from up to 1.5·R; the goal is still inside the search radius.
+    # Hysteresis: a running plan can swing out farther than any fixed
+    # distance (its search is bounded around its start, ~1.5·R), and a
+    # translating command makes the guard cancel it. So park mode holds for
+    # as long as the guard's maneuver runs, plus the 1.5·R band after it ends
+    # (rotate_active is fed back from last tick; pursuit's own turn intent
+    # also sets it, so parking can start from up to 1.5·R).
     leave = 1.5 * r if rotate_active else r
-    if dist > leave:
+    if dist > leave and not maneuver_active:
         cmd, rotating = pursuit_command(
             current,
             Pose2D(goal.x, goal.y, 0.0),
@@ -753,6 +755,7 @@ def compute_path_command(
                 rotate_active=rotate_active,
                 prev_cmd=prev_cmd,
                 speed_mps=speed_mps,
+                maneuver_active=guard is not None and guard.maneuver.active,
             )
             park_pose = goal if park else None
             bearing = heading_error_rad(current.theta, path.goal_theta)

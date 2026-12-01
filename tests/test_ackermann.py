@@ -6,6 +6,7 @@ import asyncio
 import math
 import random
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,6 +15,11 @@ import pytest
 
 from src.config import ACKERMANN, NavConfig
 from src.nav.control import maneuver as mv
+from src.nav.control.controller import (
+    FollowerConfig,
+    _ackermann_goal_command,
+    pursuit_command,
+)
 from src.nav.control.footprint_guard import FootprintGuard, GuardConfig, _rect_dist
 from src.nav.control.supervisor import NavSupervisor
 from src.nav.io.viam_io import ViamWorldIO
@@ -335,15 +341,6 @@ def test_guard_never_offers_a_spin_or_a_tight_arc():
     assert res.vx == 0.0 or abs(res.vtheta) <= abs(res.vx) / R + 1e-9
 
 
-from dataclasses import replace  # noqa: E402
-
-from src.nav.control.controller import (  # noqa: E402
-    FollowerConfig,
-    _ackermann_goal_command,
-    pursuit_command,
-)
-
-
 def _car_follower():
     return replace(FollowerConfig(), ackermann=True, min_turn_radius_m=R)
 
@@ -378,4 +375,13 @@ def test_parking_does_not_drop_back_to_pursuit_just_past_r():
         prev_cmd=None,
         speed_mps=None,
     )
+    assert not park
+
+
+def test_parking_holds_while_a_maneuver_runs_however_far():
+    goal = Pose2D(2.0, 0.0, math.pi / 2)  # past 1.5·R
+    kw = dict(cfg=_car_follower(), rotate_active=True, prev_cmd=None, speed_mps=None)
+    cmd, _rot, park = _ackermann_goal_command(START, goal, maneuver_active=True, **kw)
+    assert park and cmd.vx == 0.0
+    _cmd, _rot, park = _ackermann_goal_command(START, goal, maneuver_active=False, **kw)
     assert not park
