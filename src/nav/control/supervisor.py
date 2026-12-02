@@ -130,6 +130,11 @@ class NavSupervisor:
         footprint_guard = bool(overrides.pop("footprint_guard", True))
         self._cfg = resolve_nav_cfg(nav_cfg, **overrides)
         cfg = self._cfg
+        radius = cfg.min_turning_radius_m
+        if radius is not None and not footprint_guard:
+            # Without the guard there is no maneuver search, so nothing could
+            # turn a car-like base around.
+            raise ValueError("kinematics 'ackermann' needs the footprint guard")
         b = cfg.builtin
 
         self._loc_refine_tries = 0
@@ -174,11 +179,22 @@ class NavSupervisor:
         self._guard: Optional[FootprintGuard] = None
         if footprint_guard:
             clearance = max(0.0, float(robot_radius_m) - float(body_radius_m))
+            padding = min(max(clearance, 0.04), 0.15)
+            if radius is not None:
+                # Arcs are modelled about the body center, but a car turns
+                # about its rear axle (~a quarter length back). The center then
+                # runs on a circle d²/2R wider than modelled.
+                # ponytail: d is a guess; make it config if tight turns clip.
+                d_axle = nose_offset / 2.0
+                padding += d_axle * d_axle / (2.0 * float(radius))
             self._guard = FootprintGuard(
                 GuardConfig(
                     length_m=2.0 * nose_offset,
                     width_m=2.0 * float(body_radius_m),
-                    padding_m=min(max(clearance, 0.04), 0.15),
+                    padding_m=padding,
+                    min_turn_radius_m=radius,
+                    goal_xy_tol_m=b.xy_goal_tolerance,
+                    goal_yaw_tol_rad=b.yaw_goal_tolerance,
                 )
             )
         self._depth_memory = DepthObstacleMemory(
@@ -273,6 +289,8 @@ class NavSupervisor:
 
         stop_m = max(float(cfg.simple_stop_distance), nose_offset + NOSE_STOP_MARGIN_M)
         self._follower = FollowerConfig(
+            min_turn_radius_m=radius,
+            ackermann=radius is not None,
             lookahead_m=b.lookahead_m,
             min_lookahead_m=b.min_lookahead_m,
             max_lookahead_m=b.max_lookahead_m,
@@ -718,6 +736,9 @@ class NavSupervisor:
             cmd,
             forward_clearance_m=forward_clearance_m,
             body_length_m=body_len,
+            min_turn_radius_m=guard.cfg.min_turn_radius_m
+            if guard is not None
+            else None,
         )
         if lifted is not cmd:
             self._last_sent_cmd = lifted

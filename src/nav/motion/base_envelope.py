@@ -30,14 +30,34 @@ def twist_reaches_base(vx: float, vtheta: float) -> bool:
     return abs(vx) >= LIN_EPS_MPS or abs(vtheta) >= ANG_EPS_RAD_S
 
 
+def limit_to_turn_radius(
+    vx: float, vy: float, vtheta: float, *, min_turn_radius_m: Optional[float]
+) -> Tuple[float, float, float]:
+    """What a car-like base can drive: no spin, no strafe, |ω| ≤ |v| / R.
+
+    Identity when ``min_turn_radius_m`` is None. There is no yaw deadband:
+    an Ackermann driver only uses ω/v as a steering angle, so a slow arc's
+    small ω is still a full-lock turn, not noise.
+    """
+    if min_turn_radius_m is None:
+        return vx, vy, vtheta
+    if abs(vx) < LIN_EPS_MPS:
+        return 0.0, 0.0, 0.0
+    w_max = abs(vx) / float(min_turn_radius_m)
+    return vx, 0.0, max(-w_max, min(w_max, vtheta))
+
+
 def sanitize_base_cmd(
-    vx: float, vy: float, vtheta: float
+    vx: float, vy: float, vtheta: float, *, min_turn_radius_m: Optional[float] = None
 ) -> Tuple[float, float, float]:
     """Snap sub-deadband speeds to zero so wheeled bases do not reject RPM.
 
     Diff-drive with tiny ``vx`` + large ``vtheta`` also drives one wheel
-    through ~0 RPM — prefer pure spin in that case.
+    through ~0 RPM — prefer pure spin in that case. With a turning radius
+    (car-like base) the car limits apply instead; see ``limit_to_turn_radius``.
     """
+    if min_turn_radius_m is not None:
+        return limit_to_turn_radius(vx, vy, vtheta, min_turn_radius_m=min_turn_radius_m)
     if abs(vx) < LIN_EPS_MPS:
         vx = 0.0
     if abs(vy) < LIN_EPS_MPS:
@@ -50,9 +70,16 @@ def sanitize_base_cmd(
 
 
 def keep_arc_inside_envelope(
-    vx: float, vtheta: float, *, spin_vx_floor: float = CRAWL_FLOOR_MPS
+    vx: float,
+    vtheta: float,
+    *,
+    spin_vx_floor: float = CRAWL_FLOOR_MPS,
+    min_turn_radius_m: Optional[float] = None,
 ) -> Tuple[float, float]:
     """Cap yaw on a slow arc so the sanitizer does not convert it to a spin."""
+    if min_turn_radius_m is not None:
+        w_max = abs(vx) / float(min_turn_radius_m)
+        return vx, max(-w_max, min(w_max, vtheta))
     if 0.0 < abs(vx) < spin_vx_floor and abs(vtheta) > SPIN_W_CAP_RAD_S:
         vtheta = math.copysign(SPIN_W_CAP_RAD_S, vtheta)
     return vx, vtheta
@@ -63,6 +90,7 @@ def lift_sub_deadband(
     *,
     forward_clearance_m: Optional[float] = None,
     body_length_m: Optional[float] = None,
+    min_turn_radius_m: Optional[float] = None,
 ) -> DriveCommand:
     """Make a nonzero twist survive ``sanitize_base_cmd``.
 
@@ -71,7 +99,18 @@ def lift_sub_deadband(
     A tiny forward command into a blocked nose is a stop, not a crawl.
     A forward arc whose yaw the base will drop is a straight drive into
     the bumper — turn in place instead.
+    With ``min_turn_radius_m`` (car-like base) it never substitutes a spin: a
+    forward arc keeps its yaw (no yaw deadband on that path), a tiny reverse
+    is lifted straight, and anything else under the deadband stops.
     """
+    if min_turn_radius_m is not None:
+        if cmd.done or abs(cmd.vx) >= LIN_EPS_MPS:
+            return cmd
+        if cmd.vx < -1e-6:
+            return DriveCommand(-max(0.10, abs(cmd.vx)), 0.0, 0.0, False)
+        if abs(cmd.vx) < 1e-6 and abs(cmd.vtheta) < 1e-6:
+            return cmd
+        return DriveCommand(0.0, 0.0, 0.0, False)
     if (
         not cmd.done
         and cmd.vx > LIN_EPS_MPS

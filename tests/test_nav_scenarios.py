@@ -11,6 +11,7 @@ obstacle-state subsequence (and forbid a few bad ones).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
@@ -43,6 +44,8 @@ class Scenario:
     max_sim_s: float = 60.0
     require_reverse: bool = False
     max_sim_s_soft: Optional[float] = None
+    # Extra NavConfig keys (e.g. CAR for ackermann kinematics).
+    nav_overrides: Optional[dict] = None
 
 
 def _room():
@@ -71,6 +74,25 @@ def _bumper_unmapped_wall():
     # path cost stays low so the blocked-nose wait never starts; the escape
     # machine must reverse then replan.
     return _room(), Pose2D(1.5, 3.0, 0.0), Pose2D(8.0, 3.0, 0.0)
+
+
+CAR = {"kinematics": "ackermann", "min_turning_radius_m": 0.8}
+
+
+def _l_hallway():
+    g = sim.blank(10.0, 6.0)
+    sim.box(g, 0.0, 0.0, 10.0, 6.0)  # solid
+    sim.box(g, 0.5, 1.0, 8.0, 2.5, v=0)  # east-west leg
+    sim.box(g, 6.5, 1.0, 8.0, 5.5, v=0)  # north-south leg
+    return g, Pose2D(1.5, 1.75, 0.0), Pose2D(7.25, 4.8, math.pi / 2)
+
+
+def _hallway_turnaround():
+    return _wide_hallway(), Pose2D(5.0, 3.0, 0.0), Pose2D(2.0, 3.0, math.pi)
+
+
+def _park_sideways():
+    return _room(), Pose2D(2.0, 3.0, 0.0), Pose2D(3.0, 3.0, math.pi / 2)
 
 
 def _person_crosses_hallway():
@@ -149,6 +171,37 @@ SCENARIOS: Sequence[Scenario] = (
         forbid=("in_lethal",),
         max_sim_s=50.0,
     ),
+    Scenario(
+        name="car_l_hallway",
+        build=_l_hallway,
+        nav_overrides=CAR,
+        forbid=("yaw_open",),
+        max_sim_s=90.0,
+    ),
+    Scenario(
+        name="car_hallway_turnaround",
+        build=_hallway_turnaround,
+        nav_overrides=CAR,
+        expect_saw=("maneuver",),
+        forbid=("yaw_open",),
+        max_sim_s=90.0,
+    ),
+    Scenario(
+        name="car_park_sideways",
+        build=_park_sideways,
+        nav_overrides=CAR,
+        expect_saw=("maneuver",),
+        max_sim_s=60.0,
+    ),
+    Scenario(
+        name="car_bumper_unmapped_wall",
+        build=_bumper_unmapped_wall,
+        nav_overrides=CAR,
+        extras=((1.92, 2.5, 2.02, 3.5),),
+        require_reverse=True,
+        forbid=("yaw_open",),
+        max_sim_s=90.0,
+    ),
 )
 
 
@@ -166,9 +219,20 @@ def test_nav_scenario_obstacle_sequence(monkeypatch, scenario: Scenario):
         monkeypatch=monkeypatch,
         max_sim_s=scenario.max_sim_s,
         clearance_m=scenario.clearance_m,
+        nav_overrides=scenario.nav_overrides,
     )
     d = r.detail()
     assert r.contacts == 0, "body contact: " + d
+    if (scenario.nav_overrides or {}).get("kinematics") == "ackermann":
+        assert r.spin_requests == 0, f"{r.spin_requests} turn-in-place requests: " + d
+        if scenario.expect_state == "succeeded":
+            yaw_err = math.atan2(
+                math.sin(r.final_pose.theta - goal.theta),
+                math.cos(r.final_pose.theta - goal.theta),
+            )
+            assert abs(yaw_err) <= 0.35, (
+                f"final heading off by {math.degrees(yaw_err):.0f} deg: " + d
+            )
     allowed = (
         (scenario.expect_state,)
         if isinstance(scenario.expect_state, str)

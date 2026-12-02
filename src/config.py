@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 DIFFERENTIAL = "differential"
 OMNI = "omni"
-KINEMATICS = {DIFFERENTIAL, OMNI}
+ACKERMANN = "ackermann"
+KINEMATICS = {DIFFERENTIAL, OMNI, ACKERMANN}
 
 MODE_MAPPING = "mapping"
 MODE_LOCALIZING = "localizing"
@@ -1531,6 +1532,10 @@ class NavConfig:
     slam_service: str
     base: str
     kinematics: str = DIFFERENTIAL
+    # Car-like bases only: tightest turn the base can drive (metres, measured
+    # at the base origin). Set a little above the mechanical minimum so the
+    # driver never saturates its steering. None for differential / omni.
+    min_turning_radius_m: Optional[float] = None
     robot_radius: float = 0.22  # meters
     # Rectangular footprint (metres, optional). A single ``robot_radius`` has to
     # cover both driving and spinning, so it must be the half-diagonal — which
@@ -1587,6 +1592,12 @@ class NavConfig:
         kinematics = d.get("kinematics", DIFFERENTIAL)
         if kinematics not in KINEMATICS:
             raise ValueError(f"kinematics must be one of {sorted(KINEMATICS)}")
+        min_turn = _optional_positive(d.get("min_turning_radius_m"))
+        if kinematics == ACKERMANN and min_turn is None:
+            raise ValueError(
+                "kinematics 'ackermann' needs min_turning_radius_m > 0, got "
+                f"{d.get('min_turning_radius_m')!r}"
+            )
         backend = str(d.get("nav_backend", NAV_BACKEND_BUILTIN) or NAV_BACKEND_BUILTIN)
         if backend not in NAV_BACKENDS:
             raise ValueError(
@@ -1598,6 +1609,7 @@ class NavConfig:
             "slam_service": d["slam_service"],
             "base": d["base"],
             "kinematics": kinematics,
+            "min_turning_radius_m": min_turn if kinematics == ACKERMANN else None,
             "footprint_length_m": footprint.length_m,
             "footprint_width_m": footprint.width_m,
             "robot_radius": footprint_robot_radius(footprint, defs["robot_radius"]),

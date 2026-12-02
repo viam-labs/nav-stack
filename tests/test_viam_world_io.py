@@ -939,3 +939,46 @@ def test_navigation_wires_slam_mode_to_the_registered_slam_service():
     finally:
         runtime.unregister_slam_service("mode-test-slam")
     assert _slam_mode_provider("mode-test-slam")() is None
+
+
+@pytest.mark.asyncio
+async def test_get_laser_scan_places_a_plain_lidar_by_its_mount():
+    """ViamWorldIO passes the lidar's mount when parsing get_laser_scan."""
+    from src.config import LidarConfig
+
+    # A wall 1 m along the sensor's +X; lidar 0.25 m forward, +X to the base's right.
+    payload = {
+        "scans": [
+            {
+                "topic": "lidar",
+                "message": {
+                    "header": {"frame_id": "lidar"},
+                    "angle_min": 0.0,
+                    "angle_increment": math.pi / 2,
+                    "range_min": 0.1,
+                    "range_max": 10.0,
+                    "ranges": [1.0, None, None, None],
+                },
+            }
+        ]
+    }
+    cam = MagicMock()
+    cam.do_command = AsyncMock(return_value=payload)
+    lidar = LidarConfig(
+        name="lidar", x=0.25, theta=-math.pi / 2, scan_source="get_laser_scan"
+    )
+    world = ViamWorldIO(
+        slam=MagicMock(),
+        base=MagicMock(),
+        loop=asyncio.get_running_loop(),
+        cameras={"lidar": cam},
+        lidars=[lidar],
+    )
+    scan = await world._read_lidar_scan_grpc(cam, lidar)  # noqa: SLF001
+    assert scan is not None
+    hits = np.flatnonzero(np.isfinite(scan.ranges))
+    angles = scan.angle_min + hits * scan.angle_increment
+    xy = np.column_stack(
+        [scan.ranges[hits] * np.cos(angles), scan.ranges[hits] * np.sin(angles)]
+    )
+    assert xy.mean(axis=0) == pytest.approx([0.25, -1.0], abs=0.03)

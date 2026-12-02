@@ -294,6 +294,32 @@ locations, routes, zones, and motion.
 }
 ```
 
+#### Car-like (Ackermann) bases
+
+For bases that cannot turn in place, set `"kinematics": "ackermann"` and the
+tightest radius the base can drive (set it a little above the mechanical minimum):
+
+```json
+"kinematics": "ackermann",
+"min_turning_radius_m": 0.8
+```
+
+- **Driver contract:** nav-stack sends `SetVelocity(linear, angular)` and never sends
+  v≈0 with ω≠0, sideways velocity, or |ω/v| > 1/R. The base driver converts that to a
+  steering angle (δ = atan(L·ω/v)) and clamps at its own maximum.
+- **Motion:** navigation drives arcs. Turns it can't make on an arc (route behind,
+  tight spots, the goal heading) use multi-point turns found by a local search, and
+  stuck situations reverse instead of spinning. A hallway turnaround needs about
+  2.5 × R of corridor width. The global grid planner is unchanged, so it can route
+  into a dead end narrower than a multi-point turn; that goal then fails.
+- **Footprint guard:** required (on in normal config).
+- **Simple `go_to_*` DoCommands** are reactive (no planner): on a car they stop at the
+  position without aligning heading, and a goal inside the turning circle (e.g. closer
+  than R off to the side) can circle until the 120 s timeout. Use the navigation
+  service for those.
+- **Hardware check:** drive a full-lock circle and confirm its radius matches the
+  config; then try one hallway turnaround and one goal that needs a heading change.
+
 #### Navigation API
 
 Map-frame positions are `common.Pose` values in **millimeters** and **degrees**
@@ -993,7 +1019,7 @@ the current results.
 ## Scope / notes
 
 - 2D ground-robot navigation. One base per service.
-- Differential and omnidirectional kinematics supported; Ackermann is out of scope.
+- Differential, omnidirectional and car-like (Ackermann) kinematics; see "Car-like (Ackermann) bases" under Navigation service.
 - Multi-lidar merging for SLAM assumes roughly coplanar lidars with accurate mount
   transforms; all lidars still contribute to builtin obstacle avoidance
   regardless. Set ``"obstacles_only": true`` on a lidar (e.g. a short-range depth
