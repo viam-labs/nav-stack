@@ -87,6 +87,10 @@ class MapRecord:
             return None
         return data if isinstance(data, dict) else None
 
+    def is_readable(self) -> bool:
+        """False when ``metadata.json`` exists but cannot be read as a record."""
+        return self._read_file() is not None
+
     def _read_legacy(self, section: str) -> List[Dict[str, Any]]:
         path = self.legacy_path(section)
         if not path.exists():

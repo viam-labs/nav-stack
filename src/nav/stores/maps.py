@@ -149,7 +149,8 @@ class MapStore:
         out: List[Dict] = []
         active = self.get_active_map_name()
         for child in sorted(self.maps_dir.iterdir()):
-            if not child.is_dir():
+            # A hidden folder is an import still being checked (bundle.py).
+            if not child.is_dir() or child.name.startswith("."):
                 continue
             handle = MapHandle(child)
             out.append(

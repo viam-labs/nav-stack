@@ -819,6 +819,17 @@ is inside them.
 ### Map management (SLAM service)
 
 `list_maps`, `get_active_map`, `set_active_map`, `rename_map`, `delete_map`,
+`export_map` (write a map as last saved to a `.tar.gz` on the robot; args
+optional `map` (default the active map), `path` (default
+`<maps_dir>/../exports/<map>-<time>.tar.gz`), `include_camera` (camera
+keyframes, which only suit the same cameras), `include_pose` (the last pose,
+only right on the same robot); the bundle holds `map.pgm`, `map.yaml`,
+`metadata.json` with the map's locations, zones and routes, and the pose graph
+`keyframes.npz`), `import_map` (a one-time copy of such a bundle, or of a map
+folder, into a new map; args `from` (path on the robot), optional `map`
+(default the bundle's own name), `overwrite` (keeps the replaced map as
+`<map>-before-import-<time>`; never the map SLAM is running on), `keep_pose`;
+checked before anything is replaced; then `set_active_map` to use it),
 `clear_map`, `vision_status` (alias `get_vision_status`; camera keyframes,
 lost-pose recovery and the person mask — see
 `src/semantic/models/README.md`), `clear_obstacles` (alias `erase_obstacles`; paint free space in a

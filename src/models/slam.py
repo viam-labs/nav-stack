@@ -7,9 +7,11 @@ API plus map-management / mode / initial-pose commands through ``DoCommand``.
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
 import threading
 import time
+from pathlib import Path
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, cast
 
 import numpy as np
@@ -47,6 +49,7 @@ from ..nav.localize.pose_jump_gate import (
     PoseJumpGate,
     candidate_beats_previous,
 )
+from ..nav.stores import bundle
 from ..nav.stores.maps import MapStore, validate_map_name
 from ..runtime import (
     SlamRuntime,
@@ -1793,6 +1796,8 @@ class SlamService(SLAM):
             "clear_region": self._cmd_clear_region,
             "add_obstacles": self._cmd_add_obstacles,
             "delete_map": self._cmd_delete_map,
+            "export_map": self._cmd_export_map,
+            "import_map": self._cmd_import_map,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -2386,6 +2391,57 @@ class SlamService(SLAM):
             if was_live
             else (self._cfg.mode if self._cfg else None),
         }
+
+    async def _cmd_export_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Write a map as last saved to a ``.tar.gz`` on the robot (see bundle.py)."""
+        store = self._map_store
+        assert store is not None
+        name = str(command.get("map") or store.get_active_map_name() or "")
+        if not name:
+            raise ValueError("no map specified and no active map")
+        handle = store.handle(name)
+        if not handle.exists():
+            raise ValueError(f"map {name!r} does not exist")
+        dest = command.get("path")
+        dest_path = (
+            Path(str(dest))
+            if dest
+            else store.maps_dir.parent
+            / "exports"
+            / f"{handle.name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+        )
+        export = functools.partial(
+            bundle.export_map,
+            handle.root,
+            dest_path,
+            include_camera=bool(command.get("include_camera", False)),
+            include_pose=bool(command.get("include_pose", False)),
+        )
+        result = await asyncio.get_running_loop().run_in_executor(None, export)
+        return {"map": handle.name, **result}
+
+    async def _cmd_import_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Copy a map bundle (``.tar.gz`` or folder on the robot) in as a new map."""
+        store = self._map_store
+        assert store is not None
+        name = command.get("map")
+        live = store.get_active_map_name() or (
+            self._cfg.active_map if self._cfg else None
+        )
+        do_import = functools.partial(
+            bundle.import_map,
+            store,
+            Path(require(command, "from", str)),
+            name=None if name is None else str(name),
+            overwrite=bool(command.get("overwrite", False)),
+            keep_pose=bool(command.get("keep_pose", False)),
+            live_map=live,
+        )
+        return await asyncio.get_running_loop().run_in_executor(None, do_import)
 
     def _resolve_pose(self, command: Mapping[str, ValueTypes]) -> conv.Pose2D:
         if "location" in command:
