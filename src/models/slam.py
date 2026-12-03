@@ -49,7 +49,7 @@ from ..nav.localize.pose_jump_gate import (
     PoseJumpGate,
     candidate_beats_previous,
 )
-from ..nav.stores import bundle, transfer
+from ..nav.stores import bundle, registry, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
 from ..nav.stores.transfer import Transfers
 from ..runtime import (
@@ -1806,6 +1806,7 @@ class SlamService(SLAM):
             "upload_chunk": self._cmd_upload_chunk,
             "upload_finish": self._cmd_upload_finish,
             "upload_cancel": self._cmd_upload_cancel,
+            "check_registry_access": self._cmd_check_registry_access,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -2509,6 +2510,13 @@ class SlamService(SLAM):
     ) -> Mapping[str, ValueTypes]:
         self._transfer_area().cancel_upload(require(command, "upload_id", str))
         return {"status": "cancelled"}
+
+    async def _cmd_check_registry_access(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Whether this module's own key may save maps to the registry (registry.py)."""
+        org_id = command.get("org_id")
+        return await registry.check_access(None if org_id is None else str(org_id))
 
     def _copy_configured_maps(self, cfg: SlamConfig, active: str) -> None:
         """Copy each ``maps`` entry in once; the robot's own copy wins after that."""

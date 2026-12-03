@@ -171,3 +171,12 @@ def test_a_configured_map_that_cannot_be_copied(tmp_path):
         slam._copy_configured_maps(missing, "lab")
     slam._copy_configured_maps(missing, "office")  # not the active map: logged only
     assert not robot.handle("lab").exists()
+
+
+def test_registry_check_reports_a_missing_key_instead_of_raising(tmp_path, monkeypatch):
+    monkeypatch.delenv("VIAM_API_KEY", raising=False)
+    monkeypatch.delenv("VIAM_API_KEY_ID", raising=False)
+    slam = _slam(MapStore(str(tmp_path)))
+    out = _run(slam, {"command": "check_registry_access"})
+    assert out["env_set"] == [] or "VIAM_API_KEY" not in out["env_set"]
+    assert out["connect"].startswith("refused: ValueError")
