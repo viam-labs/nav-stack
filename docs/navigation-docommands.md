@@ -59,7 +59,7 @@ Renaming a location (`update_location` + `new_name`) rewrites matching waypoints
 
 ## Routes & waypoints (CRUD)
 
-A **route** is an ordered series of **waypoints**. Each waypoint is a **location name** on the same map (pose comes from the location store). Persisted per map as `routes.json`.
+A **route** is an ordered series of **waypoints**. Each waypoint is a **location name** on the same map (pose comes from the location store). Kept in the map's `metadata.json` with its locations and zones.
 
 Returned route shape (poses resolved when the location exists):
 

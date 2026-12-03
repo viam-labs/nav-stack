@@ -91,7 +91,7 @@ def test_resolve_pose_by_location_uses_active_map(tmp_path: Path):
     from src.nav.stores.locations import LocationStore
 
     handle = store.active_handle()
-    LocationStore(handle.locations_path).add("kitchen", 1.0, 2.0, 0.5)
+    LocationStore(handle.root).add("kitchen", 1.0, 2.0, 0.5)
 
     pose = slam._resolve_pose({"location": "kitchen"})
     assert pose.x == 1.0

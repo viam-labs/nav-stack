@@ -267,7 +267,7 @@ class SlamService(SLAM):
 
         self._map_store = MapStore(cfg.maps_dir)
         active = cfg.active_map or self._map_store.get_active_map_name() or "default"
-        self._map_store.get_or_create_map(active, resolution=cfg.map.resolution)
+        self._map_store.get_or_create_map(active)
         self._map_store.set_active_map(active)
 
         if self._manager is not None:
@@ -2369,8 +2369,7 @@ class SlamService(SLAM):
         try:
             store.delete_map(name)
             if was_live:
-                resolution = self._cfg.map.resolution if self._cfg else 0.05
-                store.get_or_create_map(name, resolution=resolution)
+                store.get_or_create_map(name)
                 store.set_active_map(name)
                 if self._cfg is not None:
                     self._cfg.active_map = name
@@ -2397,7 +2396,7 @@ class SlamService(SLAM):
                 raise RuntimeError(
                     "no active map; create or select one before using a location name"
                 )
-            loc = LocationStore(handle.locations_path).get(str(command["location"]))
+            loc = LocationStore(handle.root).get(str(command["location"]))
             return conv.Pose2D(loc.x, loc.y, loc.theta)
         pose = command.get("pose", command)
         return conv.Pose2D(

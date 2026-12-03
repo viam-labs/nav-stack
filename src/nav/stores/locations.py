@@ -1,17 +1,19 @@
 """Named-locations store (CRUD), scoped to a single map.
 
-A location is a named pose in the map frame, stored in meters/radians (
-convention) in the map's ``locations.json``.
+A location is a named pose in the map frame, stored in meters/radians in the
+map's ``metadata.json`` (see ``record.py``). Routes name locations, so renaming
+or deleting one rewrites the routes in the same write.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..naming import validate_name
+from .record import MapRecord
+from .routes import Route, drop_waypoints, rename_waypoints
 
 
 def validate_location_name(name: str) -> str:
@@ -39,26 +41,33 @@ class Location:
 
 
 class LocationStore:
-    def __init__(self, path: Path):
-        self.path = Path(path)
+    """The locations of the map in ``map_dir``."""
+
+    def __init__(self, map_dir: Path):
+        self._record = MapRecord(map_dir)
         self._locations: Dict[str, Location] = {}
         self._load()
 
     def _load(self) -> None:
         self._locations = {}
-        if self.path.exists():
-            try:
-                raw = json.loads(self.path.read_text())
-            except json.JSONDecodeError:
-                raw = []
-            for item in raw:
-                loc = Location.from_dict(item)
-                self._locations[loc.name] = loc
+        for item in self._record.section("locations"):
+            loc = Location.from_dict(item)
+            self._locations[loc.name] = loc
 
-    def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = [loc.to_dict() for loc in self._locations.values()]
-        self.path.write_text(json.dumps(data, indent=2))
+    def _save(
+        self, routes_change: Optional[Callable[[List[Route]], Any]] = None
+    ) -> None:
+        """Write the locations, and apply ``routes_change`` to the routes in the same write."""
+        locations = [loc.to_dict() for loc in self._locations.values()]
+
+        def _apply(data: Dict[str, Any]) -> None:
+            data["locations"] = locations
+            if routes_change is not None:
+                routes = [Route.from_dict(r) for r in data["routes"]]
+                routes_change(routes)
+                data["routes"] = [r.to_dict() for r in routes]
+
+        self._record.update(_apply)
 
     # -- CRUD ----------------------------------------------------------------
     def add(self, name: str, x: float, y: float, theta: float = 0.0) -> Location:
@@ -100,15 +109,24 @@ class LocationStore:
             del self._locations[name]
             loc.name = new_name
             self._locations[new_name] = loc
-        self._save()
+            self._save(lambda routes: rename_waypoints(routes, name, new_name))
+        else:
+            self._save()
         return loc
 
     def delete(self, name: str) -> None:
+        """Delete a location and remove it from every route's waypoints."""
         if name not in self._locations:
             raise KeyError(f"location {name!r} not found")
         del self._locations[name]
-        self._save()
+        self._save(lambda routes: drop_waypoints(routes, name))
 
     def delete_all(self) -> None:
+        """Delete every location and empty every route (the routes remain)."""
         self._locations.clear()
-        self._save()
+
+        def _clear(routes: List[Route]) -> None:
+            for route in routes:
+                route.waypoints = []
+
+        self._save(_clear)

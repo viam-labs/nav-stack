@@ -1,18 +1,18 @@
 """Named-routes store (CRUD), scoped to a single map.
 
 A **route** is an ordered series of **waypoints**. Each waypoint is the name of
-a location on the same map (see ``locations.py``). Persistence is
-``routes.json`` next to ``locations.json`` / ``zones.json``.
+a location on the same map (see ``locations.py``). Routes are kept in the
+map's ``metadata.json`` with its locations and zones (see ``record.py``).
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
 from ..naming import validate_name
+from .record import MapRecord
 
 
 def validate_route_name(name: str) -> str:
@@ -39,29 +39,45 @@ class Route:
         )
 
 
+def rename_waypoints(routes: Iterable[Route], old: str, new: str) -> int:
+    """Rewrite waypoints naming location ``old`` to ``new``. Returns the count."""
+    changed = 0
+    for route in routes:
+        for i, wp in enumerate(route.waypoints):
+            if wp == old:
+                route.waypoints[i] = new
+                changed += 1
+    return changed
+
+
+def drop_waypoints(routes: Iterable[Route], location: str) -> int:
+    """Remove every waypoint naming ``location``. Returns the count."""
+    changed = 0
+    for route in routes:
+        before = len(route.waypoints)
+        route.waypoints = [w for w in route.waypoints if w != location]
+        changed += before - len(route.waypoints)
+    return changed
+
+
 class RouteStore:
-    def __init__(self, path: Path):
-        self.path = Path(path)
+    """The routes of the map in ``map_dir``."""
+
+    def __init__(self, map_dir: Path):
+        self._record = MapRecord(map_dir)
         self._routes: Dict[str, Route] = {}
         self._load()
 
     def _load(self) -> None:
         self._routes = {}
-        if self.path.exists():
-            try:
-                raw = json.loads(self.path.read_text())
-            except json.JSONDecodeError:
-                raw = []
-            if not isinstance(raw, list):
-                raw = []
-            for item in raw:
-                route = Route.from_dict(item)
-                self._routes[route.name] = route
+        for item in self._record.section("routes"):
+            route = Route.from_dict(item)
+            self._routes[route.name] = route
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = [route.to_dict() for route in self._routes.values()]
-        self.path.write_text(json.dumps(data, indent=2))
+        self._record.write_section(
+            "routes", [route.to_dict() for route in self._routes.values()]
+        )
 
     # -- route CRUD ----------------------------------------------------------
     def add(self, name: str, waypoints: Optional[Sequence[str]] = None) -> Route:
@@ -196,27 +212,3 @@ class RouteStore:
         route.waypoints.insert(dst, loc)
         self._save()
         return route
-
-    # -- location reference maintenance --------------------------------------
-    def rename_location_refs(self, old: str, new: str) -> int:
-        """Rewrite waypoint names after a location rename. Returns count."""
-        changed = 0
-        for route in self._routes.values():
-            for i, wp in enumerate(route.waypoints):
-                if wp == old:
-                    route.waypoints[i] = new
-                    changed += 1
-        if changed:
-            self._save()
-        return changed
-
-    def remove_location_refs(self, location: str) -> int:
-        """Drop all waypoints that reference ``location``. Returns count."""
-        changed = 0
-        for route in self._routes.values():
-            before = len(route.waypoints)
-            route.waypoints = [w for w in route.waypoints if w != location]
-            changed += before - len(route.waypoints)
-        if changed:
-            self._save()
-        return changed
