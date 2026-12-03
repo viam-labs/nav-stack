@@ -112,9 +112,14 @@ def export_map(
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    digest = hashlib.sha256()
+    with open(dest, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
     return {
         "path": str(dest),
         "bytes": dest.stat().st_size,
+        "sha256": digest.hexdigest(),
         "files": [name for name, _ in members],
         "notes": notes,
     }

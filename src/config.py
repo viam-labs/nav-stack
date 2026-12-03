@@ -695,6 +695,55 @@ class Frames:
     base_link: str = "base_link"
 
 
+@dataclass(frozen=True)
+class MapSource:
+    """One ``maps`` entry: copy the map bundle at ``source`` in once as ``name``.
+
+    ``source`` is a folder or ``.tar.gz`` on the robot, usually
+    ``${packages.<name>}`` for a registry archive the machine lists under
+    ``packages`` (see ``src/nav/stores/bundle.py``).
+    """
+
+    name: str
+    source: str
+
+
+def _parse_map_sources(raw: Any) -> List[MapSource]:
+    # Imported here: the nav package imports this module.
+    from .nav.naming import validate_name
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('\'maps\' must be a list of {"name", "from"} objects')
+    out: List[MapSource] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"maps[{i}] must be an object with 'name' and 'from'")
+        name = validate_name(str(item.get("name") or ""), "map")
+        if any(entry.name == name for entry in out):
+            raise ValueError(f"maps lists {name!r} twice")
+        if "to" in item:
+            raise ValueError(
+                f"maps[{i}] ({name}): 'to' (saving to the registry) is not available yet"
+            )
+        unknown = sorted(set(item) - {"name", "from"})
+        if unknown:
+            raise ValueError(f"maps[{i}] ({name}): unknown keys {unknown}")
+        source = str(item.get("from") or "").strip()
+        if not source:
+            raise ValueError(
+                f"maps[{i}] ({name}) needs 'from', e.g. \"${{packages.{name}-map}}\""
+            )
+        if source.startswith("${"):
+            raise ValueError(
+                f"maps[{i}] ({name}): {source} was not replaced; list that package "
+                "under the machine's 'packages'"
+            )
+        out.append(MapSource(name=name, source=source))
+    return out
+
+
 @dataclass
 class SlamConfig:
     base: str
@@ -741,6 +790,9 @@ class SlamConfig:
     slam_backend: str = SLAM_BACKEND_BUILTIN
     maps_dir: str = "/root/.viam/nav-stack/maps"
     active_map: Optional[str] = None
+    # Maps to copy in once from a bundle (``MapSource``); a map that already
+    # exists on the robot is never copied over.
+    maps: List[MapSource] = field(default_factory=list)
     # Write ``<map>/last_pose.json`` while running; on localizing restart, seed
     # from it so GetPosition / odom tracking resume near where the module left
     # off (instead of waiting at origin for full-map global_localize).
@@ -1411,6 +1463,7 @@ class SlamConfig:
             "mode": mode,
             "slam_backend": slam_backend,
             "active_map": d.get("active_map"),
+            "maps": _parse_map_sources(d.get("maps")),
             "frames": Frames(
                 map=frames_d.get("map", frames_default.map),
                 odom=frames_d.get("odom", frames_default.odom),

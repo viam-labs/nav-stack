@@ -819,17 +819,7 @@ is inside them.
 ### Map management (SLAM service)
 
 `list_maps`, `get_active_map`, `set_active_map`, `rename_map`, `delete_map`,
-`export_map` (write a map as last saved to a `.tar.gz` on the robot; args
-optional `map` (default the active map), `path` (default
-`<maps_dir>/../exports/<map>-<time>.tar.gz`), `include_camera` (camera
-keyframes, which only suit the same cameras), `include_pose` (the last pose,
-only right on the same robot); the bundle holds `map.pgm`, `map.yaml`,
-`metadata.json` with the map's locations, zones and routes, and the pose graph
-`keyframes.npz`), `import_map` (a one-time copy of such a bundle, or of a map
-folder, into a new map; args `from` (path on the robot), optional `map`
-(default the bundle's own name), `overwrite` (keeps the replaced map as
-`<map>-before-import-<time>`; never the map SLAM is running on), `keep_pose`;
-checked before anything is replaced; then `set_active_map` to use it),
+`export_map`, `import_map` and the transfer commands (see *Moving maps between robots* below),
 `clear_map`, `vision_status` (alias `get_vision_status`; camera keyframes,
 lost-pose recovery and the person mask — see
 `src/semantic/models/README.md`), `clear_obstacles` (alias `erase_obstacles`; paint free space in a
@@ -903,6 +893,53 @@ through this),
 demand; optional `apply` to force or dry-run the odom correction; optional
 `yaw_flip` to take the opposite corridor heading; `flip_yaw_only` to reverse
 the current map heading in place when XY is already right).
+
+### Moving maps between robots
+
+A map travels as one bundle, a `.tar.gz` holding `map.pgm`, `map.yaml`,
+`metadata.json` (the map's locations, zones and routes) and the pose graph
+`keyframes.npz` saved with that `map.pgm`. Camera keyframes and the last pose
+are left out unless asked for: they only suit the same cameras, and the same
+robot. The robot's `sensor_calibration.json` never travels. An import is a
+one-time copy into a new map, checked before it replaces anything; afterwards
+the robot's copy is its own.
+
+**On the robot's disk** (SLAM DoCommands):
+
+- `export_map`: optional `map` (default the active map), `path` (default
+  `<maps_dir>/../exports/<map>-<time>.tar.gz`; exports there are removed after a
+  day), `include_camera`, `include_pose`. Writes the map as last saved; returns
+  `path`, `bytes`, `sha256`, `files`.
+- `import_map`: `from` (a bundle, or a map folder, e.g. an older map folder
+  copied over), optional `map` (default the bundle's own name), `overwrite`
+  (keeps the replaced map as `<map>-before-import-<time>`; the map SLAM is
+  running on is never replaced), `keep_pose`. Then `set_active_map` to use it.
+
+**Over the machine connection** (a UI or script; DoCommand messages are
+limited in size, so bundles move in base64 pieces of up to 1 MiB):
+
+- Download: `export_map`, then `read_export` with `path` and `offset` (and
+  optionally `length`) until `done`. Only files in the exports folder can be
+  read.
+- Upload: `upload_begin` with the bundle's `bytes` and `sha256` (returns
+  `upload_id`), `upload_chunk` with `upload_id`, `offset` and base64 `data` for
+  each piece in order (a piece sent again is fine), then `upload_finish` with
+  `upload_id` and the `import_map` options; it checks size and hash first.
+  `upload_cancel` drops an upload; an upload idle for an hour is dropped too.
+
+**From the Viam registry**: upload an exported bundle as an archive package
+(`viam packages upload --type archive --path office.tar.gz ...`), list it under
+the machine's (or a fragment's) `packages`, and name it in the SLAM config:
+
+```json
+"maps": [{ "name": "office", "from": "${packages.office-map}" }]
+```
+
+At configure, each listed map that does not exist on the robot yet is copied
+in. One that exists is left alone, so a newer package version never overwrites
+locations or edits made on the robot; to take a new version, delete or rename
+the robot's copy. Pinning the package's `version` avoids a SLAM restart when a
+new version is published.
 
 ## Development
 

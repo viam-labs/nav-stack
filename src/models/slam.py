@@ -49,8 +49,9 @@ from ..nav.localize.pose_jump_gate import (
     PoseJumpGate,
     candidate_beats_previous,
 )
-from ..nav.stores import bundle
+from ..nav.stores import bundle, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
+from ..nav.stores.transfer import Transfers
 from ..runtime import (
     SlamRuntime,
     active_navigation_status,
@@ -146,6 +147,7 @@ class SlamService(SLAM):
         self._manager = None
         self._engine: Optional[BuiltinSlamEngine] = None
         self._map_store: Optional[MapStore] = None
+        self._transfers: Optional[Transfers] = None
         self._base: Optional[Base] = None
         self._cameras: dict = {}
         self._movement_sensor: Optional[MovementSensor] = None
@@ -270,6 +272,7 @@ class SlamService(SLAM):
 
         self._map_store = MapStore(cfg.maps_dir)
         active = cfg.active_map or self._map_store.get_active_map_name() or "default"
+        self._copy_configured_maps(cfg, active)
         self._map_store.get_or_create_map(active)
         self._map_store.set_active_map(active)
 
@@ -1798,6 +1801,11 @@ class SlamService(SLAM):
             "delete_map": self._cmd_delete_map,
             "export_map": self._cmd_export_map,
             "import_map": self._cmd_import_map,
+            "read_export": self._cmd_read_export,
+            "upload_begin": self._cmd_upload_begin,
+            "upload_chunk": self._cmd_upload_chunk,
+            "upload_finish": self._cmd_upload_finish,
+            "upload_cancel": self._cmd_upload_cancel,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -2408,9 +2416,7 @@ class SlamService(SLAM):
         dest_path = (
             Path(str(dest))
             if dest
-            else store.maps_dir.parent
-            / "exports"
-            / f"{handle.name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+            else self._transfer_area().new_export_path(handle.name)
         )
         export = functools.partial(
             bundle.export_map,
@@ -2442,6 +2448,95 @@ class SlamService(SLAM):
             live_map=live,
         )
         return await asyncio.get_running_loop().run_in_executor(None, do_import)
+
+    def _transfer_area(self) -> Transfers:
+        store = self._map_store
+        assert store is not None
+        base = store.maps_dir.parent
+        if self._transfers is None or self._transfers.base != base:
+            self._transfers = Transfers(base)
+        return self._transfers
+
+    async def _in_executor(self, fn, *args, **kwargs):
+        call = functools.partial(fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(None, call)
+
+    async def _cmd_read_export(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """One base64 piece of an ``export_map`` bundle (see transfer.py)."""
+        return await self._in_executor(
+            self._transfer_area().read_export,
+            require(command, "path", str),
+            offset=int(command.get("offset", 0) or 0),
+            length=int(command.get("length", 0) or 0) or transfer.CHUNK_BYTES,
+        )
+
+    async def _cmd_upload_begin(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().begin_upload,
+            int(require(command, "bytes")),
+            require(command, "sha256", str),
+        )
+
+    async def _cmd_upload_chunk(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().write_chunk,
+            require(command, "upload_id", str),
+            int(require(command, "offset")),
+            require(command, "data", str),
+        )
+
+    async def _cmd_upload_finish(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Check the uploaded bundle and import it like ``import_map``."""
+        area = self._transfer_area()
+        path = await self._in_executor(
+            area.finish_upload, require(command, "upload_id", str)
+        )
+        try:
+            return await self._cmd_import_map({**command, "from": str(path)})
+        finally:
+            area.discard(path)
+
+    async def _cmd_upload_cancel(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        self._transfer_area().cancel_upload(require(command, "upload_id", str))
+        return {"status": "cancelled"}
+
+    def _copy_configured_maps(self, cfg: SlamConfig, active: str) -> None:
+        """Copy each ``maps`` entry in once; the robot's own copy wins after that."""
+        store = self._map_store
+        assert store is not None
+        for entry in cfg.maps:
+            if store.handle(entry.name).exists():
+                continue
+            try:
+                result = bundle.import_map(store, Path(entry.source), name=entry.name)
+            except (OSError, ValueError) as exc:
+                message = (
+                    f"could not copy map {entry.name!r} from {entry.source}: {exc}"
+                )
+                if entry.name == active:
+                    # Making an empty map under this name would block the copy
+                    # from ever happening, so fail the config instead.
+                    raise ValueError(message) from exc
+                LOGGER.error(message)
+                continue
+            LOGGER.info(
+                "copied map %r from %s (%s)",
+                entry.name,
+                entry.source,
+                ", ".join(result["files"]),
+            )
+            for note in result["notes"]:
+                LOGGER.info("map %r: %s", entry.name, note)
 
     def _resolve_pose(self, command: Mapping[str, ValueTypes]) -> conv.Pose2D:
         if "location" in command:
