@@ -13,7 +13,7 @@ import math
 import threading
 import time
 from pathlib import Path
-from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, cast
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, cast
 
 import numpy as np
 from typing_extensions import Self
@@ -53,6 +53,7 @@ from ..nav.localize.pose_jump_gate import (
 from ..nav.stores import bundle, registry, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
 from ..nav.stores.publish import MapPublisher
+from ..nav.stores.record import SAVE_TO_KEY
 from ..nav.stores.transfer import Transfers
 from ..runtime import (
     SlamRuntime,
@@ -1824,6 +1825,7 @@ class SlamService(SLAM):
             "upload_finish": self._cmd_upload_finish,
             "upload_cancel": self._cmd_upload_cancel,
             "check_registry_access": self._cmd_check_registry_access,
+            "set_map_registry": self._cmd_set_map_registry,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -2011,12 +2013,88 @@ class SlamService(SLAM):
                 out["registry"] = {"error": str(exc)}
         return out
 
-    def _map_target(self, name: str) -> Optional[str]:
+    def _config_target(self, name: str) -> Optional[str]:
         """The registry package the ``maps`` entry for ``name`` saves to, if any."""
         for entry in self._cfg.maps if self._cfg else []:
             if entry.name == name:
                 return entry.target
         return None
+
+    def _map_target(self, name: str) -> Optional[str]:
+        """Where every save of map ``name`` goes: the config's ``to``, else the
+        map's own ``save_to`` (set with ``set_map_registry``)."""
+        target = self._config_target(name)
+        if target:
+            return target
+        store = self._map_store
+        if store is None:
+            return None
+        saved = store.handle(name).record.read().get(SAVE_TO_KEY)
+        return str(saved) if saved else None
+
+    def _save_to_summary(self, name: str) -> Optional[Dict[str, Any]]:
+        """``list_maps``' ``save_to``: the package and where that is set."""
+        config = self._config_target(name)
+        target = config or self._map_target(name)
+        if not target:
+            return None
+        try:
+            org, package = registry.parse_package(target, registry.default_org())
+            target = f"{org}/{package}" if org else package
+        except ValueError:
+            pass
+        return {"package": target, "set_in": "config" if config else "map"}
+
+    async def _cmd_set_map_registry(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Turn uploading every save of a map to the registry on or off.
+
+        ``enabled`` true stores the package (``package``, else
+        ``<machine>-<map>``) in the map's record and uploads the map as last
+        saved now; false removes it. A map whose ``maps`` entry has ``to`` is
+        set in the machine config instead.
+        """
+        store = self._map_store
+        assert store is not None
+        name = str(command.get("map") or store.get_active_map_name() or "")
+        if not name:
+            raise ValueError("no map specified and no active map")
+        handle = store.handle(name)
+        if not handle.exists():
+            raise ValueError(f"map {name!r} does not exist")
+        config = self._config_target(handle.name)
+        if config:
+            raise ValueError(
+                f"map {handle.name!r} saves to {config} from the machine config's "
+                "'maps'; change it there"
+            )
+        enabled = command.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")
+        out: Dict[str, Any] = {"map": handle.name}
+        if not enabled:
+            handle.record.update(lambda data: data.pop(SAVE_TO_KEY, None))
+            out["save_to"] = None
+            return out
+
+        requested = str(command.get("package") or "").strip()
+        package = requested or registry.package_name_for(
+            await registry.machine_name(), handle.name
+        )
+        org, package = registry.parse_package(package, registry.default_org())
+        if not org:
+            raise ValueError(
+                f"no organization for package {package!r}: "
+                "give '<org-id>/<name>' (VIAM_PRIMARY_ORG_ID is not set)"
+            )
+        target = f"{org}/{package}"
+        handle.record.update(lambda data: data.__setitem__(SAVE_TO_KEY, target))
+        out["save_to"] = {"package": target, "set_in": "map"}
+        if (handle.root / "map.pgm").exists():
+            # The map as last saved goes now; later saves follow.
+            out["registry"] = self._map_publisher().request(handle.root, target)
+        return out
 
     def _map_publisher(self) -> MapPublisher:
         if self._publisher is None:
@@ -2264,7 +2342,12 @@ class SlamService(SLAM):
         store = self._map_store
         mgr = self._manager
         assert store is not None and mgr is not None
-        return {"maps": store.list_maps()}
+        maps = store.list_maps()
+        for entry in maps:
+            save_to = self._save_to_summary(str(entry.get("name")))
+            if save_to:
+                entry["save_to"] = save_to
+        return {"maps": maps}
 
     def _cmd_get_active_map(
         self, command: Mapping[str, ValueTypes]

@@ -58,6 +58,49 @@ def default_org() -> Optional[str]:
     return os.environ.get("VIAM_PRIMARY_ORG_ID") or None
 
 
+def package_name_for(machine: str, map_name: str) -> str:
+    """A package name for ``map_name`` on ``machine``: ``tracer2a-office``.
+
+    Anything a package name cannot hold (spaces, dots) becomes a dash. The
+    machine is part of it so two robots with an "office" map do not save
+    into one package.
+    """
+    raw = f"{machine}-{map_name}" if machine else map_name
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", raw)
+    name = re.sub(r"-{2,}", "-", name).strip("-_")
+    name = name[:100].rstrip("-_")
+    if not _PACKAGE_NAME_RE.match(name):
+        raise ValueError(f"cannot make a package name from {raw!r}")
+    return name
+
+
+async def machine_name() -> str:
+    """This machine's name in Viam, for naming its packages.
+
+    Asked of Viam with the module's own key; if that fails, the first part of
+    the machine's address (``VIAM_MACHINE_FQDN``), then the start of its part
+    id.
+    """
+    machine_id = os.environ.get("VIAM_MACHINE_ID")
+    if machine_id:
+        try:
+            client = await _connect()
+            try:
+                robot = await client.app_client.get_robot(machine_id)
+            finally:
+                client.close()
+            name = str(getattr(robot, "name", "") or "").strip()
+            if name:
+                return name
+        except Exception:  # noqa: BLE001 - fall back to what the env says
+            pass
+    fqdn = os.environ.get("VIAM_MACHINE_FQDN") or ""
+    if fqdn.split(".")[0]:
+        return fqdn.split(".")[0]
+    part = os.environ.get("VIAM_MACHINE_PART_ID") or ""
+    return part[:8]
+
+
 async def _connect():
     from viam.app.viam_client import ViamClient
 

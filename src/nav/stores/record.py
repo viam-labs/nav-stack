@@ -29,6 +29,8 @@ from typing import Any, Callable, Dict, List, Optional
 LOGGER = logging.getLogger(__name__)
 
 FILENAME = "metadata.json"
+# The registry package every save of this map uploads to (set_map_registry).
+SAVE_TO_KEY = "save_to"
 SECTIONS = ("locations", "zones", "routes")
 # Keys older builds wrote that the record no longer keeps: the frame was always
 # "map", and the resolution is the one in map.yaml.
