@@ -101,7 +101,7 @@ def load_occupancy_from_map_dict(map_data: Mapping) -> OccupancyMap:
     )
 
 
-def _parse_simple_yaml(text: str) -> dict:
+def parse_map_yaml(text: str) -> dict:
     """Parse the small map.yaml files without requiring PyYAML."""
     data: dict = {}
     origin_re = re.compile(
@@ -195,7 +195,7 @@ def load_occupancy_from_map_dir(map_dir: Path) -> Optional[OccupancyMap]:
     yaml_path = map_dir / "map.yaml"
     if not yaml_path.exists():
         return None
-    meta = _parse_simple_yaml(yaml_path.read_text(encoding="utf-8"))
+    meta = parse_map_yaml(yaml_path.read_text(encoding="utf-8"))
     image_name = str(meta.get("image") or "map.pgm")
     image_path = map_dir / image_name
     if not image_path.is_file():

@@ -7,9 +7,12 @@ API plus map-management / mode / initial-pose commands through ``DoCommand``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
 import math
 import threading
 import time
+from pathlib import Path
 from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, cast
 
 import numpy as np
@@ -47,7 +50,10 @@ from ..nav.localize.pose_jump_gate import (
     PoseJumpGate,
     candidate_beats_previous,
 )
+from ..nav.stores import bundle, registry, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
+from ..nav.stores.publish import MapPublisher
+from ..nav.stores.transfer import Transfers
 from ..runtime import (
     SlamRuntime,
     active_navigation_status,
@@ -143,6 +149,9 @@ class SlamService(SLAM):
         self._manager = None
         self._engine: Optional[BuiltinSlamEngine] = None
         self._map_store: Optional[MapStore] = None
+        self._transfers: Optional[Transfers] = None
+        self._publisher: Optional[MapPublisher] = None
+        self._last_dependencies: Dict[ResourceName, ResourceBase] = {}
         self._base: Optional[Base] = None
         self._cameras: dict = {}
         self._movement_sensor: Optional[MovementSensor] = None
@@ -211,14 +220,27 @@ class SlamService(SLAM):
     def reconfigure(
         self, config: ServiceConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
+        new_attrs = struct_to_dict(config.attributes)
+        new_cfg = SlamConfig.from_dict(new_attrs)
+        if self._only_maps_changed(new_cfg, dependencies):
+            # A new version of a ``from`` package changes only its folder;
+            # copying is once, so nothing needs SLAM to restart.
+            assert self._map_store is not None and self._cfg is not None
+            active = self._map_store.get_active_map_name() or ""
+            self._copy_configured_maps(new_cfg, active)
+            # In place: the running SLAM keeps its config object.
+            self._cfg.maps = new_cfg.maps
+            LOGGER.info("SLAM 'maps' changed; nothing else did, so SLAM keeps running")
+            return
+        self._last_dependencies = dict(dependencies)
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_framesystem_task()
         self._stop_vision()
         self._skip_get_laser_scan = set()
-        attrs = struct_to_dict(config.attributes)
-        cfg = SlamConfig.from_dict(attrs)
+        attrs = new_attrs
+        cfg = new_cfg
         # Framesystem mounts are resolved async on the module loop after
         # reconfigure returns — never via a sync cross-thread parent RPC.
         self._cfg = cfg
@@ -267,7 +289,8 @@ class SlamService(SLAM):
 
         self._map_store = MapStore(cfg.maps_dir)
         active = cfg.active_map or self._map_store.get_active_map_name() or "default"
-        self._map_store.get_or_create_map(active, resolution=cfg.map.resolution)
+        self._copy_configured_maps(cfg, active)
+        self._map_store.get_or_create_map(active)
         self._map_store.set_active_map(active)
 
         if self._manager is not None:
@@ -1793,6 +1816,14 @@ class SlamService(SLAM):
             "clear_region": self._cmd_clear_region,
             "add_obstacles": self._cmd_add_obstacles,
             "delete_map": self._cmd_delete_map,
+            "export_map": self._cmd_export_map,
+            "import_map": self._cmd_import_map,
+            "read_export": self._cmd_read_export,
+            "upload_begin": self._cmd_upload_begin,
+            "upload_chunk": self._cmd_upload_chunk,
+            "upload_finish": self._cmd_upload_finish,
+            "upload_cancel": self._cmd_upload_cancel,
+            "check_registry_access": self._cmd_check_registry_access,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -1970,7 +2001,49 @@ class SlamService(SLAM):
                     out["vision_keyframes"] = path
             except Exception as exc:  # noqa: BLE001
                 out["vision_keyframes_error"] = repr(exc)
+        target = command.get("to") or self._map_target(handle.name)
+        if target:
+            try:
+                out["registry"] = self._map_publisher().request(
+                    handle.root, str(target)
+                )
+            except ValueError as exc:
+                out["registry"] = {"error": str(exc)}
         return out
+
+    def _map_target(self, name: str) -> Optional[str]:
+        """The registry package the ``maps`` entry for ``name`` saves to, if any."""
+        for entry in self._cfg.maps if self._cfg else []:
+            if entry.name == name:
+                return entry.target
+        return None
+
+    def _map_publisher(self) -> MapPublisher:
+        if self._publisher is None:
+            store = self._map_store
+            assert store is not None
+
+            def repair_state():
+                return self._builtin_map_fn("repair_status")()
+
+            self._publisher = MapPublisher(
+                work_dir=self._transfer_area().exports_dir, repair_state=repair_state
+            )
+        return self._publisher
+
+    def _only_maps_changed(
+        self, cfg: SlamConfig, dependencies: Mapping[ResourceName, ResourceBase]
+    ) -> bool:
+        """True when the config differs from the running one in ``maps`` alone."""
+        old = self._cfg
+        if old is None or self._manager is None or self._map_store is None:
+            return False
+        if cfg == old or dataclasses.replace(cfg, maps=old.maps) != old:
+            return False
+        same_deps = set(dependencies) == set(self._last_dependencies) and all(
+            dependencies[name] is self._last_dependencies[name] for name in dependencies
+        )
+        return same_deps
 
     def _builtin_map_fn(self, name: str):
         fn = getattr(self._manager, name, None)
@@ -2369,8 +2442,7 @@ class SlamService(SLAM):
         try:
             store.delete_map(name)
             if was_live:
-                resolution = self._cfg.map.resolution if self._cfg else 0.05
-                store.get_or_create_map(name, resolution=resolution)
+                store.get_or_create_map(name)
                 store.set_active_map(name)
                 if self._cfg is not None:
                     self._cfg.active_map = name
@@ -2388,6 +2460,154 @@ class SlamService(SLAM):
             else (self._cfg.mode if self._cfg else None),
         }
 
+    async def _cmd_export_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Write a map as last saved to a ``.tar.gz`` on the robot (see bundle.py)."""
+        store = self._map_store
+        assert store is not None
+        name = str(command.get("map") or store.get_active_map_name() or "")
+        if not name:
+            raise ValueError("no map specified and no active map")
+        handle = store.handle(name)
+        if not handle.exists():
+            raise ValueError(f"map {name!r} does not exist")
+        dest = command.get("path")
+        dest_path = (
+            Path(str(dest))
+            if dest
+            else self._transfer_area().new_export_path(handle.name)
+        )
+        export = functools.partial(
+            bundle.export_map,
+            handle.root,
+            dest_path,
+            include_camera=bool(command.get("include_camera", False)),
+            include_pose=bool(command.get("include_pose", False)),
+        )
+        result = await asyncio.get_running_loop().run_in_executor(None, export)
+        return {"map": handle.name, **result}
+
+    async def _cmd_import_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Copy a map bundle (``.tar.gz`` or folder on the robot) in as a new map."""
+        store = self._map_store
+        assert store is not None
+        name = command.get("map")
+        live = store.get_active_map_name() or (
+            self._cfg.active_map if self._cfg else None
+        )
+        do_import = functools.partial(
+            bundle.import_map,
+            store,
+            Path(require(command, "from", str)),
+            name=None if name is None else str(name),
+            overwrite=bool(command.get("overwrite", False)),
+            keep_pose=bool(command.get("keep_pose", False)),
+            live_map=live,
+        )
+        return await asyncio.get_running_loop().run_in_executor(None, do_import)
+
+    def _transfer_area(self) -> Transfers:
+        store = self._map_store
+        assert store is not None
+        base = store.maps_dir.parent
+        if self._transfers is None or self._transfers.base != base:
+            self._transfers = Transfers(base)
+        return self._transfers
+
+    async def _in_executor(self, fn, *args, **kwargs):
+        call = functools.partial(fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(None, call)
+
+    async def _cmd_read_export(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """One base64 piece of an ``export_map`` bundle (see transfer.py)."""
+        return await self._in_executor(
+            self._transfer_area().read_export,
+            require(command, "path", str),
+            offset=int(command.get("offset", 0) or 0),
+            length=int(command.get("length", 0) or 0) or transfer.CHUNK_BYTES,
+        )
+
+    async def _cmd_upload_begin(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().begin_upload,
+            int(require(command, "bytes")),
+            require(command, "sha256", str),
+        )
+
+    async def _cmd_upload_chunk(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().write_chunk,
+            require(command, "upload_id", str),
+            int(require(command, "offset")),
+            require(command, "data", str),
+        )
+
+    async def _cmd_upload_finish(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Check the uploaded bundle and import it like ``import_map``."""
+        area = self._transfer_area()
+        path = await self._in_executor(
+            area.finish_upload, require(command, "upload_id", str)
+        )
+        try:
+            return await self._cmd_import_map({**command, "from": str(path)})
+        finally:
+            area.discard(path)
+
+    async def _cmd_upload_cancel(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        self._transfer_area().cancel_upload(require(command, "upload_id", str))
+        return {"status": "cancelled"}
+
+    async def _cmd_check_registry_access(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Whether this module's own key may save maps to the registry (registry.py)."""
+        org_id = command.get("org_id")
+        return await registry.check_access(
+            None if org_id is None else str(org_id),
+            try_create=bool(command.get("try_create", False)),
+        )
+
+    def _copy_configured_maps(self, cfg: SlamConfig, active: str) -> None:
+        """Copy each ``maps`` entry in once; the robot's own copy wins after that."""
+        store = self._map_store
+        assert store is not None
+        for entry in cfg.maps:
+            if entry.source is None or store.handle(entry.name).exists():
+                continue
+            try:
+                result = bundle.import_map(store, Path(entry.source), name=entry.name)
+            except (OSError, ValueError) as exc:
+                message = (
+                    f"could not copy map {entry.name!r} from {entry.source}: {exc}"
+                )
+                if entry.name == active:
+                    # Making an empty map under this name would block the copy
+                    # from ever happening, so fail the config instead.
+                    raise ValueError(message) from exc
+                LOGGER.error(message)
+                continue
+            LOGGER.info(
+                "copied map %r from %s (%s)",
+                entry.name,
+                entry.source,
+                ", ".join(result["files"]),
+            )
+            for note in result["notes"]:
+                LOGGER.info("map %r: %s", entry.name, note)
+
     def _resolve_pose(self, command: Mapping[str, ValueTypes]) -> conv.Pose2D:
         if "location" in command:
             from ..nav.stores.locations import LocationStore
@@ -2397,7 +2617,7 @@ class SlamService(SLAM):
                 raise RuntimeError(
                     "no active map; create or select one before using a location name"
                 )
-            loc = LocationStore(handle.locations_path).get(str(command["location"]))
+            loc = LocationStore(handle.root).get(str(command["location"]))
             return conv.Pose2D(loc.x, loc.y, loc.theta)
         pose = command.get("pose", command)
         return conv.Pose2D(
@@ -3061,6 +3281,8 @@ class SlamService(SLAM):
         return True
 
     async def close(self) -> None:
+        if self._publisher is not None:
+            self._publisher.cancel()
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()

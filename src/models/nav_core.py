@@ -565,13 +565,13 @@ class NavServiceBase(NavigationApi, Navigation):
         return handle
 
     def _locations(self) -> LocationStore:
-        return LocationStore(self._active_handle().locations_path)
+        return LocationStore(self._active_handle().root)
 
     def _routes(self) -> RouteStore:
-        return RouteStore(self._active_handle().routes_path)
+        return RouteStore(self._active_handle().root)
 
     def _zones(self) -> ZoneStore:
-        return ZoneStore(self._active_handle().zones_path)
+        return ZoneStore(self._active_handle().root)
 
     def _route_to_dict(self, route: Route, *, resolve: bool = True) -> dict:
         """Serialize a route; optionally attach pose fields from locations."""
@@ -712,35 +712,26 @@ class NavServiceBase(NavigationApi, Navigation):
     def _cmd_update_location(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
-        old_name = str(command["name"])
+        new_name = command.get("new_name")
         loc = self._locations().update(
-            old_name,
+            str(command["name"]),
             x=command.get("x"),
             y=command.get("y"),
             theta=command.get("theta"),
-            new_name=command.get("new_name"),
+            new_name=None if new_name is None else str(new_name),
         )
-        new_name = command.get("new_name")
-        if new_name is not None and str(new_name) != old_name:
-            self._routes().rename_location_refs(old_name, str(new_name))
         return {"location": loc.to_dict()}
 
     def _cmd_delete_location(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
-        name = str(command["name"])
-        self._locations().delete(name)
-        self._routes().remove_location_refs(name)
+        self._locations().delete(str(command["name"]))
         return {"status": "deleted"}
 
     def _cmd_delete_all_locations(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
         self._locations().delete_all()
-        # Empty locations → clear every route's waypoints (routes remain).
-        routes = self._routes()
-        for route in routes.list():
-            routes.clear_waypoints(route.name)
         return {"status": "deleted"}
 
     def _cmd_add_route(

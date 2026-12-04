@@ -122,7 +122,7 @@ def test_sim_slam_pose_tracks_world_not_teleport(tmp_path: Path):
     world = ensure_sim_world_from_slam_cfg(cfg)
     sensors = SimSensors(world)
     store = MapStore(str(tmp_path))
-    store.get_or_create_map("default", resolution=0.05)
+    store.get_or_create_map("default")
     store.set_active_map("default")
     engine = BuiltinSlamEngine(cfg, sensors, store, rate_hz=20.0)  # type: ignore[arg-type]
     engine.set_pose(conv.Pose2D(1.0, 1.0, 0.0))
@@ -211,7 +211,7 @@ def test_sim_slam_maps_while_driving(tmp_path: Path):
     world = ensure_sim_world_from_slam_cfg(cfg)
     sensors = SimSensors(world)
     store = MapStore(str(tmp_path))
-    store.get_or_create_map("default", resolution=0.05)
+    store.get_or_create_map("default")
     store.set_active_map("default")
     engine = BuiltinSlamEngine(cfg, sensors, store, rate_hz=20.0)  # type: ignore[arg-type]
     engine.set_pose(conv.Pose2D(1.0, 1.0, 0.0))
@@ -288,7 +288,7 @@ def test_sim_clear_region_drops_keyframes_and_allows_remap(tmp_path: Path):
     world = ensure_sim_world_from_slam_cfg(cfg)
     sensors = SimSensors(world)
     store = MapStore(str(tmp_path))
-    store.get_or_create_map("default", resolution=0.05)
+    store.get_or_create_map("default")
     store.set_active_map("default")
     engine = BuiltinSlamEngine(cfg, sensors, store, rate_hz=20.0)  # type: ignore[arg-type]
     engine.set_pose(conv.Pose2D(1.0, 1.0, 0.0))

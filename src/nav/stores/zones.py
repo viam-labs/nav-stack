@@ -23,7 +23,6 @@ using the same masking plumbing.
 
 from __future__ import annotations
 
-import json
 import math
 import threading
 from dataclasses import asdict, dataclass
@@ -33,6 +32,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from ..naming import validate_name
+from .record import MapRecord
 
 KEEPOUT = "keepout"
 SPEED_LIMIT = "speed_limit"
@@ -83,26 +83,21 @@ class Zone:
 
 
 class ZoneStore:
-    def __init__(self, path: Path):
-        self.path = Path(path)
+    """The zones of the map in ``map_dir``, kept in its ``metadata.json``."""
+
+    def __init__(self, map_dir: Path):
+        self._record = MapRecord(map_dir)
         self._zones: Dict[str, Zone] = {}
         self._load()
 
     def _load(self) -> None:
         self._zones = {}
-        if self.path.exists():
-            try:
-                raw = json.loads(self.path.read_text())
-            except json.JSONDecodeError:
-                raw = []
-            for item in raw:
-                z = Zone.from_dict(item)
-                self._zones[z.name] = z
+        for item in self._record.section("zones"):
+            z = Zone.from_dict(item)
+            self._zones[z.name] = z
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = [z.to_dict() for z in self._zones.values()]
-        self.path.write_text(json.dumps(data, indent=2))
+        self._record.write_section("zones", [z.to_dict() for z in self._zones.values()])
 
     # -- CRUD ----------------------------------------------------------------
     def add(

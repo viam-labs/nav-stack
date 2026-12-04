@@ -4,17 +4,16 @@ Layout on disk::
 
     <maps_dir>/
         state.json                 # { "active_map": "<name>" }
+        sensor_calibration.json    # learned scan delay and odometry scale (the robot's)
         <map_name>/
-            metadata.json          # name, timestamps, resolution, frame
-            map.posegraph          # optional legacy pose-graph file
-            map.data               # optional legacy data file
-            map.yaml / map.pgm     # occupancy grid (optional, for export)
+            metadata.json          # name, times, locations, zones, routes (record.py)
+            map.yaml / map.pgm     # occupancy grid
             keyframes.npz          # builtin pose graph saved with map.pgm
+            vision_keyframes.npz   # camera keyframes for lost-pose recovery
             pre_repair/            # files replaced by the last map repair
             last_pose.json         # last known map pose (module restart seed)
-            locations.json         # named locations (scoped to this map)
-            zones.json             # keepout / speed_limit zones (scoped to this map)
-            routes.json            # named routes = ordered location waypoints
+            map.posegraph          # optional legacy pose-graph file
+            map.data               # optional legacy data file
 
 Locations, zones, and routes are intentionally scoped to a map: switching the
 active map switches them too.
@@ -24,32 +23,16 @@ from __future__ import annotations
 
 import json
 import shutil
-import time
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
+from ..localize.global_localize import parse_map_yaml
 from ..naming import validate_name
+from .record import MapRecord, write_json_atomic
 
 
 def validate_map_name(name: str) -> str:
     return validate_name(name, "map")
-
-
-@dataclass
-class MapMetadata:
-    name: str
-    created_unix: float = field(default_factory=time.time)
-    updated_unix: float = field(default_factory=time.time)
-    resolution: float = 0.05  # meters/cell
-    frame: str = "map"
-
-    def to_dict(self) -> Dict:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, d: Dict) -> "MapMetadata":
-        return cls(**{k: d[k] for k in d if k in cls.__annotations__})
 
 
 class MapHandle:
@@ -72,20 +55,8 @@ class MapHandle:
         return self.root / "map"
 
     @property
-    def metadata_path(self) -> Path:
-        return self.root / "metadata.json"
-
-    @property
-    def locations_path(self) -> Path:
-        return self.root / "locations.json"
-
-    @property
-    def zones_path(self) -> Path:
-        return self.root / "zones.json"
-
-    @property
-    def routes_path(self) -> Path:
-        return self.root / "routes.json"
+    def record(self) -> MapRecord:
+        return MapRecord(self.root)
 
     @property
     def occupancy_yaml_path(self) -> Path:
@@ -126,14 +97,37 @@ class MapHandle:
                 path.unlink()
         shutil.rmtree(self.root / "pre_repair", ignore_errors=True)
 
-    def metadata(self) -> MapMetadata:
-        if self.metadata_path.exists():
-            return MapMetadata.from_dict(json.loads(self.metadata_path.read_text()))
-        return MapMetadata(name=self.name)
+    def resolution(self) -> Optional[float]:
+        """Meters per cell from ``map.yaml``; None before the first save."""
+        try:
+            value = parse_map_yaml(self.occupancy_yaml_path.read_text()).get(
+                "resolution"
+            )
+        except OSError:
+            return None
+        return float(value) if isinstance(value, (int, float)) else None
 
-    def write_metadata(self, meta: MapMetadata) -> None:
-        meta.updated_unix = time.time()
-        self.metadata_path.write_text(json.dumps(meta.to_dict(), indent=2))
+    def summary(self) -> Dict[str, Any]:
+        """What ``list_maps`` reports about this map."""
+        record = self.record.read()
+        updated = record.get("updated_unix")
+        for name in ("map.pgm", "keyframes.npz"):
+            try:
+                saved = (self.root / name).stat().st_mtime
+            except OSError:
+                continue
+            updated = saved if updated is None else max(updated, saved)
+        out: Dict[str, Any] = {
+            "name": self.name,
+            "created_unix": record.get("created_unix"),
+            "updated_unix": updated,
+            "resolution": self.resolution(),
+            "frame": "map",
+        }
+        if isinstance(record.get("registry"), dict):
+            # The last save to a registry package (publish.py).
+            out["registry"] = record["registry"]
+        return out
 
 
 class MapStore:
@@ -152,20 +146,20 @@ class MapStore:
         return {}
 
     def _write_state(self, state: Dict) -> None:
-        self._state_path.write_text(json.dumps(state, indent=2))
+        write_json_atomic(self._state_path, state)
 
     # -- queries -------------------------------------------------------------
     def list_maps(self) -> List[Dict]:
         out: List[Dict] = []
         active = self.get_active_map_name()
         for child in sorted(self.maps_dir.iterdir()):
-            if not child.is_dir():
+            # A hidden folder is an import still being checked (bundle.py).
+            if not child.is_dir() or child.name.startswith("."):
                 continue
             handle = MapHandle(child)
-            meta = handle.metadata()
             out.append(
                 {
-                    **meta.to_dict(),
+                    **handle.summary(),
                     "active": child.name == active,
                     "has_map": handle.has_any_map(),
                     "has_posegraph": handle.has_serialized_map(),
@@ -188,19 +182,19 @@ class MapStore:
         return handle if handle.exists() else None
 
     # -- mutations -----------------------------------------------------------
-    def create_map(self, name: str, resolution: float = 0.05) -> MapHandle:
+    def create_map(self, name: str) -> MapHandle:
         name = validate_map_name(name)
         handle = self.handle(name)
         if handle.exists():
             raise ValueError(f"map {name!r} already exists")
         handle.root.mkdir(parents=True)
-        handle.write_metadata(MapMetadata(name=name, resolution=resolution))
+        handle.record.update(lambda _data: None)
         return handle
 
-    def get_or_create_map(self, name: str, resolution: float = 0.05) -> MapHandle:
+    def get_or_create_map(self, name: str) -> MapHandle:
         handle = self.handle(name)
         if not handle.exists():
-            return self.create_map(name, resolution=resolution)
+            return self.create_map(name)
         return handle
 
     def set_active_map(self, name: str) -> MapHandle:
@@ -221,9 +215,7 @@ class MapStore:
         if new_handle.exists():
             raise ValueError(f"map {new_name!r} already exists")
         old_handle.root.rename(new_handle.root)
-        meta = new_handle.metadata()
-        meta.name = new_name
-        new_handle.write_metadata(meta)
+        new_handle.record.update(lambda _data: None)
         state = self._read_state()
         if state.get("active_map") == old_handle.name:
             state["active_map"] = new_name
