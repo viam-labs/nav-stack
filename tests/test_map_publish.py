@@ -25,7 +25,7 @@ class FakeRegistry:
         if not hold:
             self.release.set()
 
-    async def upload(self, path, *, org_id, name, version, files):
+    async def upload(self, path, *, org_id, name, version):
         await self.release.wait()
         with tarfile.open(path) as tf:
             members = sorted(m.name for m in tf.getmembers())

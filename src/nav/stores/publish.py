@@ -115,18 +115,7 @@ class MapPublisher:
         path = self.work_dir / f".upload-{job.map_dir.name}-{version}.tar.gz"
         try:
             exported = await asyncio.to_thread(bundle.export_map, job.map_dir, path)
-            sizes = [
-                (name, (job.map_dir / name).stat().st_size)
-                for name in exported["files"]
-                if (job.map_dir / name).is_file()
-            ]
-            await self._upload(
-                path,
-                org_id=job.org_id,
-                name=job.name,
-                version=version,
-                files=sizes,
-            )
+            await self._upload(path, org_id=job.org_id, name=job.name, version=version)
         except Exception as exc:  # noqa: BLE001 - recorded and logged, never raised
             error = registry.describe_error(exc)
             LOGGER.error(

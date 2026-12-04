@@ -18,10 +18,14 @@ import re
 import tarfile
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 CHECK_PACKAGE_NAME = "nav-stack-key-check"
-UPLOAD_MESSAGE_BYTES = 64 * 1024
+# The Viam CLI's ``packages upload`` sends 32 KiB pieces, and its request shape
+# (no file list, a metadata struct) is the one the registry accepted: a first
+# version listing the bundle's files, one with the wrong size, was refused
+# with INTERNAL.
+UPLOAD_MESSAGE_BYTES = 32 * 1024
 _ENV_NAMES = (
     "VIAM_API_KEY_ID",
     "VIAM_API_KEY",
@@ -66,17 +70,18 @@ async def upload_package(
     org_id: str,
     name: str,
     version: str,
-    files: Sequence[Tuple[str, int]] = (),
 ) -> Dict[str, Any]:
     """Upload the ``.tar.gz`` at ``path`` as version ``version`` of archive ``name``."""
+    from google.protobuf.struct_pb2 import Struct
     from viam.proto.app.packages import (
         CreatePackageRequest,
-        FileInfo,
         PackageInfo,
         PackageServiceStub,
         PackageType,
     )
 
+    metadata = Struct()
+    metadata.update({"model_framework": "", "model_type": ""})
     client = await _connect()
     try:
         stub = PackageServiceStub(client._channel)
@@ -86,7 +91,7 @@ async def upload_package(
                 name=name,
                 version=version,
                 type=PackageType.PACKAGE_TYPE_ARCHIVE,
-                files=[FileInfo(name=n, size=s) for n, s in files],
+                metadata=metadata,
             )
             await stream.send_message(CreatePackageRequest(info=info))
             with open(path, "rb") as fh:
