@@ -117,13 +117,17 @@ class MapHandle:
             except OSError:
                 continue
             updated = saved if updated is None else max(updated, saved)
-        return {
+        out: Dict[str, Any] = {
             "name": self.name,
             "created_unix": record.get("created_unix"),
             "updated_unix": updated,
             "resolution": self.resolution(),
             "frame": "map",
         }
+        if isinstance(record.get("registry"), dict):
+            # The last save to a registry package (publish.py).
+            out["registry"] = record["registry"]
+        return out
 
 
 class MapStore:

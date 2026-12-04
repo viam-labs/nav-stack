@@ -927,19 +927,45 @@ limited in size, so bundles move in base64 pieces of up to 1 MiB):
   `upload_id` and the `import_map` options; it checks size and hash first.
   `upload_cancel` drops an upload; an upload idle for an hour is dropped too.
 
-**From the Viam registry**: upload an exported bundle as an archive package
-(`viam packages upload --type archive --path office.tar.gz ...`), list it under
-the machine's (or a fragment's) `packages`, and name it in the SLAM config:
+**With the Viam registry**: a map can be copied in from an archive package
+(`from`) and saved to one (`to`), set per map in the SLAM config:
 
 ```json
-"maps": [{ "name": "office", "from": "${packages.office-map}" }]
+"maps": [
+  { "name": "office",  "from": "${packages.office-map}" },
+  { "name": "lab",     "from": "${packages.lab-map}", "to": "lab-map" },
+  { "name": "kitchen", "from": "${packages.kitchen-map}", "to": "kitchen-update-map" },
+  { "name": "garage",  "to": "garage-map" }
+]
 ```
 
-At configure, each listed map that does not exist on the robot yet is copied
-in. One that exists is left alone, so a newer package version never overwrites
-locations or edits made on the robot; to take a new version, delete or rename
-the robot's copy. Pinning the package's `version` avoids a SLAM restart when a
-new version is published.
+- `from` is a bundle on the robot, normally the `${packages...}` folder of an
+  archive package listed under the machine's (or a fragment's) `packages`;
+  upload an exported bundle with `viam packages upload --type archive --path
+  office.tar.gz ...`. At configure, each listed map that does not exist on the
+  robot yet is copied in. One that exists is left alone, so a newer package
+  version never overwrites locations or edits made on the robot; to take a new
+  version, delete or rename the robot's copy. If the active map cannot be
+  copied, the config fails with the reason.
+- `to` is a package name (not a `${packages...}` folder): `"<name>"` in the
+  machine's own organization, or `"<org-id>/<name>"`. Every `save_map` of that
+  map (explore's final save included) uploads the saved map, without camera
+  keyframes or pose, as a new version named after the save time in UTC, in the
+  background with the module's own key; `save_map` replies with
+  `registry.state`. If the repair that follows a save changes the map, the
+  repaired map is uploaded as one more version. The outcome is logged and kept
+  in the map's `metadata.json` under `registry` (`package`, `version`,
+  `last_error`), which `list_maps` reports. `save_map` with `"to": "<package>"`
+  uploads once to any package. The module's key can create package versions but
+  not delete them, so old versions stay until someone with an organization key
+  removes them.
+- A change to `maps` alone, such as a new package version changing a `from`
+  folder, does not restart SLAM. When a robot saves to the package it copied
+  from (`lab` above), pin that package's `version` under `packages` so the robot
+  does not download every version it uploads.
+- `check_registry_access` reports what the module's key may do with packages
+  (`try_create` also creates a throwaway package, which that key may not be
+  able to delete).
 
 ## Development
 

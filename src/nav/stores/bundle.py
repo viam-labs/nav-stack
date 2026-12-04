@@ -215,6 +215,8 @@ def import_map(
 
     def _stamp(data: Dict[str, Any]) -> None:
         data["imported"] = imported
+        # Where the robot that made the bundle saved it is not where this one does.
+        data.pop("registry", None)
 
     MapRecord(handle.root).update(_stamp)
     return {

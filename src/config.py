@@ -697,50 +697,62 @@ class Frames:
 
 @dataclass(frozen=True)
 class MapSource:
-    """One ``maps`` entry: copy the map bundle at ``source`` in once as ``name``.
+    """One ``maps`` entry: where map ``name`` comes from and where saves go.
 
-    ``source`` is a folder or ``.tar.gz`` on the robot, usually
-    ``${packages.<name>}`` for a registry archive the machine lists under
-    ``packages`` (see ``src/nav/stores/bundle.py``).
+    ``source`` (``from``) is a map bundle, a folder or ``.tar.gz`` on the robot,
+    usually ``${packages.<name>}`` for a registry archive the machine lists
+    under ``packages``; it is copied in once (``src/nav/stores/bundle.py``).
+    ``target`` (``to``) is a registry package name, ``"<name>"`` in the
+    machine's organization or ``"<org-id>/<name>"``; each ``save_map`` of the
+    map uploads a new version of it (``src/nav/stores/publish.py``).
     """
 
     name: str
-    source: str
+    source: Optional[str] = None
+    target: Optional[str] = None
 
 
 def _parse_map_sources(raw: Any) -> List[MapSource]:
     # Imported here: the nav package imports this module.
     from .nav.naming import validate_name
+    from .nav.stores.registry import parse_package
 
     if raw is None:
         return []
     if not isinstance(raw, list):
-        raise ValueError('\'maps\' must be a list of {"name", "from"} objects')
+        raise ValueError('\'maps\' must be a list of {"name", "from", "to"} objects')
     out: List[MapSource] = []
     for i, item in enumerate(raw):
         if not isinstance(item, Mapping):
-            raise ValueError(f"maps[{i}] must be an object with 'name' and 'from'")
+            raise ValueError(
+                f"maps[{i}] must be an object with 'name' and 'from' or 'to'"
+            )
         name = validate_name(str(item.get("name") or ""), "map")
         if any(entry.name == name for entry in out):
             raise ValueError(f"maps lists {name!r} twice")
-        if "to" in item:
-            raise ValueError(
-                f"maps[{i}] ({name}): 'to' (saving to the registry) is not available yet"
-            )
-        unknown = sorted(set(item) - {"name", "from"})
+        unknown = sorted(set(item) - {"name", "from", "to"})
         if unknown:
             raise ValueError(f"maps[{i}] ({name}): unknown keys {unknown}")
-        source = str(item.get("from") or "").strip()
-        if not source:
+        source = str(item.get("from") or "").strip() or None
+        target = str(item.get("to") or "").strip() or None
+        if source is None and target is None:
             raise ValueError(
-                f"maps[{i}] ({name}) needs 'from', e.g. \"${{packages.{name}-map}}\""
+                f"maps[{i}] ({name}) needs 'from' (a bundle, e.g. "
+                f"\"${{packages.{name}-map}}\"), 'to' (a registry package name) or both"
             )
-        if source.startswith("${"):
+        if source is not None and source.startswith("${"):
             raise ValueError(
                 f"maps[{i}] ({name}): {source} was not replaced; list that package "
                 "under the machine's 'packages'"
             )
-        out.append(MapSource(name=name, source=source))
+        if target is not None:
+            if target.startswith("${"):
+                raise ValueError(
+                    f"maps[{i}] ({name}): 'to' is a package name such as "
+                    f'"{name}-map", not a ${{packages...}} folder'
+                )
+            parse_package(target)
+        out.append(MapSource(name=name, source=source, target=target))
     return out
 
 
@@ -790,8 +802,8 @@ class SlamConfig:
     slam_backend: str = SLAM_BACKEND_BUILTIN
     maps_dir: str = "/root/.viam/nav-stack/maps"
     active_map: Optional[str] = None
-    # Maps to copy in once from a bundle (``MapSource``); a map that already
-    # exists on the robot is never copied over.
+    # Maps to copy in once from a bundle and/or save to a registry package
+    # (``MapSource``); a map that already exists on the robot is never copied over.
     maps: List[MapSource] = field(default_factory=list)
     # Write ``<map>/last_pose.json`` while running; on localizing restart, seed
     # from it so GetPosition / odom tracking resume near where the module left

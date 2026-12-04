@@ -7,6 +7,7 @@ API plus map-management / mode / initial-pose commands through ``DoCommand``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import math
 import threading
@@ -51,6 +52,7 @@ from ..nav.localize.pose_jump_gate import (
 )
 from ..nav.stores import bundle, registry, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
+from ..nav.stores.publish import MapPublisher
 from ..nav.stores.transfer import Transfers
 from ..runtime import (
     SlamRuntime,
@@ -148,6 +150,8 @@ class SlamService(SLAM):
         self._engine: Optional[BuiltinSlamEngine] = None
         self._map_store: Optional[MapStore] = None
         self._transfers: Optional[Transfers] = None
+        self._publisher: Optional[MapPublisher] = None
+        self._last_dependencies: Dict[ResourceName, ResourceBase] = {}
         self._base: Optional[Base] = None
         self._cameras: dict = {}
         self._movement_sensor: Optional[MovementSensor] = None
@@ -216,14 +220,27 @@ class SlamService(SLAM):
     def reconfigure(
         self, config: ServiceConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
+        new_attrs = struct_to_dict(config.attributes)
+        new_cfg = SlamConfig.from_dict(new_attrs)
+        if self._only_maps_changed(new_cfg, dependencies):
+            # A new version of a ``from`` package changes only its folder;
+            # copying is once, so nothing needs SLAM to restart.
+            assert self._map_store is not None and self._cfg is not None
+            active = self._map_store.get_active_map_name() or ""
+            self._copy_configured_maps(new_cfg, active)
+            # In place: the running SLAM keeps its config object.
+            self._cfg.maps = new_cfg.maps
+            LOGGER.info("SLAM 'maps' changed; nothing else did, so SLAM keeps running")
+            return
+        self._last_dependencies = dict(dependencies)
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_framesystem_task()
         self._stop_vision()
         self._skip_get_laser_scan = set()
-        attrs = struct_to_dict(config.attributes)
-        cfg = SlamConfig.from_dict(attrs)
+        attrs = new_attrs
+        cfg = new_cfg
         # Framesystem mounts are resolved async on the module loop after
         # reconfigure returns — never via a sync cross-thread parent RPC.
         self._cfg = cfg
@@ -1984,7 +2001,49 @@ class SlamService(SLAM):
                     out["vision_keyframes"] = path
             except Exception as exc:  # noqa: BLE001
                 out["vision_keyframes_error"] = repr(exc)
+        target = command.get("to") or self._map_target(handle.name)
+        if target:
+            try:
+                out["registry"] = self._map_publisher().request(
+                    handle.root, str(target)
+                )
+            except ValueError as exc:
+                out["registry"] = {"error": str(exc)}
         return out
+
+    def _map_target(self, name: str) -> Optional[str]:
+        """The registry package the ``maps`` entry for ``name`` saves to, if any."""
+        for entry in self._cfg.maps if self._cfg else []:
+            if entry.name == name:
+                return entry.target
+        return None
+
+    def _map_publisher(self) -> MapPublisher:
+        if self._publisher is None:
+            store = self._map_store
+            assert store is not None
+
+            def repair_state():
+                return self._builtin_map_fn("repair_status")()
+
+            self._publisher = MapPublisher(
+                work_dir=self._transfer_area().exports_dir, repair_state=repair_state
+            )
+        return self._publisher
+
+    def _only_maps_changed(
+        self, cfg: SlamConfig, dependencies: Mapping[ResourceName, ResourceBase]
+    ) -> bool:
+        """True when the config differs from the running one in ``maps`` alone."""
+        old = self._cfg
+        if old is None or self._manager is None or self._map_store is None:
+            return False
+        if cfg == old or dataclasses.replace(cfg, maps=old.maps) != old:
+            return False
+        same_deps = set(dependencies) == set(self._last_dependencies) and all(
+            dependencies[name] is self._last_dependencies[name] for name in dependencies
+        )
+        return same_deps
 
     def _builtin_map_fn(self, name: str):
         fn = getattr(self._manager, name, None)
@@ -2516,14 +2575,17 @@ class SlamService(SLAM):
     ) -> Mapping[str, ValueTypes]:
         """Whether this module's own key may save maps to the registry (registry.py)."""
         org_id = command.get("org_id")
-        return await registry.check_access(None if org_id is None else str(org_id))
+        return await registry.check_access(
+            None if org_id is None else str(org_id),
+            try_create=bool(command.get("try_create", False)),
+        )
 
     def _copy_configured_maps(self, cfg: SlamConfig, active: str) -> None:
         """Copy each ``maps`` entry in once; the robot's own copy wins after that."""
         store = self._map_store
         assert store is not None
         for entry in cfg.maps:
-            if store.handle(entry.name).exists():
+            if entry.source is None or store.handle(entry.name).exists():
                 continue
             try:
                 result = bundle.import_map(store, Path(entry.source), name=entry.name)
@@ -3219,6 +3281,8 @@ class SlamService(SLAM):
         return True
 
     async def close(self) -> None:
+        if self._publisher is not None:
+            self._publisher.cancel()
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()

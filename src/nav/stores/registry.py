@@ -1,22 +1,27 @@
-"""What the module's own Viam key may do with registry packages.
+"""Viam registry archive packages, with the module's own key.
 
-Saving a map to the registry means creating a package in the organization. A
-module is given its machine's API key (``VIAM_API_KEY`` / ``VIAM_API_KEY_ID``),
-and a machine-scoped key may or may not be allowed that. ``check_access`` finds
-out on the robot itself, so the key never leaves it: it lists the
-organization's archive packages, creates a tiny throwaway one and deletes it
-again, and reports each step's outcome (never the key).
+A module is given its machine's API key (``VIAM_API_KEY`` / ``VIAM_API_KEY_ID``)
+and its organization (``VIAM_PRIMARY_ORG_ID``). On tracer2a (2026-12-04) that
+key could list and create packages in the organization but not delete them, so
+every map saved to the registry is a version nobody on the robot can remove.
+
+``check_access`` reports what the key may do, on the robot itself so the key
+never leaves it. Creating its throwaway package is opt-in, as the key cannot
+delete it again.
 """
 
 from __future__ import annotations
 
 import io
 import os
+import re
 import tarfile
 import time
-from typing import Any, Awaitable, Callable, Dict, Optional
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, Optional, Sequence, Tuple
 
 CHECK_PACKAGE_NAME = "nav-stack-key-check"
+UPLOAD_MESSAGE_BYTES = 64 * 1024
 _ENV_NAMES = (
     "VIAM_API_KEY_ID",
     "VIAM_API_KEY",
@@ -25,10 +30,84 @@ _ENV_NAMES = (
     "VIAM_LOCATION_ID",
     "VIAM_PRIMARY_ORG_ID",
 )
+_PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+_ORG_ID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
+
+
+def parse_package(
+    spec: str, default_org: Optional[str] = None
+) -> Tuple[Optional[str], str]:
+    """``"name"`` or ``"<org-id>/name"`` -> (org id or ``default_org``, name)."""
+    spec = str(spec or "").strip()
+    org, _, name = spec.rpartition("/")
+    if org and not _ORG_ID_RE.match(org):
+        raise ValueError(f"package {spec!r}: {org!r} is not an organization id")
+    if not _PACKAGE_NAME_RE.match(name):
+        raise ValueError(
+            f"package {spec!r}: use a name of letters, digits, dashes or underscores, "
+            "optionally after '<org-id>/'"
+        )
+    return (org or default_org), name
+
+
+def default_org() -> Optional[str]:
+    return os.environ.get("VIAM_PRIMARY_ORG_ID") or None
+
+
+async def _connect():
+    from viam.app.viam_client import ViamClient
+
+    return await ViamClient.create_from_env_vars()
+
+
+async def upload_package(
+    path: Path,
+    *,
+    org_id: str,
+    name: str,
+    version: str,
+    files: Sequence[Tuple[str, int]] = (),
+) -> Dict[str, Any]:
+    """Upload the ``.tar.gz`` at ``path`` as version ``version`` of archive ``name``."""
+    from viam.proto.app.packages import (
+        CreatePackageRequest,
+        FileInfo,
+        PackageInfo,
+        PackageServiceStub,
+        PackageType,
+    )
+
+    client = await _connect()
+    try:
+        stub = PackageServiceStub(client._channel)
+        async with stub.CreatePackage.open(metadata=client._metadata) as stream:
+            info = PackageInfo(
+                organization_id=org_id,
+                name=name,
+                version=version,
+                type=PackageType.PACKAGE_TYPE_ARCHIVE,
+                files=[FileInfo(name=n, size=s) for n, s in files],
+            )
+            await stream.send_message(CreatePackageRequest(info=info))
+            with open(path, "rb") as fh:
+                block = fh.read(UPLOAD_MESSAGE_BYTES)
+                while block:
+                    following = fh.read(UPLOAD_MESSAGE_BYTES)
+                    await stream.send_message(
+                        CreatePackageRequest(contents=block), end=not following
+                    )
+                    block = following
+            reply = await stream.recv_message()
+        return {
+            "id": getattr(reply, "id", "") or f"{org_id}/{name}",
+            "version": getattr(reply, "version", "") or version,
+        }
+    finally:
+        client.close()
 
 
 def _tiny_archive() -> bytes:
-    body = b"Written by nav-stack's check_registry_access, then deleted.\n"
+    body = b"Written by nav-stack's check_registry_access.\n"
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         info = tarfile.TarInfo("README.txt")
@@ -42,17 +121,21 @@ async def _step(out: Dict[str, Any], name: str, call: Callable[[], Awaitable[Any
     try:
         result = await call()
     except Exception as exc:  # noqa: BLE001 - every failure is the answer here
-        status = getattr(exc, "status", None)
-        message = getattr(exc, "message", None) or str(exc)
-        label = getattr(status, "name", type(exc).__name__)
-        out[name] = f"refused: {label}: {message}"
+        out[name] = f"refused: {describe_error(exc)}"
         return None
     out[name] = "ok"
     return result
 
 
-async def check_access(org_id: Optional[str] = None) -> Dict[str, Any]:
-    from viam.app.viam_client import ViamClient
+def describe_error(exc: BaseException) -> str:
+    status = getattr(exc, "status", None)
+    message = getattr(exc, "message", None) or str(exc)
+    return f"{getattr(status, 'name', type(exc).__name__)}: {message}"
+
+
+async def check_access(
+    org_id: Optional[str] = None, *, try_create: bool = False
+) -> Dict[str, Any]:
     from viam.proto.app.packages import (
         CreatePackageRequest,
         DeletePackageRequest,
@@ -66,11 +149,11 @@ async def check_access(org_id: Optional[str] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "env_set": [name for name in _ENV_NAMES if os.environ.get(name)],
     }
-    client = await _step(out, "connect", ViamClient.create_from_env_vars)
+    client = await _step(out, "connect", _connect)
     if client is None:
         return out
     try:
-        org = org_id or os.environ.get("VIAM_PRIMARY_ORG_ID")
+        org = org_id or default_org()
         out["org_from"] = (
             "argument" if org_id else "VIAM_PRIMARY_ORG_ID" if org else "location"
         )
@@ -104,6 +187,12 @@ async def check_access(org_id: Optional[str] = None) -> Dict[str, Any]:
         )
         if listed is not None:
             out["archive_packages"] = len(listed.packages)
+        if not try_create:
+            out["create_package"] = (
+                "skipped: pass try_create to test it; the package it makes may "
+                "not be removable with this key"
+            )
+            return out
 
         contents = _tiny_archive()
         version = str(int(time.time()))
