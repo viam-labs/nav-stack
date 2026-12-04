@@ -273,6 +273,8 @@ class BuiltinSlamEngine:
         # Mapping inserts only after movement (or timeout).
         self._last_insert_pose: Optional[conv.Pose2D] = None
         self._last_insert_at = 0.0
+        # False while _last_insert_pose is a corrected pose not painted from yet.
+        self._insert_pose_painted = False
         # Anti-oscillation: require two agreeing frames before applying a jump.
         self._pending_match: Optional[conv.Pose2D] = None
         # The pose the pending match was made from (after any part of it was
@@ -619,6 +621,7 @@ class BuiltinSlamEngine:
             self._last_odom_pose = None
             self._last_odom_heading = None
             self._last_insert_pose = None
+            self._insert_pose_painted = False
             self._reset_graph_locked()
             self._pose_epoch += 1
             self._invalidate_occ_cache()
@@ -829,6 +832,7 @@ class BuiltinSlamEngine:
         self._last_odom_heading = None
         self._last_odom_time = None
         self._last_insert_pose = pose
+        self._insert_pose_painted = False
         self._last_tick_pose = pose
         # Keyscans sit at the pre-correction poses; keep velocity, rebuild map.
         self._lo_reset_pending = True
@@ -5017,6 +5021,7 @@ class BuiltinSlamEngine:
             for scan, pose_snap, now, primary, extras, primary_band in drawn:
                 self._last_insert_pose = pose_snap
                 self._last_insert_at = now
+                self._insert_pose_painted = True
                 self._updates += 1
                 self._note_paint(
                     "extend_only" if extend_only else "painting", now, fit="fit"
@@ -5136,6 +5141,16 @@ class BuiltinSlamEngine:
             bands.clear()
             bands.update(aligned)
 
+    # A robot standing still paints a view it has already painted only this
+    # often. Every second, as it was, an hour parked drew one view 3,600
+    # times, and any stray return among them stayed as a dot: one hit is
+    # enough, and no ray from the same spot passes the cells beyond what it
+    # hit to clear them. On tracer2a that left a band of specks beyond the
+    # walls of a room it sat in. A move of 3 cm or 1.5 deg, a corrected
+    # pose, or scans that stopped fitting the map still repaint within a
+    # second.
+    _PARKED_REPAINT_S = 30.0
+
     def _maybe_insert_scan(
         self,
         scan,
@@ -5157,12 +5172,15 @@ class BuiltinSlamEngine:
             if last is not None:
                 moved = math.hypot(pose.x - last.x, pose.y - last.y)
                 turned = abs(conv.normalize_angle(pose.theta - last.theta))
-                if (
-                    moved < 0.03
-                    and turned < math.radians(1.5)
-                    and now - self._last_insert_at < 1.0
-                ):
-                    return
+                if moved < 0.03 and turned < math.radians(1.5):
+                    # A run of misses ends only with a painted scan, so a hold
+                    # keeps the one-second repaint that ends it.
+                    parked = (
+                        self._insert_pose_painted and self._paint_miss_since is None
+                    )
+                    wait = self._PARKED_REPAINT_S if parked else 1.0
+                    if now - self._last_insert_at < wait:
+                        return
             pose_snap = conv.Pose2D(pose.x, pose.y, pose.theta)
         # With lidars at more than one height, paint where the deciding
         # height's walls sit on the map, or not at all.
