@@ -959,6 +959,18 @@ limited in size, so bundles move in base64 pieces of up to 1 MiB):
   uploads once to any package. The module's key can create package versions but
   not delete them, so old versions stay until someone with an organization key
   removes them.
+- A map kept only on the robot needs no entry: every map is saved on the robot
+  either way.
+- **Without editing the config** (nav-stack-ui's "Store in cloud" checkbox):
+  `set_map_registry` with `"enabled": true` keeps the package in the map's own
+  `metadata.json` (`save_to`), so every save of that map uploads as if it had
+  `to`. The package is `package` if given, else `<machine>-<map>` (for example
+  `tracer2a-office`), named once from the machine's name in Viam. Turning it on
+  also uploads the map as last saved right away; `"enabled": false` stops
+  uploads. `map` defaults to the active map. A map whose `maps` entry has `to`
+  is set in the config, and the command refuses to change it. `list_maps` shows
+  each map's `save_to` (`package`, and `set_in`: `config` or `map`). An
+  imported map does not carry the other robot's `save_to`.
 - A change to `maps` alone, such as a new package version changing a `from`
   folder, does not restart SLAM. When a robot saves to the package it copied
   from (`lab` above), pin that package's `version` under `packages` so the robot

@@ -42,7 +42,7 @@ from ...slam_builtin import graph_store
 from ..localize.global_localize import load_occupancy_from_map_dir, parse_map_yaml
 from .maps import MapStore, validate_map_name
 from .record import FILENAME as RECORD_FILENAME
-from .record import SECTIONS, MapRecord
+from .record import SAVE_TO_KEY, SECTIONS, MapRecord
 
 GRID_FILES = ("map.pgm", "map.yaml")
 KEYFRAMES_FILE = graph_store.KEYFRAMES_FILENAME
@@ -217,6 +217,8 @@ def import_map(
         data["imported"] = imported
         # Where the robot that made the bundle saved it is not where this one does.
         data.pop("registry", None)
+        # Nor where it uploaded every save: this robot decides that itself.
+        data.pop(SAVE_TO_KEY, None)
 
     MapRecord(handle.root).update(_stamp)
     return {
