@@ -136,6 +136,9 @@ class ViamWorldIO:
         self._map_cache_s = map_cache_s
         self._scan_bins = scan_bins
         self._logger = logger
+        # The robot's arms and attachments past the base (``robot_body``), set
+        # by the navigation service; the guard reads its parts every tick.
+        self.robot_body = None
         # Prefer in-process SLAM engine reads over gRPC GetPosition/get_grid.
         # Same-module dependency RPCs share the module event loop with the nav
         # worker's run_coroutine_threadsafe waits and can return the SLAM API's
@@ -797,6 +800,7 @@ class ViamWorldIO:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
         )
         self._above_cart_pts[lidar.name] = above if above.size else np.empty((0, 3))
 
@@ -824,6 +828,7 @@ class ViamWorldIO:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
         )
         return conv.points_to_scan(
             pts,

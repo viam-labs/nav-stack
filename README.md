@@ -120,6 +120,40 @@ other side is known. With no box and no `footprint_*`, navigation stays on its
 circular `robot_radius` model and SLAM crops a `robot_radius` disc. `0` and
 `null` mean "not set". Nav's `robot_radius` defaults to the box's half-width.
 
+**The rest of the robot** (`robot_body`, SLAM and `navigation`, default on):
+everything that hangs from the base in the machine's frame system and has a
+shape is part of the robot. That covers arms, grippers, a torso or head, cameras with a
+geometry, a mast or tray. Arms, gantries and grippers are posed from their
+joints, read 5 times a second (`get_joint_positions`, `get_position`,
+`get_current_inputs`), through the kinematic models viam-server reports for
+them, so a URDF or SVA arm works as configured. Frames that hang from
+`world` without going through the base are not part of the robot.
+
+- Lidar and depth returns that land on those shapes (within
+  `filter_margin_m`, default 0.04 m) are the robot seeing itself and are
+  dropped for SLAM and navigation alike: an arm held out in front no longer
+  reads as a wall at the bumper.
+- What reaches past the base is part of the robot for the collision guard:
+  one rectangle per arm (with what is mounted on it) or attachment, swept
+  with the base when it drives and turns. The robot stops before the gripper
+  meets a wall or a person, and does not turn an outstretched arm through
+  one. Something under an arm may be backed away from but not driven deeper
+  under, and the base may not reach it.
+- Planning keeps the base's center farther from walls by however far the
+  body reaches past the base to either side; recovery turns allow for the
+  arms' sweep; a recovery reverse needs the whole body clear.
+
+```json
+"robot_body": {"rate_hz": 5, "filter_margin_m": 0.04, "exclude": ["camera-wrist"]}
+```
+
+`exclude` names frames whose shapes should not count (a geometry that is
+wrong). `"robot_body": false` turns it off. SLAM `get_status` reports it
+under `robot_body`: the frames, which are read, each part's reach, and how
+far its posed arms are from viam-server's own poses (`matches_viam_mm`).
+Height is not used yet: an arm held high over a low table counts as if it
+were at the table's height.
+
 **Tuning via Viam config (no YAML editing required):**
 
 | Attribute | Service | Description |

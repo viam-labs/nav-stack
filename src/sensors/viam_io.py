@@ -111,6 +111,7 @@ def build_io_provider(
                     footprint_length_m=lidar_cfg.footprint_length_m,
                     footprint_width_m=lidar_cfg.footprint_width_m,
                     footprint_radius_m=lidar_cfg.footprint_radius_m,
+                    self_filter=lidar_cfg.self_filter,
                 )
             else:
                 base_pts = pts

@@ -84,6 +84,12 @@ def rear_open(
     return True
 
 
+def _has_parts(guard: Optional["FootprintGuard"]) -> bool:
+    """The body reaches past the base (an arm, a gripper): circles and the rear
+    cone describe the base only, so only the guard's sweep may clear a move."""
+    return guard is not None and len(guard.parts) > 0
+
+
 def rectangle_rear_open(
     guard: "FootprintGuard",
     pose: Pose2D,
@@ -124,6 +130,8 @@ def reverse_clear(
             min_free_m=RECTANGLE_REAR_MIN_FREE_M,
         ):
             return True
+        if _has_parts(guard):
+            return False
     return rear_open(
         scan,
         robot_radius_m,
@@ -151,8 +159,20 @@ def try_reverse(
     *,
     local_view: Optional[LocalCostmapView],
     current: Pose2D,
+    guard: Optional["FootprintGuard"] = None,
+    guard_pts=None,
 ) -> Optional[DriveCommand]:
-    """Cone + costmap reverse when the rear is open; else None."""
+    """Cone + costmap reverse when the rear is open; else None.
+
+    With parts past the base, the guard must also clear the whole body.
+    """
+    if _has_parts(guard) and (
+        guard_pts is None
+        or not rectangle_rear_open(
+            guard, current, guard_pts, distance_m=REVERSE_CHECK_DIST_M
+        )
+    ):
+        return None
     if rear_open(
         scan,
         robot_radius_m,
@@ -398,6 +418,16 @@ class EscapeMachine:
         return now < self.cooldown_until
 
     def _rear_still_open(self, sense: EscapeSense, remain_m: float) -> bool:
+        if _has_parts(sense.guard):
+            if sense.guard_pts is None:
+                return False
+            return rectangle_rear_open(
+                sense.guard,
+                sense.pose,
+                sense.guard_pts,
+                distance_m=remain_m,
+                min_free_m=min(remain_m, RECTANGLE_REAR_MIN_FREE_M),
+            )
         if sense.local_view is not None:
             if reverse_path_clear(
                 sense.local_view,
@@ -591,6 +621,8 @@ class EscapeMachine:
                 sense.robot_radius_m,
                 local_view=sense.local_view,
                 current=sense.pose,
+                guard=sense.guard,
+                guard_pts=sense.guard_pts,
             )
             if rev is not None:
                 cmd = rev
@@ -610,6 +642,8 @@ class EscapeMachine:
                 sense.robot_radius_m,
                 local_view=sense.local_view,
                 current=sense.pose,
+                guard=sense.guard,
+                guard_pts=sense.guard_pts,
             )
             choice = blocked_nose_unstick(
                 failed_replans=sense.failed_replans,

@@ -335,6 +335,7 @@ class BuiltinSensors:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
         )
         scan = conv.points_to_scan(
             pts,

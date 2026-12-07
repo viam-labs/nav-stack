@@ -252,6 +252,10 @@ class LidarConfig:
     footprint_length_m: float = 0.0
     footprint_width_m: float = 0.0
     footprint_radius_m: float = 0.0
+    # Set at runtime, not from config: which base_link (N, 3) points are the
+    # robot seeing its own arms, grippers and attachments, posed from their
+    # joints (``robot_body``). Only with ``crop_inside_footprint``.
+    self_filter: Optional[Any] = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "LidarConfig":

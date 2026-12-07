@@ -1315,6 +1315,7 @@ def prepare_lidar_point_cloud(
     footprint_length_m: float = 0.0,
     footprint_width_m: float = 0.0,
     footprint_radius_m: float = 0.0,
+    self_filter=None,
 ) -> np.ndarray:
     """Optical remap → mount → height band (returns base_link XYZ).
 
@@ -1323,6 +1324,9 @@ def prepare_lidar_point_cloud(
     ``camera_optical`` clouds, an optional ``range_max`` also crops by optical
     depth (Z) *before* the mount transform to keep gRPC depth paths cheap
     without POSIX shm.
+
+    ``self_filter`` (base_link ``(N, 3)`` points -> bool mask) marks returns
+    from the robot's own parts beyond the base box: an arm, a gripper.
     """
     pts = np.asarray(points, dtype=float)
     if pts.ndim == 2 and pts.size:
@@ -1381,6 +1385,13 @@ def prepare_lidar_point_cloud(
             inside = np.hypot(pts[:, 0], pts[:, 1]) <= fr
         if inside.any():
             pts = pts[~inside]
+
+    # The rest of the body, in 3D: an arm reaching past the bumper is seen by
+    # the lidars and would read as a wall in front of the robot.
+    if self_filter is not None and pts.size and pts.shape[1] >= 3:
+        own = np.asarray(self_filter(pts), dtype=bool)
+        if own.shape == (pts.shape[0],) and own.any():
+            pts = pts[~own]
 
     if range_max > 0.0 and pts.size and pts.shape[1] >= 2:
         radial = np.hypot(pts[:, 0], pts[:, 1])

@@ -16,6 +16,14 @@ It never reverses: backing up is a supervisor recovery, not a reflex.
 Obstacles are checked as points against the padded rectangle, so a 0.85 m
 doorway is passable for a 0.59 m wide robot as long as the body actually
 clears the jambs — no circular approximation of a rectangle.
+
+The body is more than the base when something reaches past it: an arm held
+out in front, a gripper, a mast. Those come from ``robot_body`` as parts, a
+rectangle each in the base frame, read again whenever the joints move. They
+are swept with the base, so the robot does not drive its arm into a wall or a
+person, nor turn it through one. A point inside the base is the robot seeing
+itself; a point inside a part may be real (under the arm, or in the corner of
+its rectangle), so it may be left but not gone deeper into.
 """
 
 from __future__ import annotations
@@ -269,21 +277,134 @@ def _rect_dist(poses: np.ndarray, pts: np.ndarray, hl: float, hw: float) -> np.n
     return np.hypot(ex, ey)
 
 
+def _to_body(poses: np.ndarray, pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(K, N) body-frame x and y of point n with the robot at pose k."""
+    dx = pts[None, :, 0] - poses[:, 0:1]
+    dy = pts[None, :, 1] - poses[:, 1:2]
+    c = np.cos(poses[:, 2:3])
+    s = np.sin(poses[:, 2:3])
+    return c * dx + s * dy, -s * dx + c * dy
+
+
+def _parts_inside(
+    bx: np.ndarray, by: np.ndarray, parts: np.ndarray, pad: float
+) -> np.ndarray:
+    """Inside any part (rows ``x0, x1, y0, y1`` in the body frame), grown by ``pad``."""
+    hit = np.zeros(bx.shape, dtype=bool)
+    for x0, x1, y0, y1 in parts:
+        hit |= (bx >= x0 - pad) & (bx <= x1 + pad) & (by >= y0 - pad) & (by <= y1 + pad)
+    return hit
+
+
+def _parts_signed_dist(bx: np.ndarray, by: np.ndarray, parts: np.ndarray) -> np.ndarray:
+    """Signed distance to the nearest part: negative inside, by how deep."""
+    out = np.full(bx.shape, np.inf)
+    for x0, x1, y0, y1 in parts:
+        qx = np.abs(bx - (x0 + x1) / 2.0) - (x1 - x0) / 2.0
+        qy = np.abs(by - (y0 + y1) / 2.0) - (y1 - y0) / 2.0
+        outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+        inside = np.minimum(np.maximum(qx, qy), 0.0)
+        out = np.minimum(out, outside + inside)
+    return out
+
+
+def _floor(dist: np.ndarray, cfg: "GuardConfig") -> np.ndarray:
+    """How close a motion may bring the body to points it is already near."""
+    floor = np.maximum(cfg.min_gap_m, dist - cfg.near_slack_m)
+    # A point already closer than ``min_gap_m`` (parked against a table
+    # leg, or lidar noise on one 2 cm away) used to fail that floor at the
+    # current pose, which blocked every motion, including straight away
+    # from it. Such a point may not be approached, but it may be left.
+    floor = np.minimum(floor, np.maximum(0.0, dist - TOUCHING_SLACK_M))
+    # Inside a part already (signed distance below 0): no deeper.
+    return np.where(dist < 0.0, dist - TOUCHING_SLACK_M, floor)
+
+
+# A part this close to inside the base adds nothing to it.
+_PART_TOLERANCE_M = 0.01
+
+
 class FootprintGuard:
-    def __init__(self, cfg: GuardConfig):
+    def __init__(self, cfg: GuardConfig, body=None):
         self.cfg = cfg
         self._hl = cfg.length_m / 2.0
         self._hw = cfg.width_m / 2.0
+        # Parts of the body past the base (``robot_body``): anything with
+        # ``version`` and ``parts()``; rows ``x0, x1, y0, y1`` in the body frame.
+        self._body = body
+        self._body_version: Optional[int] = None
+        self._parts = np.empty((0, 4))
         # Multi-point maneuver for a turn that is blocked where the body
         # stands (see ``maneuver``). Only the follower's own call (``plan``)
         # starts, advances or cancels it; veto calls leave it alone.
         self.maneuver = ManeuverRunner()
 
+    # --- the body -----------------------------------------------------
+    def _refresh_parts(self) -> np.ndarray:
+        body = self._body
+        if body is None:
+            return self._parts
+        try:
+            version = body.version
+            if version == self._body_version:
+                return self._parts
+            parts = body.parts()
+        except Exception:  # noqa: BLE001 - keep the last parts
+            return self._parts
+        hl, hw, tol = self._hl, self._hw, _PART_TOLERANCE_M
+        rows = [
+            (p.x_min, p.x_max, p.y_min, p.y_max)
+            for p in parts
+            if not (
+                p.x_min >= -hl - tol
+                and p.x_max <= hl + tol
+                and p.y_min >= -hw - tol
+                and p.y_max <= hw + tol
+            )
+        ]
+        self._parts = np.array(rows, dtype=float).reshape(-1, 4)
+        self._body_version = version
+        return self._parts
+
+    @property
+    def parts(self) -> np.ndarray:
+        """Rows ``x0, x1, y0, y1`` (body frame) of what reaches past the base."""
+        return self._refresh_parts()
+
+    @property
+    def front_m(self) -> float:
+        """How far the body reaches ahead of the base origin."""
+        parts = self._refresh_parts()
+        return max([self._hl] + [float(x1) for _, x1, _, _ in parts])
+
+    @property
+    def rear_m(self) -> float:
+        """How far the body reaches behind the base origin."""
+        parts = self._refresh_parts()
+        return max([self._hl] + [-float(x0) for x0, _, _, _ in parts])
+
+    @property
+    def half_width_m(self) -> float:
+        """How far the body reaches to either side of the base origin."""
+        parts = self._refresh_parts()
+        return max(
+            [self._hw] + [max(abs(float(y0)), abs(float(y1))) for _, _, y0, y1 in parts]
+        )
+
+    @property
+    def reach_m(self) -> float:
+        """The farthest corner of the body from the base origin (a turn's sweep)."""
+        parts = self._refresh_parts()
+        corners = [math.hypot(self._hl, self._hw)]
+        for x0, x1, y0, y1 in parts:
+            corners.append(math.hypot(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))))
+        return max(corners)
+
     # --- primitives ---------------------------------------------------
     def _split(self, pose: Pose2D, pts: np.ndarray, padding: Optional[float] = None):
-        """Split into (far, near) points relative to the current pose.
+        """Split into (far, near, floor) relative to the current pose.
 
-        Points inside the body itself are dropped (footprint clearing:
+        Points inside the base itself are dropped (footprint clearing:
         self-returns from the chassis/mast, or a stale mark we already
         occupy — a real obstacle there would already be a collision).
         Points between the body and the padding may be passed alongside or
@@ -291,22 +412,33 @@ class FootprintGuard:
         distance minus ``near_slack_m`` (never below ``min_gap_m``). A path
         planned without an unmapped table leg otherwise converges onto it and
         the 2 cm margin is eaten by scan latency and track slip.
+
+        ``floor`` has two columns, one for the base and one for the parts; NaN
+        where the point is not near that one, so it is checked as a far point.
         """
         p = self.cfg.padding_m if padding is None else padding
         if pts.size == 0:
-            return pts, pts, np.empty(0)
+            return pts, pts, np.empty((0, 2))
+        parts = self._refresh_parts()
         here = np.array([[pose.x, pose.y, pose.theta]])
         body = _inside(here, pts, self._hl, self._hw)[0]
         pts = pts[~body]
-        near = _inside(here, pts, self._hl + p, self._hw + p)[0]
+        near_base = _inside(here, pts, self._hl + p, self._hw + p)[0]
+        near_part = np.zeros_like(near_base)
+        if len(parts):
+            bx, by = _to_body(here, pts)
+            near_part = _parts_inside(bx, by, parts, p)[0]
+        near = near_base | near_part
         near_pts = pts[near]
-        dist = _rect_dist(here, near_pts, self._hl, self._hw)[0]
-        floor = np.maximum(self.cfg.min_gap_m, dist - self.cfg.near_slack_m)
-        # A point already closer than ``min_gap_m`` (parked against a table
-        # leg, or lidar noise on one 2 cm away) used to fail that floor at the
-        # current pose, which blocked every motion, including straight away
-        # from it. Such a point may not be approached, but it may be left.
-        floor = np.minimum(floor, np.maximum(0.0, dist - TOUCHING_SLACK_M))
+        floor = np.full((len(near_pts), 2), np.nan)
+        nb = near_base[near]
+        if nb.any():
+            dist = _rect_dist(here, near_pts[nb], self._hl, self._hw)[0]
+            floor[nb, 0] = _floor(dist, self.cfg)
+        npart = near_part[near]
+        if npart.any():
+            bx, by = _to_body(here, near_pts[npart])
+            floor[npart, 1] = _floor(_parts_signed_dist(bx, by, parts)[0], self.cfg)
         return pts[~near], near_pts, floor
 
     def _hits(
@@ -319,11 +451,34 @@ class FootprintGuard:
     ) -> np.ndarray:
         hit = np.zeros(len(poses), dtype=bool)
         p = self.cfg.padding_m if padding is None else padding
+        parts = self._refresh_parts()
         if far.size:
             hit |= _inside(poses, far, self._hl + p, self._hw + p).any(axis=1)
+            if len(parts):
+                bx, by = _to_body(poses, far)
+                hit |= _parts_inside(bx, by, parts, p).any(axis=1)
         if near.size:
-            d = _rect_dist(poses, near, self._hl, self._hw)
-            hit |= (d < floor[None, :]).any(axis=1)
+            floor = np.asarray(floor, dtype=float).reshape(len(near), -1)
+            fb = floor[:, 0]
+            by_floor = ~np.isnan(fb)
+            if by_floor.any():
+                d = _rect_dist(poses, near[by_floor], self._hl, self._hw)
+                hit |= (d < fb[by_floor][None, :]).any(axis=1)
+            if (~by_floor).any():
+                hit |= _inside(poses, near[~by_floor], self._hl + p, self._hw + p).any(
+                    axis=1
+                )
+            if len(parts) and floor.shape[1] > 1:
+                fp = floor[:, 1]
+                part_floor = ~np.isnan(fp)
+                bx, by = _to_body(poses, near)
+                if part_floor.any():
+                    d = _parts_signed_dist(bx[:, part_floor], by[:, part_floor], parts)
+                    hit |= (d < fp[part_floor][None, :]).any(axis=1)
+                if (~part_floor).any():
+                    hit |= _parts_inside(
+                        bx[:, ~part_floor], by[:, ~part_floor], parts, p
+                    ).any(axis=1)
         return hit
 
     def _first_hit(
@@ -360,7 +515,7 @@ class FootprintGuard:
         step_m = self.cfg.step_m
         out = np.full(len(kappas), math.inf)
         far, near, floor = self._split(pose, pts)
-        reach = horizon_m + math.hypot(self._hl, self._hw) + self.cfg.padding_m
+        reach = horizon_m + self.reach_m + self.cfg.padding_m
         if far.size:
             d2 = (far[:, 0] - pose.x) ** 2 + (far[:, 1] - pose.y) ** 2
             far = far[d2 <= reach * reach]
@@ -387,11 +542,11 @@ class FootprintGuard:
         return int(idx[0]) * (ang / len(poses))
 
     def clearance(self, pose: Pose2D, pts: np.ndarray) -> float:
-        """Distance from the (unpadded) body rectangle to the nearest point."""
+        """Distance from the (unpadded) body to the nearest point."""
         return self.nearest(pose, pts)[0]
 
     def nearest(self, pose: Pose2D, pts: np.ndarray) -> Tuple[float, float, float]:
-        """(distance from body rectangle, body-frame x, y) of the nearest point."""
+        """(distance from the body, body-frame x, y) of the nearest point."""
         if pts.size == 0:
             return math.inf, math.nan, math.nan
         dx = pts[:, 0] - pose.x
@@ -402,6 +557,10 @@ class FootprintGuard:
         bx = np.abs(fx) - self._hl
         by = np.abs(fy) - self._hw
         d = np.hypot(np.maximum(bx, 0.0), np.maximum(by, 0.0))
+        parts = self._refresh_parts()
+        if len(parts):
+            sd = _parts_signed_dist(fx[None, :], fy[None, :], parts)[0]
+            d = np.minimum(d, np.maximum(sd, 0.0))
         i = int(np.argmin(d))
         return float(d[i]), float(fx[i]), float(fy[i])
 
