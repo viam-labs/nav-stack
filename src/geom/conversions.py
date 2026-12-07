@@ -244,6 +244,10 @@ class OdomReading:
         None  # body-frame horizontal linear accel, gravity removed (m/s^2)
     )
     ay: Optional[float] = None
+    # Gyro yaw summed by the background odometry sampler (rad, unbounded): the
+    # turn between two samples is the change in this, integrated at the
+    # sampler's rate, not vtheta times however long the SLAM tick took.
+    yaw_integrated: Optional[float] = None
 
 
 def _angle_to_rad(value: float) -> float:

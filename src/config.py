@@ -823,6 +823,12 @@ class SlamConfig:
     # matching stays throttled separately (``match_period_s`` ≈ 0.3 s).
     scan_rate_hz: float = 10.0
     odom_rate_hz: float = 10.0
+    # Builtin SLAM reads the movement sensor in its own loop at this rate,
+    # apart from the SLAM tick, and sums the gyro between real readings. A
+    # slow tick (two big point clouds on a busy computer) then no longer
+    # stretches one turn-rate sample across half a second. 0 reads once per
+    # tick, as before.
+    odom_sample_hz: float = 20.0
     sensor_read_timeout_s: float = 10.0
     # External-SLAM navigation (navigation-external) poll rates (unused by builtin
     # slam; retained for config compatibility).
@@ -1517,6 +1523,11 @@ class SlamConfig:
             overrides["scan_rate_hz"] = _positive_hz(d["scan_rate_hz"], "scan_rate_hz")
         if "odom_rate_hz" in d:
             overrides["odom_rate_hz"] = _positive_hz(d["odom_rate_hz"], "odom_rate_hz")
+        if "odom_sample_hz" in d:
+            sample_hz = float(d["odom_sample_hz"])
+            if not 0.0 <= sample_hz <= 100.0:
+                raise ValueError("odom_sample_hz must be 0 (off) to 100")
+            overrides["odom_sample_hz"] = sample_hz
         if "mapping_revisit_slice_bands" in d:
             overrides["mapping_revisit_slice_bands"] = [
                 [float(pair[0]), float(pair[1])]
