@@ -28,8 +28,8 @@ from ..geom import conversions as conv
 from ..nav.localize.global_localize import OccupancyMap
 from ..nav.localize.pose_jump_gate import PoseJumpGate
 from ..nav.stores.maps import MapStore
-from . import calibration as sensor_cal
 from . import (
+    band_store,
     graph_store,
     loop_closure,
     map_health,
@@ -38,6 +38,7 @@ from . import (
     scan_change,
     scan_match,
 )
+from . import calibration as sensor_cal
 from . import occupancy as occ
 from . import pose_graph as pg
 from .io_sensors import BuiltinSensors
@@ -135,6 +136,11 @@ class BuiltinSlamEngine:
         # Height slices painted while mapping. The published ``_grid`` is their
         # union, so a lidar beam cannot clear a camera hit at another height.
         self._height_bands: dict = {}
+        # True while every height grid holds only what was drawn at that
+        # height. A map resumed without its saved height grids starts with
+        # the whole collapsed map in the lowest one, and a render on a
+        # collapsed base does the same: neither is saved as height grids.
+        self._bands_clean = True
         # Scans captured during an in-place spin, painted once it stops.
         self._spin_hold: list = []
         self._pose = conv.Pose2D(0.0, 0.0, 0.0)
@@ -324,6 +330,8 @@ class BuiltinSlamEngine:
         self._graph_base: Optional[LogOddsGrid] = None
         # Grid as this mapping session found it (health scores against it).
         self._session_baseline: Optional[LogOddsGrid] = None
+        # Its height grids, when they were saved with it: trust judges those.
+        self._session_baseline_bands: Optional[dict] = None
         # Keyframes reloaded from the saved map: nodes [0, frozen) are fixed
         # reference geometry for live loop closure / revisit.
         self._graph_frozen = 0
@@ -523,6 +531,7 @@ class BuiltinSlamEngine:
                 if loaded is not None:
                     self._grid = loaded
                     self._height_bands = {}
+                    self._bands_clean = True
                     self._invalidate_occ_cache()
                     self._generation += 1
                     self._log(f"loaded occupancy map from {map_dir}")
@@ -534,6 +543,7 @@ class BuiltinSlamEngine:
                     # Fresh mapping session.
                     self._grid = occ.empty_grid(resolution=self._cfg.map.resolution)
                     self._height_bands = {}
+                    self._bands_clean = True
                     self._pose = conv.Pose2D(0.0, 0.0, 0.0)
                     self._last_odom_pose = None
                     self._last_odom_heading = None
@@ -541,7 +551,13 @@ class BuiltinSlamEngine:
                     self._generation += 1
             self._reset_graph_locked()
             if mode == MODE_MAPPING and loaded is not None and map_dir is not None:
+                self._load_bands_locked(Path(map_dir))
                 self._resume_keyframes_locked(Path(map_dir))
+                if self._height_bands:
+                    self._session_baseline_bands = {
+                        band: occ.copy_grid(grid)
+                        for band, grid in self._height_bands.items()
+                    }
             self._reset_lidar_odom_locked()
             if mode == MODE_LOCALIZING:
                 self._seed_localize_pending = True
@@ -744,6 +760,11 @@ class BuiltinSlamEngine:
         with self._lock:
             # Post-clear (and post-render) grid is the new session truth.
             self._session_baseline = occ.copy_grid(self._grid)
+            self._session_baseline_bands = (
+                {band: occ.copy_grid(g) for band, g in self._height_bands.items()}
+                if self._bands_clean and len(self._height_bands) >= 2
+                else None
+            )
             self._map_health_base_src = None
             self._map_health_base_cells = None
             self._map_health_base = None
@@ -881,6 +902,50 @@ class BuiltinSlamEngine:
             else None
         )
         self._session_baseline = self._graph_base
+        self._session_baseline_bands = None
+
+    # Saved height grids are used only when, collapsed, their walls are the
+    # image's walls: a save writes both from one state, so they differ only
+    # where float16 rounding lands on the wall threshold.
+    _BANDS_MAX_MISMATCH = 0.02
+
+    def _load_bands_locked(self, map_dir: Path) -> None:
+        """Resume on the height grids saved with this map, when they match it."""
+        from .height_bands import compress_bands
+
+        bands = band_store.load_bands(
+            map_dir,
+            image_sha1=graph_store.file_sha1(Path(map_dir) / "map.pgm"),
+            resolution=float(self._grid.resolution),
+        )
+        if not bands or len(bands) < 2:
+            return
+        image = occ.to_occupancy_int16(self._grid) >= 50
+        collapsed = compress_bands(bands)
+        walls = (
+            map_health.align_grid(
+                occ.to_occupancy_int16(collapsed),
+                origin_x=float(collapsed.origin_x),
+                origin_y=float(collapsed.origin_y),
+                shape=image.shape,
+                to_origin_x=float(self._grid.origin_x),
+                to_origin_y=float(self._grid.origin_y),
+                resolution=float(self._grid.resolution),
+            )
+            >= 50
+        )
+        differ = float(np.count_nonzero(walls != image)) / max(
+            1, int(np.count_nonzero(image))
+        )
+        if differ > self._BANDS_MAX_MISMATCH:
+            self._log(
+                f"{band_store.BANDS_FILENAME} does not match map.pgm "
+                f"({differ:.0%} of walls differ); resuming on the collapsed map"
+            )
+            return
+        self._height_bands = bands
+        self._bands_clean = True
+        self._log(f"resumed {len(bands)} height grids from {band_store.BANDS_FILENAME}")
 
     def _resume_keyframes_locked(self, map_dir: Path) -> None:
         """Reload saved keyframes as fixed graph nodes (mapping resume)."""
@@ -914,19 +979,23 @@ class BuiltinSlamEngine:
         self._graph_base = saved.base
         # Re-apply clears/marks onto the loaded PGM.
         edits = []
+        # The saved height grids get the same edits as the image.
+        grids = [self._grid, *self._height_bands.values()]
         for edit in saved.edits:
+            for grid in grids:
+                if edit[0] == "clear_box" and len(edit) == 5:
+                    # Saved before clears carried a seq, when band paint could
+                    # refill the hole with the old walls: wipe it, and erase
+                    # every loaded keyframe there on re-render.
+                    occ.clear_rect(grid, *edit[1:5])
+                elif edit[0] == "clear_box":
+                    # Walls in the hole were remapped after the clear. Only its
+                    # free cells go back to unjudged for scan matching.
+                    occ.clear_rect(grid, *edit[1:5], keep_walls=True)
+                else:
+                    self._apply_grid_edit(grid, edit)
             if edit[0] == "clear_box" and len(edit) == 5:
-                # Saved before clears carried a seq, when band paint could
-                # refill the hole with the old walls: wipe it, and erase every
-                # loaded keyframe there on re-render.
-                occ.clear_rect(self._grid, *edit[1:5])
                 edit = (*edit, int(saved.last_seq))
-            elif edit[0] == "clear_box":
-                # Walls in the hole were remapped after the clear. Only its
-                # free cells go back to unjudged for scan matching.
-                occ.clear_rect(self._grid, *edit[1:5], keep_walls=True)
-            else:
-                self._apply_grid_edit(self._grid, edit)
             edits.append(edit)
         self._grid_edits = edits
         self._grid_edits_saved = len(self._grid_edits)
@@ -1422,6 +1491,8 @@ class BuiltinSlamEngine:
             # Live paint rebuilds ``_grid`` from these; the old bands would
             # put back the walls this render moved.
             self._height_bands = bands
+            # A render on a collapsed base puts that map in the lowest height.
+            self._bands_clean = base is None
             self._generation += 1
             self._invalidate_occ_cache()
             self._last_loop_rebuild_at = time.monotonic()
@@ -1517,6 +1588,7 @@ class BuiltinSlamEngine:
             )
             base = self._session_baseline
             base_cells = None
+            base_bands = None
             base_origin = (0.0, 0.0)
             if base is not self._map_health_base_src:
                 self._map_health_base_src = base
@@ -1525,14 +1597,56 @@ class BuiltinSlamEngine:
                 if base is not None and abs(float(base.resolution) - res) < 1e-9:
                     base_cells = occ.to_occupancy_int16(base)
                     base_origin = (float(base.origin_x), float(base.origin_y))
+                    saved_bands = self._session_baseline_bands
+                    if saved_bands is not None and len(saved_bands) >= 2:
+                        base_bands = dict(saved_bands)
         try:
             if base_cells is not None:
-                base_health = map_health.assess_occupancy(
-                    base_cells,
-                    resolution=res,
-                    origin_x=base_origin[0],
-                    origin_y=base_origin[1],
-                )
+                # With the map's height grids, judge it as it was drawn: one
+                # height at a time, as the live check does. Collapsed, a wall
+                # and a desk edge at another height read as a doubled wall.
+                if base_bands is not None:
+                    base_health, _rows = map_health.assess_heights(
+                        {
+                            band: map_health.align_grid(
+                                occ.to_occupancy_int16(band_grid),
+                                origin_x=float(band_grid.origin_x),
+                                origin_y=float(band_grid.origin_y),
+                                shape=base_cells.shape,
+                                to_origin_x=base_origin[0],
+                                to_origin_y=base_origin[1],
+                                resolution=res,
+                            )
+                            for band, band_grid in base_bands.items()
+                            if abs(float(band_grid.resolution) - res) < 1e-9
+                        },
+                        resolution=res,
+                        origin_x=base_origin[0],
+                        origin_y=base_origin[1],
+                    )
+                    base_rule = "per_height"
+                else:
+                    base_health = map_health.assess_occupancy(
+                        base_cells,
+                        resolution=res,
+                        origin_x=base_origin[0],
+                        origin_y=base_origin[1],
+                    )
+                    base_rule = "collapsed"
+                    if base_health.ghost_frac >= map_health._DEGRADING_GHOST:
+                        # Saved without its height grids (before they were
+                        # kept): judge the heights its keyframes drew instead.
+                        drawn = self._baseline_heights_from_keyframes(
+                            base_cells.shape, base_origin, res
+                        )
+                        if drawn is not None:
+                            base_health, _rows = map_health.assess_heights(
+                                drawn,
+                                resolution=res,
+                                origin_x=base_origin[0],
+                                origin_y=base_origin[1],
+                            )
+                            base_rule = "per_height_keyframes"
                 self._map_health_base_cells = base_cells
                 # Doubled walls distrust the resume even when the live status
                 # was capped at watch. Angle scatter alone does not: a floor
@@ -1543,11 +1657,13 @@ class BuiltinSlamEngine:
                 self._map_health_base = {
                     **base_health.as_dict(),
                     "trusted": trusted,
+                    "rule": base_rule,
                     "origin_x": base_origin[0],
                     "origin_y": base_origin[1],
                 }
                 self._log(
-                    f"map health baseline (loaded map) {base_health.status} "
+                    f"map health baseline (loaded map, "
+                    f"{base_rule.replace('_', ' ')}) {base_health.status} "
                     f"ghost={base_health.ghost_frac:.2f} "
                     f"angle_std={base_health.angle_std_deg:.1f}deg; "
                     "scoring only walls this session adds"
@@ -2258,7 +2374,19 @@ class BuiltinSlamEngine:
                 else None
             )
             new_edits = list(self._grid_edits[self._grid_edits_saved :])
+            bands = (
+                dict(self._height_bands)
+                if self._bands_clean and len(self._height_bands) >= 2
+                else None
+            )
         out: dict = {"keyframes": "none"}
+        try:
+            out["height_bands"] = self._write_bands(
+                map_dir, sha, old_sha, res, bands, new_edits, mode
+            )
+        except Exception as exc:  # noqa: BLE001
+            out["height_bands"] = "failed"
+            self._log(f"save height grids failed: {exc}")
         if keep_keyframes:
             try:
                 out["keyframes"] = self._write_keyframes(
@@ -2321,6 +2449,36 @@ class BuiltinSlamEngine:
             "edits": list(self._grid_edits),
         }
 
+    def _write_bands(
+        self,
+        map_dir: Path,
+        sha: str,
+        old_sha: Optional[str],
+        res: float,
+        bands: Optional[dict],
+        new_edits: list,
+        mode: str,
+    ) -> str:
+        """Write the height grids with the image, or drop a file that no longer fits."""
+        if bands is not None:
+            band_store.save_bands(map_dir, bands, image_sha1=sha)
+            return "saved"
+        if mode == MODE_MAPPING:
+            # One height, or the collapsed map is in the lowest height grid.
+            return "removed" if band_store.remove_bands(map_dir) else "none"
+        if sha == old_sha:
+            return "kept"
+        # Not mapping: carry the saved grids over to the re-saved image with
+        # the obstacle edits made since the map was loaded.
+        saved = band_store.load_bands(map_dir, image_sha1=old_sha, resolution=res)
+        if saved is None:
+            return "removed" if band_store.remove_bands(map_dir) else "none"
+        for edit in new_edits:
+            for grid in saved.values():
+                self._apply_grid_edit(grid, edit)
+        band_store.save_bands(map_dir, saved, image_sha1=sha)
+        return "updated"
+
     def _write_keyframes(
         self,
         map_dir: Path,
@@ -2358,7 +2516,12 @@ class BuiltinSlamEngine:
     # -- map repair ------------------------------------------------------------
     _REPAIR_MIN_NODES = 12
     _REPAIR_BACKUP_DIR = "pre_repair"
-    _REPAIR_FILES = ("map.pgm", "map.yaml", graph_store.KEYFRAMES_FILENAME)
+    _REPAIR_FILES = (
+        "map.pgm",
+        "map.yaml",
+        graph_store.KEYFRAMES_FILENAME,
+        band_store.BANDS_FILENAME,
+    )
 
     def start_repair(
         self, map_dir: Optional[Path], *, apply="auto", reason: str = "manual"
@@ -2603,6 +2766,49 @@ class BuiltinSlamEngine:
             self.save_map(map_dir, repair=False)
             out["saved"] = True
         return out
+
+    def _baseline_heights_from_keyframes(
+        self, shape: tuple, origin: tuple, res: float
+    ) -> Optional[dict]:
+        """Per-height cells of the resumed map, drawn from its saved keyframes.
+
+        Only when those keyframes drew the whole map (no older flat base under
+        them) at more than one height. Returned in the baseline's frame.
+        """
+        with self._lock:
+            frozen = int(self._graph_frozen)
+            if frozen < 2 or self._graph_base is not None:
+                return None
+            snap = self._graph.snapshot()
+            edits = list(self._grid_edits)
+        heights = {s.band for i in range(frozen) for s in snap.scans[i]}
+        if len(heights) < 2:
+            return None
+        bands: dict = {}
+        with self._doing("height check of the resumed map"):
+            pg.render_grid(
+                snap,
+                resolution=res,
+                nodes=range(frozen),
+                clears=self._render_clears(edits),
+                bands_out=bands,
+                progress=self._yield_cpu,
+            )
+        out = {}
+        for band, grid in bands.items():
+            for edit in edits:
+                if not self._seq_scoped(edit):
+                    self._apply_grid_edit(grid, edit)
+            out[band] = map_health.align_grid(
+                occ.to_occupancy_int16(grid),
+                origin_x=float(grid.origin_x),
+                origin_y=float(grid.origin_y),
+                shape=shape,
+                to_origin_x=origin[0],
+                to_origin_y=origin[1],
+                resolution=res,
+            )
+        return out or None
 
     def _assess_render(
         self,
@@ -4985,10 +5191,12 @@ class BuiltinSlamEngine:
             stored = dict(self._height_bands)
         drawn = []
         touched: list = []
+        seeded_from_grid = False
         if prepared[0][3]:
             bands = {b: occ.copy_grid(g) for b, g in stored.items()}
             if not bands and np.any(np.abs(src.log_odds) > 0.05):
                 bands[0] = occ.copy_grid(src)
+                seeded_from_grid = True
             for scan, pose_snap, now, band_scans in prepared:
                 self._insert_band_scans(
                     bands,
@@ -5031,6 +5239,8 @@ class BuiltinSlamEngine:
             self._grid = painted
             if bands is not None:
                 self._height_bands = bands
+                if seeded_from_grid:
+                    self._bands_clean = False
             for scan, pose_snap, now, primary, extras, primary_band in drawn:
                 self._last_insert_pose = pose_snap
                 self._last_insert_at = now
