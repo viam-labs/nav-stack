@@ -230,3 +230,118 @@ def test_a_step_the_gyro_did_not_see_is_still_refused(tmp_path):
     )
     assert turned == pytest.approx(0.0, abs=0.5)
     assert any("rejected odom jump" in line for line in said)
+
+
+# --- the heading sensor ------------------------------------------------------
+
+
+class _SlowHeading:
+    """A heading sensor whose every call takes a while (TF lookups on G2-Genie)."""
+
+    def __init__(self, yaw_deg: float, delay_s: float = 0.2):
+        self.yaw_deg = yaw_deg
+        self.delay_s = delay_s
+        self.calls = 0
+        self.property_calls = 0
+
+    async def _wait(self):
+        self.calls += 1
+        await asyncio.sleep(self.delay_s)
+
+    async def get_properties(self):
+        from types import SimpleNamespace
+
+        self.property_calls += 1
+        await self._wait()
+        return SimpleNamespace(
+            orientation_supported=True, compass_heading_supported=False
+        )
+
+    async def get_orientation(self):
+        from types import SimpleNamespace
+
+        await self._wait()
+        return SimpleNamespace(o_x=0.0, o_y=0.0, o_z=1.0, theta=self.yaw_deg)
+
+    async def get_readings(self):
+        await self._wait()
+        return {}
+
+    async def get_angular_velocity(self):
+        from types import SimpleNamespace
+
+        await self._wait()
+        return SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+
+def test_the_sampler_reads_the_heading_and_the_tick_never_waits_for_it():
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    class Reader:
+        async def read(self):
+            return conv.OdomReading(0.0, 0.1, 0.0, pose=conv.Pose2D(0.0, 0.0, 0.0))
+
+    heading = _SlowHeading(-41.198)
+    cfg = SlamConfig.from_dict(
+        {"base": "b", "lidar": "f", "movement_sensor": "imu", "heading_sensor": "imu"}
+    )
+    sensors = BuiltinSensors(
+        cfg=cfg,
+        cameras={},
+        movement_sensor=object(),
+        heading_sensor=heading,
+        shm_lidar=None,
+        loop=loop,
+        odom_reader=Reader(),
+    )
+
+    def _no_blocking_call(*_args, **_kwargs):
+        raise AssertionError("the tick waited on the module loop")
+
+    sensors._run = _no_blocking_call  # noqa: SLF001
+    try:
+        slowest = 0.0
+        got = None
+        deadline = time.monotonic() + 3.0
+        while got is None and time.monotonic() < deadline:
+            t0 = time.monotonic()
+            got = sensors.get_odom()
+            slowest = max(slowest, time.monotonic() - t0)
+            time.sleep(0.05)
+        assert got is not None
+        # Four 0.2 s calls per heading read; the tick still returns at once.
+        assert slowest < 0.05
+        assert math.degrees(got.heading_rad) == pytest.approx(-41.198, abs=1e-3)
+        assert math.degrees(got.pose.theta) == pytest.approx(-41.198, abs=1e-3)
+        assert got.yaw_integrated is not None
+        status = sensors.odom_status()["sampler"]
+        assert status["reads_heading"] is True
+        assert status["heading_failures"] == 0
+
+        # Turn rate, orientation and readings are asked at the same time, with
+        # the wheels, and the properties only once: a sample takes one 0.2 s
+        # call, not four in a row (G2-Genie had dropped from 20 Hz to 8).
+        before = status["samples"]
+        time.sleep(1.5)
+        after = sensors.odom_status()["sampler"]["samples"]
+        assert after - before >= 5
+        assert heading.property_calls == 1
+    finally:
+        sensors.close()
+        time.sleep(0.1)  # let the cancelled sampler unwind before the loop stops
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        loop.close()
+
+
+def test_merging_a_heading_keeps_the_sampled_yaw():
+    reading = conv.OdomReading(
+        0.0, 0.2, 0.1, pose=conv.Pose2D(1.0, 2.0, 0.0), ax=0.3, yaw_integrated=0.5
+    )
+    merged = conv.merge_odom_heading(reading, 1.0)
+    assert merged.heading_rad == 1.0
+    assert merged.pose == conv.Pose2D(1.0, 2.0, 1.0)
+    assert merged.yaw_integrated == 0.5
+    assert merged.ax == 0.3

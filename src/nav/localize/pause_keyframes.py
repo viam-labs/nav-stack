@@ -96,6 +96,23 @@ class PauseKeyframeStore:
     def clear(self) -> None:
         self._frames.clear()
 
+    def snapshot(self) -> "PauseKeyframeStore":
+        """A copy to match against while the store keeps taking keyframes.
+
+        Keyframes are never changed once stored, so a copy of the list is
+        enough.
+        """
+        copy = PauseKeyframeStore(
+            min_spacing_m=self.min_spacing_m,
+            min_spacing_deg=self.min_spacing_deg,
+            max_keyframes=self.max_keyframes,
+            match_tol_m=self.match_tol_m,
+            xy_offsets_m=self.xy_offsets_m,
+            yaw_step_deg=self.yaw_step_deg,
+        )
+        copy._frames = list(self._frames)
+        return copy
+
     def add(
         self,
         pose: conv.Pose2D,
@@ -235,3 +252,17 @@ class PauseKeyframeStore:
             "max": self.max_keyframes,
             "min_spacing_m": self.min_spacing_m,
         }
+
+
+def match_outside_lock(
+    lock, store: PauseKeyframeStore, *args, **kwargs
+) -> Optional[KeyframeMatchResult]:
+    """``store.match`` against a copy, holding ``lock`` only to copy it.
+
+    Matching against every keyframe takes seconds on a busy robot. Held for
+    the whole match, the lock stalled the SLAM loop, which records a keyframe
+    through it at every stop: 3.6 and 5.9 s on G2-Genie (2026-12-07).
+    """
+    with lock:
+        frozen = store.snapshot()
+    return frozen.match(*args, **kwargs)

@@ -205,7 +205,8 @@ def test_save_map_uploads_maps_with_a_to_and_on_request(tmp_path):
     assert office["registry"]["package"] == f"{ORG}/office-map"
     assert "registry" not in lab
     assert once["registry"]["package"] == f"{ORG}/lab-copy"
-    assert [c["name"] for c in fake.calls] == ["office-map", "lab-copy"]
+    # Two maps upload side by side, so either may finish first.
+    assert sorted(c["name"] for c in fake.calls) == ["lab-copy", "office-map"]
 
 
 def test_a_new_from_folder_alone_does_not_restart_slam(tmp_path):

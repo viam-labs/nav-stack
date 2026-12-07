@@ -31,9 +31,40 @@ from .models.wit_imu import WitImu
 _GIL_SWITCH_INTERVAL_S = 0.0005
 
 
+def stop_parent_connection_check(parent: object) -> bool:
+    """Stop the SDK's periodic check on the module's viam-server connection.
+
+    The SDK pings its parent every 10 s, three tries of 1 s each, and on a
+    miss closes the channel, failing every call in flight, then reconnects.
+    A module's parent is viam-server over a local socket, and viam-server
+    restarts the module if it goes away, so the check only ever fires
+    falsely: when SLAM's numeric work starves this process's event loop for
+    a few seconds. On G2-Genie (2026-12-07) that closed the channel under a
+    Base.SetVelocity mid-drive, and the chassis drove its last twist for
+    1.3 s with nothing steering it.
+    """
+    task = getattr(parent, "_check_connection_task", None)
+    if task is None or task.done():
+        return False
+    task.cancel()
+    return True
+
+
+class NavStackModule(Module):
+    """``Module`` whose connection to viam-server is never dropped by a missed ping."""
+
+    async def _connect_to_parent(self):
+        await super()._connect_to_parent()
+        if stop_parent_connection_check(self.parent):
+            self.logger.info(
+                "module: parent connection check off; viam-server restarts the "
+                "module if the connection really goes"
+            )
+
+
 async def main() -> None:
     sys.setswitchinterval(_GIL_SWITCH_INTERVAL_S)
-    module = Module.from_args()
+    module = NavStackModule.from_args()
     from .runtime import set_module
 
     set_module(module)

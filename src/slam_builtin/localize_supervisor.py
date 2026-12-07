@@ -19,6 +19,7 @@ from viam.utils import ValueTypes
 
 from ..config import MODE_LOCALIZING, MODE_MAPPING, SlamConfig
 from ..geom import conversions as conv
+from ..nav.localize import pause_keyframes
 from ..nav.localize.global_localize import GlobalLocalizeResult
 from ..nav.localize.pose_jump_gate import (
     candidate_beats_previous,
@@ -211,13 +212,17 @@ class LocalizeSupervisor:
             store = self.host._pause_keyframes
 
             def _kf_match(radius: Optional[float]):
-                with self.host._keyframe_lock:
-                    return store.match(
-                        scan,
-                        band_points,
-                        hint=current,
-                        search_radius_m=radius,
-                    )
+                # The lock only while copying: the SLAM loop records a
+                # keyframe through it at every stop and must not wait out a
+                # seconds-long match.
+                return pause_keyframes.match_outside_lock(
+                    self.host._keyframe_lock,
+                    store,
+                    scan,
+                    band_points,
+                    hint=current,
+                    search_radius_m=radius,
+                )
 
             kf = await asyncio.to_thread(_kf_match, cfg.mapping_revisit_wide_radius_m)
             scope = "near"

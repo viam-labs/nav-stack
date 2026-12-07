@@ -829,6 +829,11 @@ class SlamConfig:
     # stretches one turn-rate sample across half a second. 0 reads once per
     # tick, as before.
     odom_sample_hz: float = 20.0
+    # With a movement sensor that reports wheel speed: while the wheels say the
+    # robot is still and the gyro shows no real turn, hold the heading and
+    # learn the gyro's zero, then take that zero off every reading. A parked
+    # robot's heading otherwise creeps with the gyro's bias.
+    gyro_still_bias: bool = True
     sensor_read_timeout_s: float = 10.0
     # External-SLAM navigation (navigation-external) poll rates (unused by builtin
     # slam; retained for config compatibility).
@@ -1523,6 +1528,8 @@ class SlamConfig:
             overrides["scan_rate_hz"] = _positive_hz(d["scan_rate_hz"], "scan_rate_hz")
         if "odom_rate_hz" in d:
             overrides["odom_rate_hz"] = _positive_hz(d["odom_rate_hz"], "odom_rate_hz")
+        if "gyro_still_bias" in d:
+            overrides["gyro_still_bias"] = bool(d["gyro_still_bias"])
         if "odom_sample_hz" in d:
             sample_hz = float(d["odom_sample_hz"])
             if not 0.0 <= sample_hz <= 100.0:

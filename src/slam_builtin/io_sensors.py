@@ -153,6 +153,9 @@ class BuiltinSensors:
         self._sample_prev_vtheta = 0.0
         self._sample_yaw = 0.0
         self._sample_max_gap_s = 0.0
+        self._heading_failures = 0
+        # The heading sensor's get_properties(), fetched once.
+        self._heading_props = None
         self._imu_shm: Optional[imushm.Reader] = None
         if cfg.imu_shm_name:
             try:
@@ -568,6 +571,8 @@ class BuiltinSensors:
                 d = debug()
                 out["last_sample_gap_s"] = d.get("last_sample_gap_s")
                 out["gap_hold_events"] = d.get("gap_hold_events")
+                if d.get("gyro") is not None:
+                    out["gyro"] = d.get("gyro")
             except Exception:  # noqa: BLE001
                 pass
         if self._sample_hz > 0.0:
@@ -582,6 +587,8 @@ class BuiltinSensors:
                     "samples": self._sample_seq,
                     # Longest time between two readings since the last status.
                     "max_gap_s": round(self._sample_max_gap_s, 3),
+                    "reads_heading": self._sampler_reads_heading(),
+                    "heading_failures": self._heading_failures,
                 }
                 self._sample_max_gap_s = 0.0
         return out
@@ -589,6 +596,33 @@ class BuiltinSensors:
     # Never integrate the gyro across more than this: past it the reading that
     # ends the gap says nothing about what the body did inside it.
     _SAMPLE_MAX_INTEGRATE_S = 3.0
+
+    # A heading read slower than this is skipped for that sample: the wheel
+    # reading still counts.
+    _HEADING_READ_TIMEOUT_S = 1.0
+
+    async def _read_heading_safely(self) -> Optional[tuple]:
+        try:
+            return await asyncio.wait_for(
+                self._read_heading(), timeout=self._HEADING_READ_TIMEOUT_S
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - counted; the sample goes without it
+            self._heading_failures += 1
+            return None
+
+    def _sampler_reads_heading(self) -> bool:
+        """The sampler merges the heading sensor, not the tick.
+
+        Fresh IMU shm is read on the tick as before: it never touches the
+        event loop.
+        """
+        return (
+            self._sample_hz > 0.0
+            and self._heading is not None
+            and self._imu_shm is None
+        )
 
     def _take_sample(self) -> Optional[conv.OdomReading]:
         """The newest sampler reading not yet handed to the tick, else None."""
@@ -623,10 +657,21 @@ class BuiltinSensors:
             started = loop.time()
             with self._sample_lock:
                 self._sample_read_at = time.monotonic()
+            heading = None
             try:
-                sample = await asyncio.wait_for(
-                    self._read_odom_wheels(), timeout=self._ODOM_STUCK_S
-                )
+                if self._sampler_reads_heading():
+                    # Odometry and heading at the same time: one round trip,
+                    # and the heading is from the moment of the odometry.
+                    sample, heading = await asyncio.wait_for(
+                        asyncio.gather(
+                            self._read_odom_wheels(), self._read_heading_safely()
+                        ),
+                        timeout=self._ODOM_STUCK_S,
+                    )
+                else:
+                    sample = await asyncio.wait_for(
+                        self._read_odom_wheels(), timeout=self._ODOM_STUCK_S
+                    )
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
@@ -635,6 +680,8 @@ class BuiltinSensors:
             except Exception:  # noqa: BLE001 - keep sampling; counted
                 self._odom_failures += 1
                 sample = None
+            if sample is not None and heading is not None:
+                sample = self._merge_heading(sample, heading)
             if sample is not None:
                 self._record_sample(sample, time.monotonic())
             else:
@@ -679,7 +726,11 @@ class BuiltinSensors:
                 else self._poll_odom_wheels()
             )
             if sample is not None:
-                headed = self._apply_heading_prefer_shm(sample)
+                headed = (
+                    sample
+                    if self._sampler_reads_heading()
+                    else self._apply_heading_prefer_shm(sample)
+                )
                 if headed is not None:
                     self._odom_source = "wheels"
                     return headed
@@ -810,24 +861,50 @@ class BuiltinSensors:
 
         ``gyro_z_deg_s`` is always reported for diagnostics when readable.
         """
-        from ..odom.source import read_typed_heading
-
-        cfg = self._cfg
         if self._heading is None:
             self._heading_debug = {"source": "none", "heading_rad": None}
             return sample
+        return self._merge_heading(sample, await self._read_heading())
+
+    async def _read_heading(self) -> tuple:
+        """One heading-sensor reading: (now, turn rate, yaw, source, debug).
+
+        The turn rate and the absolute yaw are asked at the same time, and the
+        sensor's properties only once: on G2-Genie every call was a TF lookup,
+        and four of them in a row had slowed odometry sampling from 20 Hz to 8.
+        """
+        from ..odom.source import read_typed_heading
 
         now = time.monotonic()
+        if self._heading_props is None:
+            try:
+                self._heading_props = await self._heading.get_properties()
+            except Exception:  # noqa: BLE001 - read_typed_heading asks again
+                self._heading_props = None
+        av, typed = await asyncio.gather(
+            self._heading.get_angular_velocity(),
+            read_typed_heading(self._heading, props=self._heading_props),
+            return_exceptions=True,
+        )
         gz_rad_s: Optional[float] = None
-        try:
-            av = await self._heading.get_angular_velocity()
+        if not isinstance(av, BaseException):
             # wit-motion / Viam: AngularVelocity is degrees/sec.
             gz_rad_s = math.radians(float(getattr(av, "z", 0.0) or 0.0))
-        except Exception:  # noqa: BLE001
-            gz_rad_s = None
+        elif isinstance(av, asyncio.CancelledError):
+            raise av
+        if isinstance(typed, BaseException):
+            if isinstance(typed, asyncio.CancelledError):
+                raise typed
+            return now, gz_rad_s, None, "none", {"heading_error": repr(typed)}
+        ahrs_yaw, ahrs_source, heading_dbg = typed
+        return now, gz_rad_s, ahrs_yaw, ahrs_source, dict(heading_dbg)
 
-        ahrs_yaw, ahrs_source, heading_dbg = await read_typed_heading(self._heading)
-        heading_dbg = dict(heading_dbg)
+    def _merge_heading(
+        self, sample: conv.OdomReading, reading: tuple
+    ) -> conv.OdomReading:
+        """Fold one ``_read_heading`` result into ``sample``."""
+        cfg = self._cfg
+        now, gz_rad_s, ahrs_yaw, ahrs_source, heading_dbg = reading
         if gz_rad_s is not None:
             heading_dbg["gyro_z_deg_s"] = round(math.degrees(gz_rad_s), 3)
 
@@ -853,15 +930,7 @@ class BuiltinSensors:
             raw = float(self._gyro_heading_rad)
             source = "gyro_integrated"
             vtheta = -gz_rad_s if cfg.heading_sensor_invert else gz_rad_s
-            sample = conv.OdomReading(
-                sample.vx,
-                sample.vy,
-                vtheta,
-                pose=sample.pose,
-                heading_rad=sample.heading_rad,
-                ax=sample.ax,
-                ay=sample.ay,
-            )
+            sample = replace(sample, vtheta=vtheta)
         else:
             self._heading_debug = {
                 "source": "none",
