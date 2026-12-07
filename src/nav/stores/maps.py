@@ -9,6 +9,7 @@ Layout on disk::
             metadata.json          # name, times, locations, zones, routes (record.py)
             map.yaml / map.pgm     # occupancy grid
             keyframes.npz          # builtin pose graph saved with map.pgm
+            height_bands.npz       # builtin per-height grids saved with map.pgm
             vision_keyframes.npz   # camera keyframes for lost-pose recovery
             pre_repair/            # files replaced by the last map repair
             last_pose.json         # last known map pose (module restart seed)
@@ -87,6 +88,7 @@ class MapHandle:
             self.occupancy_yaml_path,
             self.root / "map.pgm",
             self.root / "keyframes.npz",
+            self.root / "height_bands.npz",
             # Written by builds that stored vision landmarks; nothing reads it.
             self.root / "embedding_landmarks.npz",
             self.root / "place_index.npz",

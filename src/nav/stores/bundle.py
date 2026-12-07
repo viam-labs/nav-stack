@@ -9,6 +9,8 @@ one folder:
   Bundles made by copying an older map folder may carry ``locations.json``,
   ``zones.json`` and ``routes.json`` instead; those are read the same way.
 * ``keyframes.npz``: the pose graph saved with that exact ``map.pgm``.
+* ``height_bands.npz``: with lidars at several heights, each height's grid,
+  saved with that exact ``map.pgm``.
 * ``vision_keyframes.npz``: camera keyframes for finding a lost robot. Matches
   the cameras that recorded it, so export leaves it out unless asked.
 * ``last_pose.json``: where the robot was. Only right on the robot that made it,
@@ -38,7 +40,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
-from ...slam_builtin import graph_store
+from ...slam_builtin import band_store, graph_store
 from ..localize.global_localize import load_occupancy_from_map_dir, parse_map_yaml
 from .maps import MapStore, validate_map_name
 from .record import FILENAME as RECORD_FILENAME
@@ -46,6 +48,7 @@ from .record import SAVE_TO_KEY, SECTIONS, MapRecord
 
 GRID_FILES = ("map.pgm", "map.yaml")
 KEYFRAMES_FILE = graph_store.KEYFRAMES_FILENAME
+BANDS_FILE = band_store.BANDS_FILENAME
 CAMERA_FILE = "vision_keyframes.npz"
 POSE_FILE = "last_pose.json"
 LEGACY_RECORD_FILES = tuple(f"{section}.json" for section in SECTIONS)
@@ -56,7 +59,7 @@ def _now_stamp() -> str:
 
 
 def _keyframes_image_sha1(path: Path) -> Optional[str]:
-    """The ``map.pgm`` hash a ``keyframes.npz`` was saved with, or None."""
+    """The ``map.pgm`` hash a ``keyframes.npz`` or ``height_bands.npz`` was saved with."""
     try:
         with np.load(path, allow_pickle=False) as z:
             return str(z["image_sha1"])
@@ -93,6 +96,13 @@ def export_map(
     ]
     if keyframes is not None:
         members.append((KEYFRAMES_FILE, keyframes))
+    bands_path = map_dir / BANDS_FILE
+    if bands_path.is_file():
+        # Written right after map.pgm by the same save.
+        if _keyframes_image_sha1(bands_path) == hashlib.sha1(image).hexdigest():
+            members.append((BANDS_FILE, bands_path.read_bytes()))
+        else:
+            notes.append(f"{BANDS_FILE}: left out, saved for a different map.pgm")
     for wanted, name in ((include_camera, CAMERA_FILE), (include_pose, POSE_FILE)):
         if wanted:
             if (map_dir / name).is_file():
@@ -250,6 +260,7 @@ def _wanted(keep_pose: bool) -> Tuple[str, ...]:
         *GRID_FILES,
         RECORD_FILENAME,
         KEYFRAMES_FILE,
+        BANDS_FILE,
         CAMERA_FILE,
         *LEGACY_RECORD_FILES,
     )
@@ -372,10 +383,12 @@ def _check_grid(staging: Path) -> None:
 
 
 def _check_keyframes(staging: Path, copied: List[str], notes: List[str]) -> None:
-    path = staging / KEYFRAMES_FILE
-    if KEYFRAMES_FILE not in copied:
-        return
-    if _keyframes_image_sha1(path) != graph_store.file_sha1(staging / "map.pgm"):
-        path.unlink()
-        copied.remove(KEYFRAMES_FILE)
-        notes.append(f"{KEYFRAMES_FILE}: left out, saved for a different map.pgm")
+    """Drop a pose graph or height grids saved for a different ``map.pgm``."""
+    for name in (KEYFRAMES_FILE, BANDS_FILE):
+        path = staging / name
+        if name not in copied:
+            continue
+        if _keyframes_image_sha1(path) != graph_store.file_sha1(staging / "map.pgm"):
+            path.unlink()
+            copied.remove(name)
+            notes.append(f"{name}: left out, saved for a different map.pgm")
