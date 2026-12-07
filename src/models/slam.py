@@ -298,6 +298,8 @@ class SlamService(SLAM):
             self._manager.shutdown()
             self._manager = None
         self._engine = None
+        if self._builtin_sensors is not None:
+            self._builtin_sensors.close()
 
         loop = asyncio.get_event_loop()
         sim_sensors = None
@@ -3378,6 +3380,9 @@ class SlamService(SLAM):
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None
+        if self._builtin_sensors is not None:
+            self._builtin_sensors.close()
+            self._builtin_sensors = None
 
 
 Registry.register_resource_creator(

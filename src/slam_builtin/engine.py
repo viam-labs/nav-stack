@@ -188,6 +188,8 @@ class BuiltinSlamEngine:
         self._fit_history: deque = deque(maxlen=256)
         self._last_odom_pose: Optional[conv.Pose2D] = None
         self._last_odom_pose_at: Optional[float] = None
+        # Last OdomReading.yaw_integrated seen (background odometry sampler).
+        self._last_yaw_integrated: Optional[float] = None
         self._last_odom_time: Optional[float] = None
         self._last_odom_heading: Optional[float] = None
         self._mode = cfg.mode
@@ -5742,25 +5744,43 @@ class BuiltinSlamEngine:
     # magnetometer flip there is refused as before, and the hold still caps
     # how long any rate can account for.
     _YAW_STEP_RATE_MARGIN = 1.25
+    # Added to a turn the background sampler's gyro measured before a step that
+    # size is called a jump: integration and timing slack.
+    _SAMPLED_TURN_SLACK_RAD = math.radians(5.0)
 
     def _plausible_yaw_step(
-        self, gap_s: float, prev_yaw_rate: float, yaw_rate: float = 0.0
+        self,
+        gap_s: float,
+        prev_yaw_rate: float,
+        yaw_rate: float = 0.0,
+        *,
+        sampled_turn: Optional[float] = None,
     ) -> float:
         """Most yaw one odom sample can honestly carry.
 
         The body's top rate over the sample gap (never less than a nominal
         period, never more than half a second), or a turn measured just
         before or just after a late sample, for as long as the reader holds
-        a twist across a stalled read.
+        a twist across a stalled read. With ``sampled_turn`` (the gyro summed
+        by the background odometry sampler over the same interval) the turn
+        the gyro measured, plus a margin, is honest however long it took; a
+        step the gyro did not see is still refused.
         """
         gap = max(0.0, float(gap_s))
         window = min(max(gap, self._period), self._YAW_STEP_WINDOW_S)
         hold = min(gap, self._ODOM_YAW_HOLD_MAX_S)
         turning = max(abs(prev_yaw_rate), abs(yaw_rate))
+        measured = (
+            0.0
+            if sampled_turn is None
+            else self._YAW_STEP_RATE_MARGIN * abs(float(sampled_turn))
+            + self._SAMPLED_TURN_SLACK_RAD
+        )
         return max(
             self._MAX_BODY_YAW_RATE * window,
             abs(prev_yaw_rate) * hold,
             self._YAW_STEP_RATE_MARGIN * turning * hold,
+            measured,
         )
 
     def _predict(self, odom: Optional[conv.OdomReading], now: float) -> conv.Pose2D:
@@ -5775,6 +5795,13 @@ class BuiltinSlamEngine:
             # of correct↔wrong pose flapping.
             prev = self._last_odom_pose
             prev_at = self._last_odom_pose_at
+            sampled_turn = None
+            if odom.yaw_integrated is not None:
+                if prev is not None and self._last_yaw_integrated is not None:
+                    sampled_turn = (
+                        float(odom.yaw_integrated) - self._last_yaw_integrated
+                    )
+                self._last_yaw_integrated = float(odom.yaw_integrated)
             self._last_odom_pose = odom.pose
             self._last_odom_pose_at = now
             self._last_odom_time = now
@@ -5793,7 +5820,9 @@ class BuiltinSlamEngine:
                 return self._pose
             delta = conv.compose_poses(conv.invert_pose(prev), odom.pose)
             gap_s = (now - prev_at) if prev_at is not None else 0.0
-            max_yaw = self._plausible_yaw_step(gap_s, prev_yaw_rate, odom.vtheta)
+            max_yaw = self._plausible_yaw_step(
+                gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_turn
+            )
             # Prefer dedicated heading_sensor deltas for yaw so velocity-only
             # wheel odom does not dead-reckon heading from gyro vtheta alone.
             # A step the body cannot have turned is a magnetometer snap; the
@@ -5834,15 +5863,23 @@ class BuiltinSlamEngine:
         if self._last_odom_time is not None:
             gap_s = max(0.0, now - self._last_odom_time)
             dt = min(gap_s, 0.5)
+        had_odom = self._last_odom_time is not None
         self._last_odom_time = now
         prev_yaw_rate = abs(float(self._last_odom_twist[2]))
+        # The background sampler's gyro sum covers the whole gap at its own
+        # rate; vtheta * dt stretches one reading across it (and caps at 0.5 s).
+        sampled_dth = None
+        if odom.yaw_integrated is not None:
+            if had_odom and self._last_yaw_integrated is not None:
+                sampled_dth = float(odom.yaw_integrated) - self._last_yaw_integrated
+            self._last_yaw_integrated = float(odom.yaw_integrated)
         if dt <= 0.0:
             if odom.heading_rad is not None and self._last_odom_heading is None:
                 self._last_odom_heading = odom.heading_rad
             self._last_odom_twist = (odom.vx, odom.vy, odom.vtheta)
             return self._pose
 
-        dth = odom.vtheta * dt
+        dth = odom.vtheta * dt if sampled_dth is None else sampled_dth
         if odom.heading_rad is not None:
             if self._last_odom_heading is not None:
                 heading_delta = conv.normalize_angle(
@@ -5850,7 +5887,7 @@ class BuiltinSlamEngine:
                 )
                 # Reject magnetometer jumps; fall back to gyro integration.
                 if abs(heading_delta) <= self._plausible_yaw_step(
-                    gap_s, prev_yaw_rate, odom.vtheta
+                    gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_dth
                 ):
                     dth = heading_delta
                 else:
@@ -5865,7 +5902,9 @@ class BuiltinSlamEngine:
             dth = self._imu_yaw_delta(dth, dt)
 
         if self._lidar_odom_active(odom):
-            self._yaw_check_gyro += float(odom.vtheta) * dt
+            self._yaw_check_gyro += (
+                float(odom.vtheta) * dt if sampled_dth is None else sampled_dth
+            )
         c = math.cos(self._pose.theta)
         s = math.sin(self._pose.theta)
         if self._lidar_odom_active(odom) and self._lidar_odom_fresh(now):

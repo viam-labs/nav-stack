@@ -1739,8 +1739,10 @@ def test_get_odom_does_not_block_slam_tick_on_busy_loop():
                 await asyncio.get_running_loop().run_in_executor(None, release.wait)
                 return conv.OdomReading(0.0, 0.3, 0.0, pose=conv.Pose2D(1.0, 0.0, 0.0))
 
+        # Reading once per tick (the sampler off): tests/test_odom_sampler.py
+        # covers the background sampler.
         cfg = SlamConfig.from_dict(
-            {"base": "b", "lidar": "f", "movement_sensor": "odom"}
+            {"base": "b", "lidar": "f", "movement_sensor": "odom", "odom_sample_hz": 0}
         )
         sensors = BuiltinSensors(
             cfg=cfg,

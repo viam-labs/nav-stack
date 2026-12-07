@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import math
+import threading
 import time
 from dataclasses import replace
 from typing import Mapping, Optional, Sequence
@@ -132,6 +133,26 @@ class BuiltinSensors:
         self._odom_failures = 0
         self._odom_timeouts = 0
         self._odom_source = "none"
+        # Background odometry sampler (odom_sample_hz): reads the movement
+        # sensor at a steady rate on the module loop, apart from the SLAM tick,
+        # and sums the gyro between real readings. The tick takes the newest
+        # sample. Off (0) reads once per tick through _poll_odom_wheels.
+        self._sample_hz = (
+            float(getattr(cfg, "odom_sample_hz", 0.0) or 0.0)
+            if movement_sensor is not None
+            else 0.0
+        )
+        self._sample_lock = threading.Lock()
+        self._sampler: Optional[concurrent.futures.Future] = None
+        self._sampler_closed = False
+        self._sample_latest: Optional[conv.OdomReading] = None
+        self._sample_seq = 0
+        self._sample_taken_seq = 0
+        self._sample_read_at: Optional[float] = None  # read in flight since
+        self._sample_prev_t: Optional[float] = None
+        self._sample_prev_vtheta = 0.0
+        self._sample_yaw = 0.0
+        self._sample_max_gap_s = 0.0
         self._imu_shm: Optional[imushm.Reader] = None
         if cfg.imu_shm_name:
             try:
@@ -549,14 +570,114 @@ class BuiltinSensors:
                 out["gap_hold_events"] = d.get("gap_hold_events")
             except Exception:  # noqa: BLE001
                 pass
+        if self._sample_hz > 0.0:
+            with self._sample_lock:
+                read_at = self._sample_read_at
+                out["inflight_s"] = (
+                    round(now - read_at, 3) if read_at is not None else 0.0
+                )
+                out["sampler"] = {
+                    "hz": self._sample_hz,
+                    "running": self._sampler is not None and not self._sampler.done(),
+                    "samples": self._sample_seq,
+                    # Longest time between two readings since the last status.
+                    "max_gap_s": round(self._sample_max_gap_s, 3),
+                }
+                self._sample_max_gap_s = 0.0
         return out
+
+    # Never integrate the gyro across more than this: past it the reading that
+    # ends the gap says nothing about what the body did inside it.
+    _SAMPLE_MAX_INTEGRATE_S = 3.0
+
+    def _take_sample(self) -> Optional[conv.OdomReading]:
+        """The newest sampler reading not yet handed to the tick, else None."""
+        self._ensure_sampler()
+        with self._sample_lock:
+            if (
+                self._sample_latest is None
+                or self._sample_seq == self._sample_taken_seq
+            ):
+                self._odom_misses += 1
+                return None
+            self._sample_taken_seq = self._sample_seq
+            return self._sample_latest
+
+    def _ensure_sampler(self) -> None:
+        if self._sampler_closed or self._loop.is_closed():
+            return
+        sampler = self._sampler
+        if sampler is not None and not sampler.done():
+            return
+        try:
+            self._sampler = asyncio.run_coroutine_threadsafe(
+                self._sample_loop(), self._loop
+            )
+        except Exception:  # noqa: BLE001
+            self._odom_failures += 1
+
+    async def _sample_loop(self) -> None:
+        period = 1.0 / self._sample_hz
+        loop = asyncio.get_running_loop()
+        while not self._sampler_closed:
+            started = loop.time()
+            with self._sample_lock:
+                self._sample_read_at = time.monotonic()
+            try:
+                sample = await asyncio.wait_for(
+                    self._read_odom_wheels(), timeout=self._ODOM_STUCK_S
+                )
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                self._odom_timeouts += 1
+                sample = None
+            except Exception:  # noqa: BLE001 - keep sampling; counted
+                self._odom_failures += 1
+                sample = None
+            if sample is not None:
+                self._record_sample(sample, time.monotonic())
+            else:
+                with self._sample_lock:
+                    self._sample_read_at = None
+            await asyncio.sleep(max(0.0, period - (loop.time() - started)))
+
+    def _record_sample(self, sample: conv.OdomReading, now: float) -> None:
+        with self._sample_lock:
+            self._sample_read_at = None
+            if self._sample_prev_t is not None:
+                gap = now - self._sample_prev_t
+                self._sample_max_gap_s = max(self._sample_max_gap_s, gap)
+                # Trapezoid between the two readings around the gap.
+                span = min(gap, self._SAMPLE_MAX_INTEGRATE_S)
+                self._sample_yaw += (
+                    0.5 * (self._sample_prev_vtheta + float(sample.vtheta)) * span
+                )
+            self._sample_prev_t = now
+            self._sample_prev_vtheta = float(sample.vtheta)
+            self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
+            self._sample_seq += 1
+            self._odom_reads += 1
+            self._odom_last_ok_at = now
+
+    def close(self) -> None:
+        """Stop the odometry sampler (SLAM rebuilt or closed)."""
+        self._sampler_closed = True
+        sampler, self._sampler = self._sampler, None
+        if sampler is not None:
+            # Thread-safe: cancels the task on the module loop.
+            sampler.cancel()
 
     def get_odom(self) -> Optional[conv.OdomReading]:
         # Prefer wheel/movement odometry when configured. IMU shm is a fallback
         # for IMU-only setups; it must not starve a velocity-only wheeled sensor
         # or skip the dedicated heading_sensor merge.
         if self._movement is not None:
-            sample = self._poll_odom_wheels()
+            sample = (
+                self._take_sample()
+                if self._sample_hz > 0.0
+                else self._poll_odom_wheels()
+            )
             if sample is not None:
                 headed = self._apply_heading_prefer_shm(sample)
                 if headed is not None:
