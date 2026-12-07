@@ -334,7 +334,9 @@ class TypedMovementSensorOdom:
         }
 
 
-async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, Any]]:
+async def read_typed_heading(
+    sensor, props: Any = None
+) -> tuple[Optional[float], str, Dict[str, Any]]:
     """Read yaw (rad) from a MovementSensor via typed getters.
 
     Matches ``viam-modules/wit-motion``: the Wit 0x53 angle packet is Z-Y-X
@@ -343,19 +345,34 @@ async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, An
     use ``GetOrientation``; for a near-vertical axis, yaw is the OrientationVector
     ``theta`` (rotation about +Z), not an axis-component atan2.
 
+    ``props`` is the sensor's ``get_properties()`` if the caller has it cached;
+    otherwise it is fetched here. ``GetOrientation`` and ``GetReadings`` are
+    asked at the same time: on a sensor whose every call is slow (TF lookups)
+    reading them one after the other doubled the time a heading took.
+
     Returns ``(yaw_rad, source, debug)``.
     """
     debug: Dict[str, Any] = {}
 
-    # Always capture GetOrientation raw OV for sensor_probe diagnosis.
-    orient = None
-    try:
-        props = await sensor.get_properties()
-    except Exception:  # noqa: BLE001
-        props = None
-    if props is not None and getattr(props, "orientation_supported", False):
+    if props is None:
         try:
-            orient = await sensor.get_orientation()
+            props = await sensor.get_properties()
+        except Exception:  # noqa: BLE001
+            props = None
+    want_orientation = props is not None and getattr(
+        props, "orientation_supported", False
+    )
+    calls = [sensor.get_readings()]
+    if want_orientation:
+        # Always capture GetOrientation raw OV for sensor_probe diagnosis.
+        calls.append(sensor.get_orientation())
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    readings = results[0]
+    if want_orientation:
+        orient = results[1]
+        try:
+            if isinstance(orient, BaseException):
+                raise orient
             _yaw_ov, meta = conv.yaw_rad_from_viam_orientation(orient)
             debug["orientation"] = {
                 "o_x": meta["o_x"],
@@ -367,34 +384,36 @@ async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, An
                 "yaw_from_ov_deg": round(meta["yaw_deg"], 3),
             }
             debug["yaw_from_ov_rad"] = _yaw_ov
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             debug["orientation_error"] = repr(exc)
 
     # Native AHRS euler (Wit 0x53 / wit-motion EulerAngles.Yaw).
-    try:
-        readings = await sensor.get_readings()
-        orient_block = (
-            readings.get("orientation") if isinstance(readings, Mapping) else None
-        )
-        if isinstance(orient_block, Mapping) and "yaw" in orient_block:
-            yaw = float(orient_block["yaw"])
-            debug["native_yaw_rad"] = yaw
-            debug["native_yaw_deg"] = round(math.degrees(yaw), 3)
-            if "roll" in orient_block:
-                debug["native_roll_deg"] = round(
-                    math.degrees(float(orient_block["roll"])), 3
-                )
-            if "pitch" in orient_block:
-                debug["native_pitch_deg"] = round(
-                    math.degrees(float(orient_block["pitch"])), 3
-                )
-            return yaw, "orientation_euler", debug
-        parsed = conv.parse_heading_sensor_readings(readings)
-        if parsed is not None:
-            debug["readings_yaw_deg"] = round(math.degrees(parsed), 3)
-            return float(parsed), "readings", debug
-    except Exception:  # noqa: BLE001
-        pass
+    if not isinstance(readings, BaseException):
+        try:
+            orient_block = (
+                readings.get("orientation") if isinstance(readings, Mapping) else None
+            )
+            if isinstance(orient_block, Mapping) and "yaw" in orient_block:
+                yaw = float(orient_block["yaw"])
+                debug["native_yaw_rad"] = yaw
+                debug["native_yaw_deg"] = round(math.degrees(yaw), 3)
+                if "roll" in orient_block:
+                    debug["native_roll_deg"] = round(
+                        math.degrees(float(orient_block["roll"])), 3
+                    )
+                if "pitch" in orient_block:
+                    debug["native_pitch_deg"] = round(
+                        math.degrees(float(orient_block["pitch"])), 3
+                    )
+                return yaw, "orientation_euler", debug
+            parsed = conv.parse_heading_sensor_readings(readings)
+            if parsed is not None:
+                debug["readings_yaw_deg"] = round(math.degrees(parsed), 3)
+                return float(parsed), "readings", debug
+        except Exception:  # noqa: BLE001
+            pass
 
     if "yaw_from_ov_rad" in debug:
         return float(debug["yaw_from_ov_rad"]), "orientation", debug

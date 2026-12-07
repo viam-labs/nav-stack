@@ -54,3 +54,45 @@ def test_match_finds_keyframe_from_different_yaw():
     assert hit.score >= 0.5
     assert abs(hit.pose.x - true.x) <= 0.8
     assert abs(hit.pose.y - true.y) <= 0.8
+
+
+def test_a_snapshot_keeps_its_keyframes_while_the_store_grows():
+    store = pause_keyframes.PauseKeyframeStore()
+    scan = _wall_scan()
+    assert store.add(conv.Pose2D(0.0, 0.0, 0.0), scan, []) is True
+    frozen = store.snapshot()
+    assert store.add(conv.Pose2D(3.0, 0.0, 0.0), scan, []) is True
+    assert len(frozen) == 1 and len(store) == 2
+    assert frozen.match(scan, [], hint=conv.Pose2D(0.0, 0.0, 0.0), search_radius_m=1.0)
+
+
+def test_a_long_match_does_not_hold_up_recording_a_keyframe(monkeypatch):
+    """G2-Genie (2026-12-07): the revisit check held the keyframe lock for a
+    whole match against every keyframe, and the SLAM loop, recording a
+    keyframe at a stop, waited 3.6 and 5.9 s for it."""
+    import threading
+    import time
+
+    store = pause_keyframes.PauseKeyframeStore()
+    scan = _wall_scan()
+    store.add(conv.Pose2D(0.0, 0.0, 0.0), scan, [])
+    lock = threading.Lock()
+    started = threading.Event()
+
+    def slow_match(self, *args, **kwargs):
+        started.set()
+        time.sleep(1.0)
+        return None
+
+    monkeypatch.setattr(pause_keyframes.PauseKeyframeStore, "match", slow_match)
+    matcher = threading.Thread(
+        target=pause_keyframes.match_outside_lock, args=(lock, store, scan, [])
+    )
+    matcher.start()
+    assert started.wait(1.0)
+    t0 = time.monotonic()
+    with lock:  # what the SLAM loop does at a stop
+        store.add(conv.Pose2D(3.0, 0.0, 0.0), scan, [])
+    assert time.monotonic() - t0 < 0.1
+    matcher.join()
+    assert len(store) == 2

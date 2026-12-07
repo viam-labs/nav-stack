@@ -242,6 +242,7 @@ class _SlowHeading:
         self.yaw_deg = yaw_deg
         self.delay_s = delay_s
         self.calls = 0
+        self.property_calls = 0
 
     async def _wait(self):
         self.calls += 1
@@ -250,6 +251,7 @@ class _SlowHeading:
     async def get_properties(self):
         from types import SimpleNamespace
 
+        self.property_calls += 1
         await self._wait()
         return SimpleNamespace(
             orientation_supported=True, compass_heading_supported=False
@@ -317,8 +319,18 @@ def test_the_sampler_reads_the_heading_and_the_tick_never_waits_for_it():
         status = sensors.odom_status()["sampler"]
         assert status["reads_heading"] is True
         assert status["heading_failures"] == 0
+
+        # Turn rate, orientation and readings are asked at the same time, with
+        # the wheels, and the properties only once: a sample takes one 0.2 s
+        # call, not four in a row (G2-Genie had dropped from 20 Hz to 8).
+        before = status["samples"]
+        time.sleep(1.5)
+        after = sensors.odom_status()["sampler"]["samples"]
+        assert after - before >= 5
+        assert heading.property_calls == 1
     finally:
         sensors.close()
+        time.sleep(0.1)  # let the cancelled sampler unwind before the loop stops
         loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=2.0)
         loop.close()
