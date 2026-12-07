@@ -46,6 +46,7 @@ from viam.components.movement_sensor import MovementSensor
 
 from ..config import BASE_VELOCITY_VIAM, BASE_VELOCITY_Y_FORWARD
 from ..geom import conversions as conv
+from .still_gyro import StillGyro
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,9 @@ class TypedOdomConfig:
     # How GetLinearVelocity is framed. ``viam`` / ``mir``: +y is forward (Tracer,
     # rdk:builtin:wheeled). ``x_forward``: +x is forward.
     velocity_convention: str = BASE_VELOCITY_VIAM
+    # With wheel speed: hold the heading and learn the gyro's zero while the
+    # wheels say the robot is still (still_gyro.py).
+    still_gyro: bool = True
 
 
 @dataclass
@@ -122,6 +126,9 @@ class TypedMovementSensorOdom:
         self._integ_last_twist: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.last_gap_s: float = 0.0
         self.gap_hold_events: int = 0
+        self.still_gyro: Optional[StillGyro] = (
+            StillGyro() if self._cfg.still_gyro else None
+        )
 
     # Beyond this gap the held velocity is no longer trusted (robot may have
     # been stopped by a command that landed after our last sample).
@@ -248,6 +255,13 @@ class TypedMovementSensorOdom:
             # forward on vy).
             vx, vy = lx, ly
 
+        # One timestamp per reading, for the gyro zero and the integration.
+        now = self._clock() if use_lv else None
+        if use_lv and self.still_gyro is not None and "av" in results:
+            # Wheel speed says whether the robot is still: hold the heading
+            # then, and take the learned gyro zero off every reading.
+            vtheta = self.still_gyro.correct(vtheta, vx, vy, now)
+
         rpy = None
         if "orient" in results:
             o = results["orient"]
@@ -273,7 +287,7 @@ class TypedMovementSensorOdom:
         elif use_lv:
             # Velocity-only wheeled sensors: build odom pose from twist so
             # sensor_probe.has_pose / absolute-odom predict both work.
-            pose = self._integrate_twist_pose(vx, vy, vtheta, self._clock())
+            pose = self._integrate_twist_pose(vx, vy, vtheta, now)
 
         self.last_debug = TypedOdomDebug(
             source="typed",
@@ -316,6 +330,7 @@ class TypedMovementSensorOdom:
             "remapped": d.remapped,
             "last_sample_gap_s": round(self.last_gap_s, 3),
             "gap_hold_events": self.gap_hold_events,
+            "gyro": None if self.still_gyro is None else self.still_gyro.debug(),
         }
 
 

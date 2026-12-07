@@ -568,6 +568,8 @@ class BuiltinSensors:
                 d = debug()
                 out["last_sample_gap_s"] = d.get("last_sample_gap_s")
                 out["gap_hold_events"] = d.get("gap_hold_events")
+                if d.get("gyro") is not None:
+                    out["gyro"] = d.get("gyro")
             except Exception:  # noqa: BLE001
                 pass
         if self._sample_hz > 0.0:

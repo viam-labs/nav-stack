@@ -1440,6 +1440,7 @@ class SlamService(SLAM):
             self._movement_sensor,
             TypedOdomConfig(
                 velocity_convention=self._cfg.base_velocity_convention,
+                still_gyro=bool(getattr(self._cfg, "gyro_still_bias", True)),
             ),
             logger=LOGGER,
         )
