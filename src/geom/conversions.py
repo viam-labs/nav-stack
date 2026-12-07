@@ -12,7 +12,7 @@ Pure numpy, so it unit-tests without a robot. It handles:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -621,15 +621,8 @@ def merge_odom_heading(reading: OdomReading, heading_rad: float) -> OdomReading:
     pose = reading.pose
     if pose is not None:
         pose = Pose2D(pose.x, pose.y, heading_rad)
-    return OdomReading(
-        reading.vx,
-        reading.vy,
-        reading.vtheta,
-        pose=pose,
-        heading_rad=heading_rad,
-        ax=reading.ax,
-        ay=reading.ay,
-    )
+    # replace() keeps every other field (the sampler's yaw_integrated too).
+    return replace(reading, pose=pose, heading_rad=heading_rad)
 
 
 def apply_sensor_upside_down(reading: OdomReading) -> OdomReading:

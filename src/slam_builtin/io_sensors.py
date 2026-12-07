@@ -153,6 +153,7 @@ class BuiltinSensors:
         self._sample_prev_vtheta = 0.0
         self._sample_yaw = 0.0
         self._sample_max_gap_s = 0.0
+        self._heading_failures = 0
         self._imu_shm: Optional[imushm.Reader] = None
         if cfg.imu_shm_name:
             try:
@@ -584,6 +585,8 @@ class BuiltinSensors:
                     "samples": self._sample_seq,
                     # Longest time between two readings since the last status.
                     "max_gap_s": round(self._sample_max_gap_s, 3),
+                    "reads_heading": self._sampler_reads_heading(),
+                    "heading_failures": self._heading_failures,
                 }
                 self._sample_max_gap_s = 0.0
         return out
@@ -591,6 +594,18 @@ class BuiltinSensors:
     # Never integrate the gyro across more than this: past it the reading that
     # ends the gap says nothing about what the body did inside it.
     _SAMPLE_MAX_INTEGRATE_S = 3.0
+
+    def _sampler_reads_heading(self) -> bool:
+        """The sampler merges the heading sensor, not the tick.
+
+        Fresh IMU shm is read on the tick as before: it never touches the
+        event loop.
+        """
+        return (
+            self._sample_hz > 0.0
+            and self._heading is not None
+            and self._imu_shm is None
+        )
 
     def _take_sample(self) -> Optional[conv.OdomReading]:
         """The newest sampler reading not yet handed to the tick, else None."""
@@ -637,6 +652,17 @@ class BuiltinSensors:
             except Exception:  # noqa: BLE001 - keep sampling; counted
                 self._odom_failures += 1
                 sample = None
+            if sample is not None and self._sampler_reads_heading():
+                # The heading sensor is read here too, so the SLAM tick never
+                # waits on it (it had stalled the tick 1.1-1.3 s on G2-Genie).
+                try:
+                    sample = await asyncio.wait_for(
+                        self._apply_heading(sample), timeout=self._ODOM_STUCK_S
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - the wheel sample still counts
+                    self._heading_failures += 1
             if sample is not None:
                 self._record_sample(sample, time.monotonic())
             else:
@@ -681,7 +707,11 @@ class BuiltinSensors:
                 else self._poll_odom_wheels()
             )
             if sample is not None:
-                headed = self._apply_heading_prefer_shm(sample)
+                headed = (
+                    sample
+                    if self._sampler_reads_heading()
+                    else self._apply_heading_prefer_shm(sample)
+                )
                 if headed is not None:
                     self._odom_source = "wheels"
                     return headed
@@ -855,15 +885,7 @@ class BuiltinSensors:
             raw = float(self._gyro_heading_rad)
             source = "gyro_integrated"
             vtheta = -gz_rad_s if cfg.heading_sensor_invert else gz_rad_s
-            sample = conv.OdomReading(
-                sample.vx,
-                sample.vy,
-                vtheta,
-                pose=sample.pose,
-                heading_rad=sample.heading_rad,
-                ax=sample.ax,
-                ay=sample.ay,
-            )
+            sample = replace(sample, vtheta=vtheta)
         else:
             self._heading_debug = {
                 "source": "none",
