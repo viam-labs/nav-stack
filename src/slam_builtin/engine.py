@@ -29,7 +29,15 @@ from ..nav.localize.global_localize import OccupancyMap
 from ..nav.localize.pose_jump_gate import PoseJumpGate
 from ..nav.stores.maps import MapStore
 from . import calibration as sensor_cal
-from . import graph_store, loop_closure, map_health, persistence, repair, scan_match
+from . import (
+    graph_store,
+    loop_closure,
+    map_health,
+    persistence,
+    repair,
+    scan_change,
+    scan_match,
+)
 from . import occupancy as occ
 from . import pose_graph as pg
 from .io_sensors import BuiltinSensors
@@ -275,6 +283,10 @@ class BuiltinSlamEngine:
         # Mapping inserts only after movement (or timeout).
         self._last_insert_pose: Optional[conv.Pose2D] = None
         self._last_insert_at = 0.0
+        # False while _last_insert_pose is a corrected pose not painted from yet.
+        self._insert_pose_painted = False
+        # The scan last painted, to tell when a parked view has changed.
+        self._last_insert_scan: Optional[conv.LaserScan2D] = None
         # Anti-oscillation: require two agreeing frames before applying a jump.
         self._pending_match: Optional[conv.Pose2D] = None
         # The pose the pending match was made from (after any part of it was
@@ -621,6 +633,8 @@ class BuiltinSlamEngine:
             self._last_odom_pose = None
             self._last_odom_heading = None
             self._last_insert_pose = None
+            self._insert_pose_painted = False
+            self._last_insert_scan = None
             self._reset_graph_locked()
             self._pose_epoch += 1
             self._invalidate_occ_cache()
@@ -831,6 +845,7 @@ class BuiltinSlamEngine:
         self._last_odom_heading = None
         self._last_odom_time = None
         self._last_insert_pose = pose
+        self._insert_pose_painted = False
         self._last_tick_pose = pose
         # Keyscans sit at the pre-correction poses; keep velocity, rebuild map.
         self._lo_reset_pending = True
@@ -5019,6 +5034,8 @@ class BuiltinSlamEngine:
             for scan, pose_snap, now, primary, extras, primary_band in drawn:
                 self._last_insert_pose = pose_snap
                 self._last_insert_at = now
+                self._insert_pose_painted = True
+                self._last_insert_scan = scan
                 self._updates += 1
                 self._note_paint(
                     "extend_only" if extend_only else "painting", now, fit="fit"
@@ -5138,6 +5155,17 @@ class BuiltinSlamEngine:
             bands.clear()
             bands.update(aligned)
 
+    # A robot standing still paints a view it has already painted only this
+    # often. Every second, as it was, an hour parked drew one view 3,600
+    # times, and any stray return among them stayed as a dot: one hit is
+    # enough, and no ray from the same spot passes the cells beyond what it
+    # hit to clear them. On tracer2a that left a band of specks beyond the
+    # walls of a room it sat in. A move of 3 cm or 1.5 deg, a corrected
+    # pose, scans that stopped fitting the map, or something nearby that
+    # moved (a door, a person, a chair: ``scan_change``) still repaint
+    # within a second.
+    _PARKED_REPAINT_S = 30.0
+
     def _maybe_insert_scan(
         self,
         scan,
@@ -5159,12 +5187,21 @@ class BuiltinSlamEngine:
             if last is not None:
                 moved = math.hypot(pose.x - last.x, pose.y - last.y)
                 turned = abs(conv.normalize_angle(pose.theta - last.theta))
-                if (
-                    moved < 0.03
-                    and turned < math.radians(1.5)
-                    and now - self._last_insert_at < 1.0
-                ):
-                    return
+                if moved < 0.03 and turned < math.radians(1.5):
+                    since = now - self._last_insert_at
+                    if since < 1.0:
+                        return
+                    # A run of misses ends only with a painted scan, so a hold
+                    # keeps the one-second repaint that ends it.
+                    parked = (
+                        self._insert_pose_painted and self._paint_miss_since is None
+                    )
+                    if (
+                        parked
+                        and since < self._PARKED_REPAINT_S
+                        and not self._view_changed_locked(scan, pose, last)
+                    ):
+                        return
             pose_snap = conv.Pose2D(pose.x, pose.y, pose.theta)
         # With lidars at more than one height, paint where the deciding
         # height's walls sit on the map, or not at all.
@@ -5181,6 +5218,25 @@ class BuiltinSlamEngine:
             self._pose_polishes += 1
             pose_snap = polished
         self._paint_mapping_scan(scan, pose_snap, now)
+
+    def _view_changed_locked(
+        self, scan, pose: conv.Pose2D, painted_at: conv.Pose2D
+    ) -> bool:
+        """Something nearby moved since the view from here was last painted."""
+        before = self._last_insert_scan
+        if before is None or scan is None:
+            return False
+        inc = float(scan.angle_increment)
+        if (
+            abs(float(before.angle_increment) - inc) > 1e-12
+            or abs(float(before.angle_min) - float(scan.angle_min)) > 1e-12
+            or inc <= 0.0
+        ):
+            return False
+        turned = conv.normalize_angle(pose.theta - painted_at.theta)
+        return scan_change.view_changed(
+            before.ranges, scan.ranges, inc, shift_bins=int(round(turned / inc))
+        )
 
     def _poses_agree(self, a: conv.Pose2D, b: conv.Pose2D) -> bool:
         return math.hypot(a.x - b.x, a.y - b.y) <= 0.08 and abs(
