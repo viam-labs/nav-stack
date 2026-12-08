@@ -43,6 +43,8 @@ from . import occupancy as occ
 from . import pose_graph as pg
 from .io_sensors import BuiltinSensors
 from .lidar_odom import LidarOdometry
+from .tick_timing import TickTiming
+from .tick_timing import describe as describe_turn
 from .types import LogOddsGrid
 
 # A scan is drawn only when it lands on walls already in the map.
@@ -107,6 +109,37 @@ class _MatchBase:
     lookup: np.ndarray
     known_cells: int
     patches: int  # patched builds since the last full one
+
+
+def _step(name: str):
+    """Time a step of the update loop's turn (see ``tick_timing``).
+
+    Times are exclusive: a step called inside another (the match grid built
+    while judging the fit) counts as itself, not twice. Only the loop's own
+    thread records; the same method called from another thread (a rebuild, a
+    DoCommand) runs untimed.
+    """
+
+    def wrap(fn):
+        @functools.wraps(fn)
+        def timed(self, *args, **kwargs):
+            if threading.get_ident() != getattr(self, "_loop_ident", None):
+                return fn(self, *args, **kwargs)
+            stack = self._step_stack
+            stack.append(0.0)
+            began = perf_counter()
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                elapsed = perf_counter() - began
+                inner = stack.pop()
+                self._add_step(name, elapsed - inner)
+                if stack:
+                    stack[-1] += elapsed
+
+        return timed
+
+    return wrap
 
 
 class BuiltinSlamEngine:
@@ -251,6 +284,13 @@ class BuiltinSlamEngine:
         self._stall_logged_at = 0.0
         self._stall_where = ""
         self._tick_began_at: Optional[float] = None
+        # What each step of the current turn took, and the last minute of
+        # turns: which step is slow on a robot (``tick_timing``).
+        self._loop_ident: Optional[int] = None
+        self._tick_steps: dict = {}
+        self._step_stack: list = []
+        self._last_turn: tuple = (0.0, {})
+        self._tick_timing = TickTiming()
         self._watch_thread: Optional[threading.Thread] = None
         # Where the last map rebuild stood partway through (see
         # ``_RENDER_CHECKPOINT_LAG``), and the box clears it had applied.
@@ -1297,6 +1337,7 @@ class BuiltinSlamEngine:
                 return []
             return list(self._paint_discs)
 
+    @_step("paint_mask")
     def _mask_dynamic_scan(self, scan, now: float):
         """Blank lidar returns that land on a fresh person (or other mover)."""
         discs = self._fresh_paint_discs(now)
@@ -2890,6 +2931,7 @@ class BuiltinSlamEngine:
         elif self._occ_dirty is not None:
             self._occ_dirty.extend(touched)
 
+    @_step("match_grid")
     def _occupancy_for_match(self) -> OccupancyMap:
         """Scan-match grid. The int16 convert runs outside the pose lock."""
         with self._lock:
@@ -3238,6 +3280,7 @@ class BuiltinSlamEngine:
                 ),
                 "last_scan_age_s": self._last_scan_age_s,
                 "last_scan_latency_s": self._last_scan_latency_s,
+                "tick_timing": self._tick_timing.summary(time.monotonic()),
                 "yaw_rate_deg_s": round(math.degrees(self._last_yaw_rate), 2),
                 "insert_skips_turning": self._insert_skips_turning,
                 "insert_skips_unmatched": self._insert_skips_unmatched,
@@ -3345,6 +3388,26 @@ class BuiltinSlamEngine:
     _STALL_LOG_S = 1.0
     _STALL_LOG_EVERY_S = 5.0
 
+    def _add_step(self, name: str, secs: float) -> None:
+        steps = self._tick_steps
+        steps[name] = steps.get(name, 0.0) + secs
+
+    def _count_step(self, name: str, secs: float) -> None:
+        """A step timed by hand, inside whatever step is running."""
+        if threading.get_ident() != getattr(self, "_loop_ident", None):
+            return
+        self._add_step(name, secs)
+        if self._step_stack:
+            self._step_stack[-1] += secs
+
+    @contextlib.contextmanager
+    def _turn_lock(self):
+        """``self._lock`` for the update loop, counting the wait as a step."""
+        began = perf_counter()
+        with self._lock:
+            self._count_step("lock_wait", perf_counter() - began)
+            yield
+
     @contextlib.contextmanager
     def _doing(self, what: str):
         """Mark a long job so a stalled update loop can name it."""
@@ -3372,9 +3435,12 @@ class BuiltinSlamEngine:
         busy = ", ".join(
             f"{what} for {now - since:.0f} s" for what, since in self._busy.items()
         )
+        total, steps = self._last_turn
+        turn = describe_turn(total, steps) if total > 0.0 else ""
         self._log(
             f"builtin SLAM: update loop stalled {gap_s:.1f} s "
             f"(busy with: {busy or 'nothing it tracks'})"
+            + (f"; that turn took {1000 * total:.0f} ms: {turn}" if turn else "")
             + (f"; the loop was in {where}" if where else "")
         )
 
@@ -3410,6 +3476,7 @@ class BuiltinSlamEngine:
             self._stall_where = self._where(frame)
 
     def _loop(self) -> None:
+        self._loop_ident = threading.get_ident()
         last = None
         while self._running:
             t0 = time.monotonic()
@@ -3417,12 +3484,20 @@ class BuiltinSlamEngine:
                 self._note_stall(t0 - last, t0)
             last = t0
             self._tick_began_at = t0
+            self._tick_steps = {}
+            self._step_stack = []
+            began = perf_counter()
             try:
                 self._tick()
             except Exception as exc:  # noqa: BLE001
                 self._log(f"builtin SLAM tick failed: {exc}")
             else:
+                saved = perf_counter()
                 self._persist_pose(force=False)
+                self._add_step("pose_file", perf_counter() - saved)
+            total = perf_counter() - began
+            self._last_turn = (total, self._tick_steps)
+            self._tick_timing.add(t0, total, self._tick_steps)
             self._tick_began_at = None
             elapsed = time.monotonic() - t0
             time.sleep(max(0.0, self._period - elapsed))
@@ -3433,11 +3508,15 @@ class BuiltinSlamEngine:
         # the nav-facing scan_max_age_s is generous.
         scan_age = min(float(self._cfg.scan_max_age_s or 2.0), 0.75)
         get_scan = self._sensors.get_scan
+        began = perf_counter()
         try:
             scan = get_scan(max_age_s=scan_age, fresh=True)
         except TypeError:  # test doubles without the ``fresh`` kwarg
             scan = get_scan(max_age_s=scan_age)
+        self._add_step("scan_read", perf_counter() - began)
+        began = perf_counter()
         odom = self._sensors.get_odom()
+        self._add_step("odom_read", perf_counter() - began)
         now = time.monotonic()
         age_fn = getattr(self._sensors, "scan_age_s", None)
         if callable(age_fn):
@@ -3476,7 +3555,7 @@ class BuiltinSlamEngine:
             self._try_seed_global_localize(scan)
             return
 
-        with self._lock:
+        with self._turn_lock():
             self._ticks += 1
             prev_pose, prev_at = self._last_tick_pose, self._last_tick_at
             before = self._pose
@@ -3551,7 +3630,7 @@ class BuiltinSlamEngine:
             yaw_fix = None
             if self._navigation_active():
                 yaw_fix = self._yaw_only_fix(occ_map, match_scan, scan_pose)
-            with self._lock:
+            with self._turn_lock():
                 self._last_match_at = now
                 self._last_match_score = score
                 self._last_prior_score = prior_score
@@ -3568,7 +3647,7 @@ class BuiltinSlamEngine:
                 )
 
         if self._mode == MODE_MAPPING:
-            with self._lock:
+            with self._turn_lock():
                 if self._pose_epoch != epoch:
                     return
             if use_lo and not lo_ok and self._last_insert_pose is not None:
@@ -3649,6 +3728,7 @@ class BuiltinSlamEngine:
             axis=1,
         )
 
+    @_step("lidar_odom")
     def _lidar_odom_step(
         self, scan: conv.LaserScan2D, now: float, *, gyro_rate: float = 0.0
     ) -> bool:
@@ -4191,6 +4271,7 @@ class BuiltinSlamEngine:
     # precise of the two on a robot's own keyframes.
     _MATCH_HEIGHT_MARGIN = 0.15
 
+    @_step("match")
     def _match_pose(
         self, occ_map: OccupancyMap, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
     ) -> tuple:
@@ -4936,6 +5017,7 @@ class BuiltinSlamEngine:
         }
         return (*found, band_scan)
 
+    @_step("fit")
     def _scan_fits_map(self, scan: conv.LaserScan2D, pose: conv.Pose2D) -> bool:
         """True when the map does not yet constrain ``pose``, or the scan lands on it."""
         return self._scan_map_fit(scan, pose) != "miss"
@@ -5055,6 +5137,7 @@ class BuiltinSlamEngine:
             if clear_yaw_rate:
                 self._last_yaw_rate = 0.0
 
+    @_step("heading_recover")
     def _try_recover_heading_for_paint(
         self,
         scan: conv.LaserScan2D,
@@ -5093,6 +5176,7 @@ class BuiltinSlamEngine:
         )
         return True
 
+    @_step("paint_spin")
     def _flush_spin_hold(
         self,
         scan: conv.LaserScan2D,
@@ -5184,7 +5268,7 @@ class BuiltinSlamEngine:
     def _paint_prepared(self, prepared: list) -> None:
         from .height_bands import compress_bands
 
-        with self._lock:
+        with self._turn_lock():
             src = self._grid
             extend_only = not self._baseline_trusted_locked()
             protect = self._session_baseline if extend_only else None
@@ -5210,7 +5294,9 @@ class BuiltinSlamEngine:
                 first_band, primary = next(iter(band_scans.items()))
                 extras = list(band_scans.items())[1:]
                 drawn.append((scan, pose_snap, now, primary, extras, int(first_band)))
+            began = perf_counter()
             painted = compress_bands(bands)
+            self._count_step("paint_compress", perf_counter() - began)
         else:
             bands = None
             painted = occ.copy_grid(src)
@@ -5233,7 +5319,7 @@ class BuiltinSlamEngine:
                 )
                 drawn.append((scan, pose_snap, now, scan, None, 0))
         hooks = []
-        with self._lock:
+        with self._turn_lock():
             if self._grid is not src:
                 return
             self._grid = painted
@@ -5286,6 +5372,7 @@ class BuiltinSlamEngine:
             return []
         return list(frames or [])
 
+    @_step("height_scans")
     def _band_scans(self, frames: list) -> dict:
         """Per-height scans when the sensors are not all in one plane."""
         clouds = []
@@ -5316,6 +5403,7 @@ class BuiltinSlamEngine:
         )
 
     @staticmethod
+    @_step("paint_draw")
     def _insert_band_scans(
         bands: dict,
         pose: conv.Pose2D,
@@ -5376,6 +5464,7 @@ class BuiltinSlamEngine:
     # within a second.
     _PARKED_REPAINT_S = 30.0
 
+    @_step("paint")
     def _maybe_insert_scan(
         self,
         scan,
@@ -5546,6 +5635,7 @@ class BuiltinSlamEngine:
     _YAW_ONLY_STEP_RAD = math.radians(4.0)
     _YAW_ONLY_ALPHA = 0.5
 
+    @_step("yaw_fix")
     def _yaw_only_fix(
         self, occ_map, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
     ) -> Optional[tuple]:

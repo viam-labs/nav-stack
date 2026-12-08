@@ -192,7 +192,10 @@ class BodyTracker:
         self._lock = threading.Lock()
         self._failures: Dict[str, int] = {}
         self._last_error = ""
-        self._verify: Dict[str, float] = {}
+        # The posed body against viam-server's GetPose: pending, ok, off (a
+        # frame more than ``_VERIFY_WARN_MM`` away) or unavailable (and why).
+        self._pose_check: Dict[str, Any] = {"state": "pending"}
+        self._pose_check_at = 0.0
         self._loaded_at = 0.0
         self._fs_signature = ""
         self.dropped = 0  # returns removed as the robot seeing itself
@@ -252,8 +255,8 @@ class BodyTracker:
             "age_s": round(time.monotonic() - snap.at, 2) if snap.at else None,
             "self_returns_dropped": self.dropped,
         }
-        if self._verify:
-            out["matches_viam_mm"] = {k: round(v, 1) for k, v in self._verify.items()}
+        if self._readers:
+            out["pose_check"] = dict(self._pose_check)
         if self._last_error:
             out["last_error"] = self._last_error
         return out
@@ -282,6 +285,10 @@ class BodyTracker:
                     await self._load(robot)
                 if self._tree is not None:
                     await self._refresh()
+                    if self._pose_check.get("state") in ("pending", "unavailable") and (
+                        time.monotonic() - self._pose_check_at >= _RELOAD_S
+                    ):
+                        await self._check_against_viam(robot)
                 if self._tree is not None and not self._readers:
                     # Nothing moves: the body only changes with the config.
                     await asyncio.sleep(_RELOAD_S)
@@ -289,7 +296,7 @@ class BodyTracker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - keep the last body
-                self._note_error(f"robot body: {exc}")
+                self._note_error(f"robot body: {_describe(exc)}")
             await asyncio.sleep(period)
 
     async def _load(self, robot: Any) -> None:
@@ -297,7 +304,8 @@ class BodyTracker:
 
         configs = await fetch_frame_system_config(robot)
         self._loaded_at = time.monotonic()
-        signature = repr([str(c) for c in configs])
+        # viam-server lists the frames in no fixed order: compare them sorted.
+        signature = repr(sorted(str(c) for c in configs))
         if signature == self._fs_signature and self._tree is not None:
             return
         tree = FrameTree.from_configs(configs)
@@ -363,7 +371,8 @@ class BodyTracker:
                     self._retry_at[name] = now + _RETRY_S
                 if n == _FAILS_BEFORE_BACKOFF:
                     self._note_error(
-                        f"robot body: cannot read {name!r} ({exc}); keeping its last pose"
+                        f"robot body: cannot read {name!r} ({_describe(exc)}); "
+                        "keeping its last pose"
                     )
         snap = build_snapshot(
             tree,
@@ -375,14 +384,36 @@ class BodyTracker:
         with self._lock:
             self._previous = self._snapshot
             self._snapshot = snap
+        if self._last_error and not any(
+            k >= _FAILS_BEFORE_BACKOFF for k in self._failures.values()
+        ):
+            # Read again, every joint: what went wrong is over.
+            self._log(f"robot body: recovered from {self._last_error!r}")
+            self._last_error = ""
 
     async def _check_against_viam(self, robot: Any) -> None:
-        """Compare each moving frame with viam-server's own pose of it, once."""
+        """Compare each moving frame with viam-server's own pose of it.
+
+        Done once the joints are still; tried again a minute later when it
+        could not be (an older server without GetPose, a lost connection).
+        """
         tree = self._tree
-        if tree is None or not self._readers or not hasattr(robot, "get_pose"):
+        self._pose_check_at = time.monotonic()
+        if tree is None or not self._readers:
             return
-        inputs = dict(self._snapshot.inputs)
+        if not hasattr(robot, "get_pose"):
+            self._pose_check = {
+                "state": "unavailable",
+                "detail": "no GetPose in this SDK",
+            }
+            return
+        snap = self._snapshot
+        if snap.moving:
+            self._pose_check = {"state": "pending", "detail": "joints moving"}
+            return
+        inputs = dict(snap.inputs)
         solved = tree.solve(inputs)
+        errors: Dict[str, float] = {}
         for name in self._readers:
             if name not in inputs:
                 continue
@@ -392,7 +423,8 @@ class BodyTracker:
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 - older servers have no GetPose
+            except Exception as exc:  # noqa: BLE001 - older servers have no GetPose
+                self._pose_check = {"state": "unavailable", "detail": _describe(exc)}
                 return
             pose = getattr(theirs, "pose", theirs)
             want = pose_matrix(
@@ -407,23 +439,38 @@ class BodyTracker:
                 }
             )
             mine = invert(solved[self.base]["output"]) @ solved[name]["output"]
-            err_mm = float(np.linalg.norm(mine[:3, 3] - want[:3, 3])) * 1000.0
-            self._verify[name] = err_mm
-            if err_mm > _VERIFY_WARN_MM or not math.isfinite(err_mm):
-                self._note_error(
-                    f"robot body: {name!r} is {err_mm:.0f} mm from where viam-server puts it; "
-                    "its shapes may be off"
-                )
-        if self._verify:
-            worst = max(self._verify.values())
+            errors[name] = float(np.linalg.norm(mine[:3, 3] - want[:3, 3])) * 1000.0
+        if not errors:
+            return
+        worst_name = max(errors, key=lambda k: errors[k])
+        worst = errors[worst_name]
+        ok = math.isfinite(worst) and worst <= _VERIFY_WARN_MM
+        self._pose_check = {
+            "state": "ok" if ok else "off",
+            "worst_mm": round(worst, 1),
+            "by_frame_mm": {k: round(v, 1) for k, v in errors.items()},
+        }
+        if ok:
             self._log(
                 f"robot body: joints posed to within {worst:.1f} mm of viam-server"
+            )
+        else:
+            LOGGER.warning(
+                f"robot body: {worst_name!r} is {worst:.0f} mm from where viam-server "
+                "puts it; its shapes may be off"
             )
 
     def _note_error(self, msg: str) -> None:
         if msg != self._last_error:
             LOGGER.warning(msg)
         self._last_error = msg
+
+
+def _describe(exc: BaseException) -> str:
+    """``StreamTerminatedError: ...``: an error with its kind, for a log line."""
+    text = str(exc).strip()
+    kind = type(exc).__name__
+    return f"{kind}: {text}"[:300] if text else kind
 
 
 def _moves_a_shape(tree: FrameTree, name: str, body: Sequence[str]) -> bool:

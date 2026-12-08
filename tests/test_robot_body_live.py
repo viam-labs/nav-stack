@@ -95,7 +95,8 @@ def test_an_arm_with_its_gripper_is_one_part_and_a_mast_another():
     assert (arm.z_min, arm.z_max) == pytest.approx((0.36, 0.44))
     status = tracker.status()
     assert status["moving_frames"] == ["arm"] and status["unread_frames"] == []
-    assert status["matches_viam_mm"] == {"arm": pytest.approx(0.0, abs=1e-6)}
+    assert status["pose_check"]["state"] == "ok"
+    assert status["pose_check"]["by_frame_mm"] == {"arm": pytest.approx(0.0, abs=1e-6)}
 
 
 def test_the_robot_seeing_its_arm_is_filtered_out_and_the_wall_past_it_is_not():
@@ -157,8 +158,40 @@ def test_an_arm_that_stops_answering_keeps_its_pose_and_is_asked_less():
 def test_a_frame_system_far_from_viam_server_is_reported():
     tracker = live.BodyTracker("base", live.BodySettings())
     _run(tracker._load(_Robot(_robot(), _Arm([0.0, 0.0]), pose_offset_mm=50.0)))  # noqa: SLF001
-    assert tracker.status()["matches_viam_mm"]["arm"] == pytest.approx(50.0)
-    assert "viam-server" in tracker.status()["last_error"]
+    check = tracker.status()["pose_check"]
+    assert check["state"] == "off"
+    assert check["worst_mm"] == pytest.approx(50.0)
+
+
+def test_a_pose_check_that_cannot_run_says_why_and_is_tried_again():
+    class _NoPose(_Robot):
+        async def get_pose(self, name, destination):
+            raise RuntimeError("stream closed")
+
+    robot = _NoPose(_robot(), _Arm([0.0, 0.0]))
+    tracker = live.BodyTracker("base", live.BodySettings())
+    _run(tracker._load(robot))  # noqa: SLF001
+    assert tracker.status()["pose_check"] == {
+        "state": "unavailable",
+        "detail": "RuntimeError: stream closed",
+    }
+    robot.__class__ = _Robot  # the server answers again
+    _run(tracker._check_against_viam(robot))  # noqa: SLF001
+    assert tracker.status()["pose_check"]["state"] == "ok"
+
+
+def test_an_error_names_its_kind_and_clears_once_reads_work_again():
+    arm = _Arm([0.0, 0.0])
+    tracker = _loaded(arm)
+    arm.fail = True
+    for _ in range(3):
+        _run(tracker._refresh())  # noqa: SLF001
+    assert "RuntimeError: resource not initialized" in tracker.status()["last_error"]
+    arm.fail = False
+    tracker._retry_at.clear()  # noqa: SLF001  (skip the back-off wait)
+    _run(tracker._refresh())  # noqa: SLF001
+    assert "last_error" not in tracker.status()
+    assert live._describe(KeyError(31)) == "KeyError: 31"  # noqa: SLF001
 
 
 def test_a_robot_without_moving_parts_reads_no_joints():
@@ -200,3 +233,14 @@ def test_gripper_inputs_in_radians_become_degrees():
     assert live._radians_to_model_units(
         model, [math.pi / 2, -math.pi]
     ) == pytest.approx([90.0, -180.0])  # noqa: SLF001
+
+
+def test_the_same_frame_system_in_another_order_is_not_a_change():
+    robot = _Robot(_robot(), _Arm([0.0, 0.0]))
+    tracker = live.BodyTracker("base", live.BodySettings())
+    _run(tracker._load(robot))  # noqa: SLF001
+    tree = tracker._tree  # noqa: SLF001
+    robot.configs = list(reversed(robot.configs))
+    tracker._loaded_at = 0.0  # noqa: SLF001
+    _run(tracker._load(robot))  # noqa: SLF001
+    assert tracker._tree is tree  # noqa: SLF001

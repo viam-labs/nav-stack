@@ -150,7 +150,7 @@ them, so a URDF or SVA arm works as configured. Frames that hang from
 `exclude` names frames whose shapes should not count (a geometry that is
 wrong). `"robot_body": false` turns it off. SLAM `get_status` reports it
 under `robot_body`: the frames, which are read, each part's reach, and how
-far its posed arms are from viam-server's own poses (`matches_viam_mm`).
+far its posed arms are from viam-server's own poses (`pose_check`).
 Height is not used yet: an arm held high over a low table counts as if it
 were at the table's height.
 
