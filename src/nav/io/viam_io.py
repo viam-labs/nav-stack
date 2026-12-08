@@ -20,10 +20,16 @@ from ...config import (
     body_twist_to_viam_set_velocity,
 )
 from ...geom import conversions as conv
+from ...sensors import lidar_feed
 from ...sensors.point_cloud_read import read_point_cloud
 from ...shm import pcshm
 from ...slam_client import parse_get_grid, slam_pose_to_pose2d
 from .viz_store import NavVizStore
+
+
+def _scan_key(scan: conv.LaserScan2D) -> int:
+    """Content of a scan, to tell a repeated frame from a new one."""
+    return hash(np.asarray(scan.ranges, dtype=np.float32).tobytes())
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -202,6 +208,16 @@ class ViamWorldIO:
         self._lidar_filed_at = float("-inf")
         # When each lidar last gave a shared-memory frame.
         self._shm_seen_at: dict[str, float] = {}
+        # Point clouds are decoded here, off the module's event loop.
+        self._parse_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="nav-lidar-parse"
+        )
+        # The last SLAM frame (``lidar_feed``) used per lidar, each lidar's
+        # last scan content, and when the next read may go out after one that
+        # brought nothing new.
+        self._feed_used: dict[str, int] = {}
+        self._lidar_content: dict[str, int] = {}
+        self._next_lidar_read_at = 0.0
         self._last_drive: Optional[dict] = None
         self._pose_source: str = "none"
         # In-flight Base.SetVelocity future. Never cancel mid-RPC: control ticks
@@ -1014,6 +1030,11 @@ class ViamWorldIO:
     _LIDAR_RPC_WAIT_S = 0.05
     # A read not back by then is abandoned and sent again.
     _LIDAR_RPC_STUCK_S = 5.0
+    # SLAM's frame of a lidar (``lidar_feed``) is used while this fresh (s);
+    # older, nav reads the lidar itself.
+    _FEED_FRESH_S = 0.5
+    # After a read that brought no new frame, wait this long before the next.
+    _LIDAR_NOTHING_NEW_WAIT_S = 0.05
 
     def _poll_lidar_reads(self) -> None:
         """Keep one background gRPC read of the lidars in flight; file what it brings.
@@ -1042,11 +1063,15 @@ class ViamWorldIO:
         if not pairs:
             return
         slot = self._lidar_read
+        if slot is None and now < self._next_lidar_read_at:
+            return
         if slot is not None:
             fut, sent, names = slot
             if fut.done():
                 self._lidar_read = None
-                self._file_lidar_read(fut, sent)
+                if not self._file_lidar_read(fut, sent):
+                    self._next_lidar_read_at = now + self._LIDAR_NOTHING_NEW_WAIT_S
+                    return
             elif now - sent <= self._LIDAR_RPC_STUCK_S:
                 return
             else:
@@ -1084,29 +1109,56 @@ class ViamWorldIO:
         self._lidar_read = (fut, now, tuple(lidar.name for _cam, lidar in pairs))
         return fut
 
-    def _file_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> None:
+    def _file_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> bool:
+        """File the read's new scans; False when it brought none."""
         try:
             scans = fut.result()
         except Exception:  # noqa: BLE001
-            return
+            return False
         filed = False
-        for name, scan in scans.items():
-            if scan is not None:
-                self._lidar_latest[name] = (scan, sent)
-                filed = True
+        for name, got in scans.items():
+            if got is None:
+                continue
+            scan, taken = got
+            key = _scan_key(scan)
+            if self._lidar_content.get(name) == key:
+                continue
+            self._lidar_content[name] = key
+            self._lidar_latest[name] = (scan, sent if taken is None else taken)
+            filed = True
         if filed:
             self._lidar_filed_at = time.monotonic()
+        return filed
 
     async def _read_lidars_grpc(self, pairs: list) -> dict:
-        """Read every lidar in ``pairs`` at once: ``{name: scan or None}``."""
-        scans = await asyncio.gather(
-            *(self._read_lidar_scan_grpc(cam, lidar) for cam, lidar in pairs),
+        """Read every lidar in ``pairs`` at once.
+
+        ``{name: (scan, captured) or None}``: ``captured`` is when SLAM sent
+        the read of a frame taken from ``lidar_feed``, ``None`` for this read.
+        """
+        got = await asyncio.gather(
+            *(self._read_one_lidar(cam, lidar) for cam, lidar in pairs),
             return_exceptions=True,
         )
         return {
-            lidar.name: None if isinstance(scan, BaseException) else scan
-            for (_cam, lidar), scan in zip(pairs, scans)
+            lidar.name: None if isinstance(item, BaseException) else item
+            for (_cam, lidar), item in zip(pairs, got)
         }
+
+    async def _read_one_lidar(self, cam, lidar: LidarConfig):
+        """SLAM's newest frame of ``lidar`` while it is fresh, else our own read."""
+        fed = lidar_feed.latest(lidar.name)
+        if fed is not None and time.monotonic() - fed[1] <= self._FEED_FRESH_S:
+            raw, sent, seq = fed
+            if self._feed_used.get(lidar.name) == seq:
+                return None  # SLAM has not read a newer one yet
+            self._feed_used[lidar.name] = seq
+            scan = await asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, self._pcd_to_scan, raw, lidar
+            )
+            return None if scan is None else (scan, sent)
+        scan = await self._read_lidar_scan_grpc(cam, lidar)
+        return None if scan is None else (scan, None)
 
     async def _read_lidar_scan_grpc(
         self, cam, lidar: LidarConfig
@@ -1125,7 +1177,9 @@ class ViamWorldIO:
                 log=self._log,
             )
             raw = data[0] if isinstance(data, tuple) else data
-            return self._pcd_to_scan(raw, lidar)
+            return await asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, self._pcd_to_scan, raw, lidar
+            )
 
         async def _from_get_laser_scan() -> Optional[conv.LaserScan2D]:
             raw_payload = await cam.do_command({"command": "get_laser_scan"})
