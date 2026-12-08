@@ -7,6 +7,7 @@ import concurrent.futures
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from typing import Mapping, Optional, Sequence
 
@@ -23,6 +24,24 @@ from ..config import (
 from ..geom import conversions as conv
 from ..sensors.point_cloud_read import read_point_cloud
 from ..shm import imushm, pcshm
+
+
+def _sample_at(hist: list, t: float) -> tuple[float, Optional[conv.OdomReading]]:
+    """The reading at monotonic ``t``, between the two around it in ``hist``."""
+    after = next((k for k, (when, _r) in enumerate(hist) if when >= t), None)
+    if after is None:
+        return hist[-1]
+    if after == 0:
+        return hist[0]
+    (t0, r0), (t1, r1) = hist[after - 1], hist[after]
+    if r0.pose is None or r1.pose is None or t1 <= t0:
+        return t1, r1
+    a = (t - t0) / (t1 - t0)
+    step = conv.compose_poses(conv.invert_pose(r0.pose), r1.pose)
+    pose = conv.compose_poses(
+        r0.pose, conv.Pose2D(a * step.x, a * step.y, a * step.theta)
+    )
+    return t, replace(r1, pose=pose)
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -153,6 +172,10 @@ class BuiltinSensors:
         self._sampler: Optional[concurrent.futures.Future] = None
         self._sampler_closed = False
         self._sample_latest: Optional[conv.OdomReading] = None
+        # Recent raw readings ``(when, reading)``, and the one last handed to
+        # the SLAM tick: what navigation's pose moves on by between turns.
+        self._sample_hist: deque = deque(maxlen=128)
+        self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
         self._sample_read_at: Optional[float] = None  # read in flight since
@@ -730,7 +753,39 @@ class BuiltinSensors:
                 self._odom_misses += 1
                 return None
             self._sample_taken_seq = self._sample_seq
+            if self._sample_hist:
+                self._sample_taken = self._sample_hist[-1]
             return self._sample_latest
+
+    def odom_motion_since_taken(
+        self, t: Optional[float] = None
+    ) -> Optional[tuple[conv.Pose2D, float, float]]:
+        """Odometry since the reading the SLAM tick last took, without taking any.
+
+        Returns ``(motion, when, span)``: the body-frame motion from that
+        reading to the newest one (or to monotonic time ``t``, between
+        readings), the time it reaches, and how long after the taken reading
+        that is. Both ends come from the sampler's own raw readings, so a
+        heading the tick merged into its copy does not enter the motion.
+        ``None`` without a sampler, before the tick has taken a reading, or
+        for a ``t`` before it.
+        """
+        with self._sample_lock:
+            taken = self._sample_taken
+            hist = list(self._sample_hist)
+        if taken is None or not hist or taken[1].pose is None:
+            return None
+        t0, first = taken
+        if t is None:
+            when, last = hist[-1]
+        else:
+            if t < t0:
+                return None
+            when, last = _sample_at(hist, min(float(t), hist[-1][0]))
+        if last is None or last.pose is None or when < t0:
+            return None
+        motion = conv.compose_poses(conv.invert_pose(first.pose), last.pose)
+        return motion, when, when - t0
 
     def _ensure_sampler(self) -> None:
         if self._sampler_closed or self._loop.is_closed():
@@ -798,6 +853,7 @@ class BuiltinSensors:
             self._sample_prev_t = now
             self._sample_prev_vtheta = float(sample.vtheta)
             self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
+            self._sample_hist.append((now, self._sample_latest))
             self._sample_seq += 1
             self._odom_reads += 1
             self._odom_last_ok_at = now

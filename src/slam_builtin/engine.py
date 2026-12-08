@@ -291,6 +291,8 @@ class BuiltinSlamEngine:
         self._step_stack: list = []
         self._last_turn: tuple = (0.0, {})
         self._tick_timing = TickTiming()
+        # When the update loop last finished a turn (``pose_now_age_s``).
+        self._turn_done_at: Optional[float] = None
         self._watch_thread: Optional[threading.Thread] = None
         # Where the last map rebuild stood partway through (see
         # ``_RENDER_CHECKPOINT_LAG``), and the box clears it had applied.
@@ -3102,6 +3104,73 @@ class BuiltinSlamEngine:
                 return None
             return conv.compose_poses(self._pose, conv.invert_pose(motion))
 
+    # How long navigation's pose may run on odometry alone past SLAM's last
+    # turn, and how fast it may plausibly have moved meanwhile.
+    _POSE_AHEAD_MAX_S = 3.0
+    _POSE_AHEAD_M_S = 1.0
+    _POSE_AHEAD_RAD_S = 2.0
+
+    def _odom_ahead(
+        self, t: Optional[float] = None
+    ) -> Optional[tuple[conv.Pose2D, float]]:
+        """Odometry since the reading SLAM's last turn took: ``(motion, when)``."""
+        fn = getattr(self._sensors, "odom_motion_since_taken", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn(t)
+        except Exception:  # noqa: BLE001
+            return None
+        if got is None:
+            return None
+        motion, when, span = got
+        if not 0.0 <= span <= self._POSE_AHEAD_MAX_S:
+            return None
+        if (
+            math.hypot(motion.x, motion.y) > 0.2 + self._POSE_AHEAD_M_S * span
+            or abs(motion.theta) > 0.2 + self._POSE_AHEAD_RAD_S * span
+        ):
+            return None
+        return motion, when
+
+    def get_pose_now(self) -> conv.Pose2D:
+        """SLAM's pose moved on by the odometry read since its last turn.
+
+        For navigation and GetPosition. A turn that matches and paints a scan
+        can take seconds on a robot with two 3D lidars, and its pose stood
+        still meanwhile: on G2-Genie (2026-12-08) navigation drove at 0.6 m/s
+        on a pose frozen for up to 2.3 s, then jumped 1.07 m and 26 degrees.
+        The odometry sampler keeps reading at its own rate the whole time.
+        SLAM's own work uses ``get_pose``.
+        """
+        with self._lock:
+            pose = self._pose
+        ahead = self._odom_ahead()
+        return pose if ahead is None else conv.compose_poses(pose, ahead[0])
+
+    def get_pose_now_at(self, t: float) -> Optional[conv.Pose2D]:
+        """``get_pose_at``, and for ``t`` after SLAM's last turn, ``get_pose_now`` then."""
+        with self._lock:
+            pose = self._pose
+            last = self._odom_hist[-1][0] if self._odom_hist else None
+            if last is None or not math.isfinite(t) or t <= last:
+                motion = self._motion_since(t)
+                if motion is None:
+                    return None
+                return conv.compose_poses(pose, conv.invert_pose(motion))
+        ahead = self._odom_ahead(t)
+        return pose if ahead is None else conv.compose_poses(pose, ahead[0])
+
+    def pose_now_age_s(self) -> Optional[float]:
+        """How old ``get_pose_now`` is: since the odometry it ends on, else
+        since SLAM's last turn finished. ``None`` before the first turn."""
+        now = time.monotonic()
+        ahead = self._odom_ahead()
+        if ahead is not None:
+            return max(0.0, now - ahead[1])
+        done = self._turn_done_at
+        return None if done is None else max(0.0, now - done)
+
     # Older captures are not compensated: the odometry history is short and a
     # frame this late is already refused by the scan age limits.
     _MAX_SCAN_LATENCY_S = 1.0
@@ -3496,6 +3565,7 @@ class BuiltinSlamEngine:
                 self._persist_pose(force=False)
                 self._add_step("pose_file", perf_counter() - saved)
             total = perf_counter() - began
+            self._turn_done_at = time.monotonic()
             self._last_turn = (total, self._tick_steps)
             self._tick_timing.add(t0, total, self._tick_steps)
             self._tick_began_at = None

@@ -108,11 +108,16 @@ class BuiltinSlamHost:
         self._engine.set_pose(pose)
 
     def get_pose_in_map(self) -> Optional[conv.Pose2D]:
-        return self._engine.get_pose()
+        """Map pose now: SLAM's pose moved on by odometry since its last turn."""
+        return self._engine.get_pose_now()
 
     def get_pose_in_map_at(self, t: float) -> Optional[conv.Pose2D]:
         """Map pose at monotonic time ``t`` (``None`` outside recent history)."""
-        return self._engine.get_pose_at(t)
+        return self._engine.get_pose_now_at(t)
+
+    def get_pose_age_s(self) -> Optional[float]:
+        """Seconds since the reading ``get_pose_in_map`` ends on."""
+        return self._engine.pose_now_age_s()
 
     def pose_restored_from_disk(self) -> bool:
         return self._engine.pose_restored_from_disk()

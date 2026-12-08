@@ -115,6 +115,7 @@ class ViamWorldIO:
         logger=None,
         pose_provider: Optional[Callable[[], Optional[conv.Pose2D]]] = None,
         pose_at_provider: Optional[Callable[[float], Optional[conv.Pose2D]]] = None,
+        pose_age_provider: Optional[Callable[[], Optional[float]]] = None,
         map_provider: Optional[Callable[[], Optional[dict]]] = None,
         scan_provider: Optional[Callable[[float], Optional[conv.LaserScan2D]]] = None,
         localization_hold_provider: Optional[Callable[[], Optional[dict]]] = None,
@@ -151,6 +152,8 @@ class ViamWorldIO:
         # they were taken from; stamping the pose at read time drew every
         # obstacle shifted by speed × latency (rotated during a turn).
         self._pose_at_provider = pose_at_provider
+        self._pose_age_provider = pose_age_provider
+        self._pose_stale_since: Optional[float] = None
         # lidar name -> monotonic capture estimate of the last frame read.
         self._read_captured_at: dict[str, float] = {}
         self._map_provider = map_provider
@@ -1170,8 +1173,37 @@ class ViamWorldIO:
         except Exception:  # noqa: BLE001
             return None
 
+    # Drive at full speed on a pose up to this old (s), slow down past it, and
+    # stop by the second. SLAM's pose moves with odometry between its turns,
+    # so it is normally a sampler period old (0.05 s); this is for when that
+    # stops too.
+    _POSE_STALE_SLOW_S = 0.5
+    _POSE_STALE_STOP_S = 1.0
+
+    def _stale_pose_scale(self) -> tuple[float, Optional[float]]:
+        """``(speed scale, pose age)`` for the next command."""
+        if self._pose_age_provider is None:
+            return 1.0, None
+        try:
+            age = self._pose_age_provider()
+        except Exception:  # noqa: BLE001
+            return 1.0, None
+        if age is None or age <= self._POSE_STALE_SLOW_S:
+            self._pose_stale_since = None
+            return 1.0, age
+        if self._pose_stale_since is None:
+            self._pose_stale_since = time.monotonic()
+            self._log(
+                f"nav: the pose is {age:.2f} s old; slowing down until it moves again"
+            )
+        span = self._POSE_STALE_STOP_S - self._POSE_STALE_SLOW_S
+        return max(0.0, (self._POSE_STALE_STOP_S - age) / span), age
+
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
         vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
+        scale, pose_age = self._stale_pose_scale()
+        if scale < 1.0:
+            vx, vy, vtheta = vx * scale, vy * scale, vtheta * scale
         lx_mm, ly_mm, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, self._convention
         )
@@ -1186,6 +1218,10 @@ class ViamWorldIO:
             "issued": False,
             "error": None,
         }
+        if pose_age is not None:
+            intent["pose_age_s"] = round(float(pose_age), 3)
+        if scale < 1.0:
+            intent["stale_pose_scale"] = round(scale, 3)
         desired = (vx, vy, vtheta)
         now = time.monotonic()
         if (
