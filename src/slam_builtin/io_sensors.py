@@ -111,10 +111,14 @@ class BuiltinSensors:
         self._lidar_pending: set[str] = set()
         # Last per-sensor scans, including depth cameras left out of the match.
         self._mapping_frames: list = []
-        # One gRPC scan read per lidar. A dead camera that ignores cancel must
-        # not stack a new GetPointCloud on every tick — that wedges the module
-        # loop, so localization stays blind after the device returns.
-        self._lidar_futs: dict[str, tuple[concurrent.futures.Future, float]] = {}
+        # One gRPC read of every lidar together, in flight between turns:
+        # (future, when it was sent, lidar names). One at a time, so a dead
+        # camera that ignores cancel does not stack a new GetPointCloud on
+        # every tick — that wedges the module loop, so localization stays
+        # blind after the device returns.
+        self._lidar_read: Optional[
+            tuple[concurrent.futures.Future, float, tuple[str, ...]]
+        ] = None
         self._heading_debug: dict = {"source": "none", "heading_rad": None}
         # Gyro-integrated yaw fallback from heading_sensor AngularVelocity
         # (wit-motion exposes deg/s); used only when no absolute orientation.
@@ -192,9 +196,11 @@ class BuiltinSensors:
 
     # Do not hammer the lidar faster than it can publish a revolution.
     _SCAN_MIN_REFETCH_S = 0.04
-    # Healthy GetPointCloud returns in a few milliseconds. Don't block the
-    # SLAM tick longer than this while one read is already in flight.
+    # How long the very first turn waits for the first scan. Later turns never
+    # wait: they take a finished read and start the next one.
     _LIDAR_RPC_WAIT_S = 0.05
+    # How long a status probe waits for its own read of one lidar.
+    _LIDAR_PROBE_WAIT_S = 2.0
     # Abandon a read that has not finished (dead camera / lidar). The next
     # tick starts a fresh call instead of waiting on the wedged one.
     _LIDAR_RPC_STUCK_S = 5.0
@@ -236,10 +242,12 @@ class BuiltinSensors:
         frames = []
         match = []
         captured = []
+        scans = self._read_lidar_scans(
+            [lidar for lidar in lidars if not lidar.obstacles_only],
+            max_age_s=max_age_s,
+        )
         for lidar in lidars:
-            if lidar.obstacles_only:
-                continue
-            scan = self._read_lidar_scan_sync(lidar, max_age_s=max_age_s)
+            scan = None if lidar.obstacles_only else scans.get(lidar.name)
             if scan is None:
                 continue
             frames.append((lidar, scan))
@@ -382,62 +390,139 @@ class BuiltinSensors:
         self._read_captured_at[lidar.name] = time.monotonic() - max(0.0, float(age))
         return self._pcd_to_scan(raw, lidar)
 
+    def _read_lidar_scans(
+        self, lidars: Sequence[LidarConfig], *, max_age_s: float
+    ) -> dict:
+        """This turn's new scans, ``{lidar name: scan}``: shared memory first,
+        then one background gRPC read of the rest (``_poll_lidars_grpc``)."""
+        scans = {}
+        over_grpc = []
+        for lidar in lidars:
+            self._lidar_pending.discard(lidar.name)
+            shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
+            if shm_scan is not None:
+                scans[lidar.name] = shm_scan
+            elif not (lidar.shm_name and lidar.shm_required):
+                cam = self._cameras.get(lidar.name)
+                if cam is not None:
+                    over_grpc.append((cam, lidar))
+        if over_grpc:
+            scans.update(self._poll_lidars_grpc(over_grpc))
+        return scans
+
     def _read_lidar_scan_sync(
         self, lidar: LidarConfig, *, max_age_s: float
     ) -> Optional[conv.LaserScan2D]:
-        self._lidar_pending.discard(lidar.name)
+        """One lidar's scan for a status probe: its own read, waited for.
+
+        Separate from the reads the SLAM loop keeps in flight, so a probe
+        neither takes a scan the loop is waiting on nor starts one it would.
+        """
         shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
         if shm_scan is not None:
             return shm_scan
         if lidar.shm_name and lidar.shm_required:
             return None
         cam = self._cameras.get(lidar.name)
-        if cam is None:
+        if cam is None or self._loop.is_closed():
             return None
-        return self._poll_lidar_grpc(cam, lidar)
-
-    def _poll_lidar_grpc(self, cam, lidar: LidarConfig) -> Optional[conv.LaserScan2D]:
-        """One in-flight scan RPC. A stuck call is abandoned, not piled up."""
-        name = lidar.name
-        now = time.monotonic()
-        slot = self._lidar_futs.get(name)
-        if slot is not None:
-            fut, started = slot
-            if fut.done():
-                self._lidar_futs.pop(name, None)
-                self._read_captured_at[name] = started
-                try:
-                    return fut.result()
-                except Exception:  # noqa: BLE001
-                    return None
-            if now - started <= self._LIDAR_RPC_STUCK_S:
-                self._lidar_pending.add(name)
-                return None
+        fut = asyncio.run_coroutine_threadsafe(
+            self._read_lidar_scan_grpc(cam, lidar), self._loop
+        )
+        try:
+            return fut.result(timeout=self._LIDAR_PROBE_WAIT_S)
+        except TimeoutError:
             _abandon_future(fut)
-            self._lidar_futs.pop(name, None)
-            self._log(
-                f"lidar {name} scan read stuck for {now - started:.1f}s; retrying"
-            )
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _poll_lidars_grpc(self, pairs: list) -> dict:
+        """Scans of the lidars read over gRPC, without holding up the turn.
+
+        Every lidar is read together in one background read, one read at a
+        time. A turn takes a finished read's scans and sends the next read at
+        once; while a read is out, the turn gets nothing new from them and
+        works on odometry, and the engine places the scan it does get from
+        when that read was sent (``scan_captured_at``). Waiting here for each
+        read had cost every turn up to 50 ms a lidar: on G2-Genie, with two
+        Livox lidars whose reads take longer than that, 55 ms of a 155 ms
+        turn. Only the very first read is waited for, briefly, so a robot
+        with no scan yet gets one on its first turn.
+        """
+        now = time.monotonic()
+        names = tuple(lidar.name for _cam, lidar in pairs)
+        got: dict = {}
+        slot = self._lidar_read
+        if slot is not None:
+            fut, sent, out_names = slot
+            if fut.done():
+                self._lidar_read = None
+                got = self._take_lidar_read(fut, sent)
+            elif now - sent <= self._LIDAR_RPC_STUCK_S:
+                self._lidar_pending.update(out_names)
+                return {}
+            else:
+                _abandon_future(fut)
+                self._lidar_read = None
+                self._log(
+                    f"lidar read of {', '.join(out_names)} stuck for "
+                    f"{now - sent:.1f}s; retrying"
+                )
+        fut = self._send_lidar_read(pairs, now)
+        if fut is None or got or self._scan_cache is not None:
+            if fut is not None and not got:
+                self._lidar_pending.update(names)
+            return got
+        try:
+            fut.result(timeout=self._LIDAR_RPC_WAIT_S)
+        except TimeoutError:
+            self._lidar_pending.update(names)
+            return {}
+        except Exception:  # noqa: BLE001
+            self._lidar_read = None
+            return {}
+        self._lidar_read = None
+        got = self._take_lidar_read(fut, now)
+        self._send_lidar_read(pairs, time.monotonic())
+        return got
+
+    def _send_lidar_read(
+        self, pairs: list, now: float
+    ) -> Optional[concurrent.futures.Future]:
         if self._loop.is_closed():
             return None
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                self._read_lidar_scan_grpc(cam, lidar), self._loop
+                self._read_lidars_grpc(list(pairs)), self._loop
             )
         except Exception:  # noqa: BLE001
             return None
-        self._lidar_futs[name] = (fut, now)
+        self._lidar_read = (fut, now, tuple(lidar.name for _cam, lidar in pairs))
+        return fut
+
+    def _take_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> dict:
         try:
-            result = fut.result(timeout=self._LIDAR_RPC_WAIT_S)
-        except TimeoutError:
-            self._lidar_pending.add(name)
-            return None
+            scans = fut.result()
         except Exception:  # noqa: BLE001
-            self._lidar_futs.pop(name, None)
-            return None
-        self._lidar_futs.pop(name, None)
-        self._read_captured_at[name] = now
-        return result
+            return {}
+        got = {}
+        for name, scan in scans.items():
+            if scan is not None:
+                self._read_captured_at[name] = sent
+                got[name] = scan
+        return got
+
+    async def _read_lidars_grpc(self, pairs: list) -> dict:
+        """Read every lidar in ``pairs`` at once: ``{name: scan or None}``."""
+        scans = await asyncio.gather(
+            *(self._read_lidar_scan_grpc(cam, lidar) for cam, lidar in pairs),
+            return_exceptions=True,
+        )
+        return {
+            lidar.name: None if isinstance(scan, BaseException) else scan
+            for (_cam, lidar), scan in zip(pairs, scans)
+        }
 
     async def _read_lidar_scan_grpc(
         self, cam, lidar: LidarConfig
@@ -718,12 +803,16 @@ class BuiltinSensors:
             self._odom_last_ok_at = now
 
     def close(self) -> None:
-        """Stop the odometry sampler (SLAM rebuilt or closed)."""
+        """Stop the odometry sampler and the lidar read in flight (SLAM rebuilt or closed)."""
         self._sampler_closed = True
         sampler, self._sampler = self._sampler, None
         if sampler is not None:
             # Thread-safe: cancels the task on the module loop.
             sampler.cancel()
+        read, self._lidar_read = self._lidar_read, None
+        if read is not None:
+            _abandon_future(read[0])
+            read[0].cancel()
 
     def get_odom(self) -> Optional[conv.OdomReading]:
         # Prefer wheel/movement odometry when configured. IMU shm is a fallback

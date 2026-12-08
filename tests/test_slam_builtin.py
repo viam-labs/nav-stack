@@ -1395,6 +1395,15 @@ def test_engine_skips_insert_when_spinning_fast(tmp_path: Path):
     assert engine.get_pose().theta == pytest.approx(math.radians(30.0), abs=1e-6)
 
 
+def _each_lidar(read_one):
+    """``_read_lidar_scans`` from a per-lidar reader, in lidar order."""
+
+    def _read_all(lidars, *, max_age_s):
+        return {lidar.name: read_one(lidar, max_age_s=max_age_s) for lidar in lidars}
+
+    return _read_all
+
+
 def test_builtin_sensors_get_scan_fresh_dedupes_same_revolution(monkeypatch):
     import asyncio
 
@@ -1419,7 +1428,7 @@ def test_builtin_sensors_get_scan_fresh_dedupes_same_revolution(monkeypatch):
         calls["n"] += 1
         return s
 
-    monkeypatch.setattr(sensors, "_read_lidar_scan_sync", _read)
+    monkeypatch.setattr(sensors, "_read_lidar_scans", _each_lidar(_read))
     monkeypatch.setattr(sensors, "_SCAN_MIN_REFETCH_S", 0.0)
     a = sensors.get_scan(0.75, fresh=True)
     b = sensors.get_scan(0.75, fresh=True)  # identical content → same object
@@ -1463,7 +1472,7 @@ def test_builtin_sensors_reports_when_the_scan_was_captured(monkeypatch):
         sensors._read_captured_at[lidar.name] = captured  # noqa: SLF001
         return scan
 
-    monkeypatch.setattr(sensors, "_read_lidar_scan_sync", _read)
+    monkeypatch.setattr(sensors, "_read_lidar_scans", _each_lidar(_read))
     monkeypatch.setattr(sensors, "_SCAN_MIN_REFETCH_S", 0.0)
     sensors.get_scan(0.75, fresh=True)
     assert sensors.scan_captured_at() == pytest.approx(5.0)
@@ -1505,7 +1514,7 @@ def test_builtin_sensors_get_scan_accepts_replay_after_dropout(monkeypatch):
             return None
         return wall
 
-    monkeypatch.setattr(sensors, "_read_lidar_scan_sync", _read)
+    monkeypatch.setattr(sensors, "_read_lidar_scans", _each_lidar(_read))
     monkeypatch.setattr(sensors, "_SCAN_MIN_REFETCH_S", 0.0)
     first = sensors.get_scan(0.75, fresh=True)
     assert first is wall
@@ -1526,15 +1535,26 @@ def test_builtin_sensors_get_scan_accepts_replay_after_dropout(monkeypatch):
     assert sensors.get_scan(0.75, fresh=True) is None
 
 
-def test_lidar_grpc_returns_a_fast_scan_on_the_same_call():
+def _loop_thread():
     import asyncio
     import threading
-
-    from src.slam_builtin.io_sensors import BuiltinSensors
 
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
+    return loop, thread
+
+
+def _stop_loop(loop, thread):
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=2.0)
+    loop.close()
+
+
+def test_a_status_probe_reads_one_lidar_on_its_own():
+    from src.slam_builtin.io_sensors import BuiltinSensors
+
+    loop, thread = _loop_thread()
     try:
         cfg = SlamConfig.from_dict({"base": "b", "lidar": "front"})
         sensors = BuiltinSensors(
@@ -1554,12 +1574,10 @@ def test_lidar_grpc_returns_a_fast_scan_on_the_same_call():
         sensors._read_lidar_scan_grpc = _grpc  # noqa: SLF001
         got = sensors._read_lidar_scan_sync(cfg.lidars[0], max_age_s=1.0)  # noqa: SLF001
         assert got is wall
-        assert sensors._lidar_futs == {}  # noqa: SLF001
-        assert sensors._lidar_pending == set()  # noqa: SLF001
+        # The SLAM loop's own read is neither taken nor started by a probe.
+        assert sensors._lidar_read is None  # noqa: SLF001
     finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2.0)
-        loop.close()
+        _stop_loop(loop, thread)
 
 
 def test_lidar_grpc_does_not_pile_up_when_camera_hangs():
@@ -1574,9 +1592,7 @@ def test_lidar_grpc_does_not_pile_up_when_camera_hangs():
 
     from src.slam_builtin.io_sensors import BuiltinSensors
 
-    loop = asyncio.new_event_loop()
-    thread = threading.Thread(target=loop.run_forever, daemon=True)
-    thread.start()
+    loop, thread = _loop_thread()
     release = threading.Event()
     try:
         calls = {"n": 0}
@@ -1593,33 +1609,115 @@ def test_lidar_grpc_does_not_pile_up_when_camera_hangs():
                 "lidars": [{"name": "front", "scan_source": "point_cloud"}],
             }
         )
+        cam = _Cam()
         sensors = BuiltinSensors(
             cfg=cfg,
-            cameras={"front": _Cam()},
+            cameras={"front": cam},
             movement_sensor=None,
             heading_sensor=None,
             shm_lidar=None,
             loop=loop,
             odom_reader=None,
         )
-        sensors._LIDAR_RPC_WAIT_S = 0.05  # noqa: SLF001
         sensors._LIDAR_RPC_STUCK_S = 0.2  # noqa: SLF001
-        lidar = cfg.lidars[0]
+        pairs = [(cam, cfg.lidars[0])]
 
         t0 = time.monotonic()
-        assert sensors._read_lidar_scan_sync(lidar, max_age_s=1.0) is None  # noqa: SLF001
+        assert sensors._poll_lidars_grpc(pairs) == {}  # noqa: SLF001
         assert time.monotonic() - t0 < 0.4
-        assert sensors._read_lidar_scan_sync(lidar, max_age_s=1.0) is None  # noqa: SLF001
+        assert sensors._poll_lidars_grpc(pairs) == {}  # noqa: SLF001
         assert calls["n"] == 1
+        assert sensors._lidar_pending == {"front"}  # noqa: SLF001
         time.sleep(0.25)
-        assert sensors._read_lidar_scan_sync(lidar, max_age_s=1.0) is None  # noqa: SLF001
+        assert sensors._poll_lidars_grpc(pairs) == {}  # noqa: SLF001
         assert calls["n"] == 2
     finally:
         release.set()
         time.sleep(0.1)
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(timeout=2.0)
-        loop.close()
+        _stop_loop(loop, thread)
+
+
+def _wall_pcd(x: float) -> bytes:
+    """A short wall across the lidar's +x axis, ``x`` meters ahead."""
+    rows = "\n".join(f"{x:.3f} {y:.3f} 0.5" for y in np.linspace(-1.0, 1.0, 41))
+    return (
+        "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\n"
+        "COUNT 1 1 1\nWIDTH 41\nHEIGHT 1\nPOINTS 41\nDATA ascii\n" + rows + "\n"
+    ).encode()
+
+
+def test_a_turn_never_waits_for_lidar_reads_once_it_has_scans():
+    """G2-Genie (2026-12-08): each Livox read took longer than the 50 ms a turn
+    waited for it, so 55 ms of every 155 ms turn went to waiting."""
+    import asyncio
+    import time
+
+    from src.slam_builtin.io_sensors import BuiltinSensors
+
+    loop, thread = _loop_thread()
+    sent: dict = {"front": [], "back": []}
+
+    class _Cam:
+        def __init__(self, name):
+            self.name = name
+
+        async def get_point_cloud(self, **_kwargs):
+            sent[self.name].append(time.monotonic())
+            await asyncio.sleep(0.15)  # slower than a turn
+            return (_wall_pcd(2.0 + 0.01 * len(sent[self.name])), "pointcloud/pcd")
+
+    try:
+        cfg = SlamConfig.from_dict(
+            {
+                "base": "b",
+                "lidars": [
+                    {"name": "front", "scan_source": "point_cloud", "shm_name": ""},
+                    {
+                        "name": "back",
+                        "scan_source": "point_cloud",
+                        "shm_name": "",
+                        "mount": {"theta": math.pi},
+                    },
+                ],
+            }
+        )
+        sensors = BuiltinSensors(
+            cfg=cfg,
+            cameras={"front": _Cam("front"), "back": _Cam("back")},
+            movement_sensor=None,
+            heading_sensor=None,
+            shm_lidar=None,
+            loop=loop,
+            odom_reader=None,
+        )
+        sensors._SCAN_MIN_REFETCH_S = 0.0  # noqa: SLF001
+        first_turn = None
+        waits, scans = [], []
+        t_end = time.monotonic() + 1.2
+        while time.monotonic() < t_end:
+            t0 = time.monotonic()
+            scan = sensors.get_scan(2.0, fresh=True)
+            waited = time.monotonic() - t0
+            if sensors._scan_cache is None or first_turn is None:  # noqa: SLF001
+                first_turn = first_turn or waited
+            else:
+                waits.append(waited)
+            if scan is not None and (not scans or scan is not scans[-1]):
+                scans.append(scan)
+                # Placed from when its read was sent, not when the turn took it.
+                assert sensors.scan_captured_at() <= time.monotonic() - 0.14
+            time.sleep(0.03)  # the rest of a turn
+        assert first_turn <= 0.1
+        assert max(waits) < 0.04  # it had waited up to 0.05 s a lidar
+        # A read every ~0.15 s, sent again as soon as a turn took the last one.
+        assert len(scans) >= 5
+        # Both lidars are read together.
+        for a, b in zip(sent["front"], sent["back"]):
+            assert abs(a - b) < 0.01
+        sensors.close()
+        time.sleep(0.05)
+    finally:
+        _stop_loop(loop, thread)
 
 
 def test_builtin_sensors_get_scan_skips_obstacles_only(monkeypatch):
@@ -1652,7 +1750,7 @@ def test_builtin_sensors_get_scan_skips_obstacles_only(monkeypatch):
         seen.append(lidar.name)
         return _wall_scan(dist=2.0)
 
-    monkeypatch.setattr(sensors, "_read_lidar_scan_sync", _read)
+    monkeypatch.setattr(sensors, "_read_lidar_scans", _each_lidar(_read))
     monkeypatch.setattr(sensors, "_SCAN_MIN_REFETCH_S", 0.0)
     assert sensors.get_scan(1.0, fresh=True) is not None
     assert seen == ["front"]
@@ -2108,7 +2206,7 @@ def test_match_scan_leaves_out_a_depth_camera(monkeypatch):
         dist = 1.0 if lidar.name == "depth" else 3.0
         return _wall_scan(dist=dist)
 
-    monkeypatch.setattr(sensors, "_read_lidar_scan_sync", _read)
+    monkeypatch.setattr(sensors, "_read_lidar_scans", _each_lidar(_read))
     monkeypatch.setattr(sensors, "_SCAN_MIN_REFETCH_S", 0.0)
     scan = sensors.get_scan(1.0, fresh=True)
     assert scan is not None
