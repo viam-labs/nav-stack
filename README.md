@@ -111,6 +111,17 @@ removes a stand or mast on the chassis without a radial `min_range`, so a hit
 the same distance in front of the bumper is kept. Set
 `"crop_inside_footprint": false` to keep those returns.
 
+Each `GetPointCloud` for a lidar also asks its driver for just those points
+(`crop_in_driver`, default `true`): `extra.crop` carries the lidar's
+`z_min`/`z_max`, `min_range`/`max_range`, its `mount`, and the robot's box or
+radius when the footprint crop is on. A driver that knows it (such as
+`viam:agibot:g2-lidar`) sends only the points nav-stack would keep, unchanged
+and in its own frame; on G2-Genie that halved each 234 KB Livox scan before
+dropping the robot itself. A driver that does not know it ignores it, and one
+that fails a read carrying it is read whole from then on. Depth cameras
+(`cloud_frame: camera_optical`) are never asked. Set `"crop_in_driver": false`
+to always read whole clouds.
+
 **Footprint resolution** (SLAM, `navigation` and `navigation-external` alike):
 the base's framesystem box geometry is read as Viam +Y forward (length), +X
 right (width). `footprint_length_m` and `footprint_width_m` are optional and

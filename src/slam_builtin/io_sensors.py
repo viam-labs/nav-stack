@@ -21,6 +21,7 @@ from ..config import (
     SlamConfig,
 )
 from ..geom import conversions as conv
+from ..sensors.point_cloud_read import read_point_cloud
 from ..shm import imushm, pcshm
 
 
@@ -90,6 +91,8 @@ class BuiltinSensors:
         self._skip_get_laser_scan = (
             skip_get_laser_scan if skip_get_laser_scan is not None else set()
         )
+        # Lidars whose driver refused ``extra.crop``: read whole.
+        self._crop_refused: set = set()
         self._scan_max_age_s = float(scan_max_age_s)
         self._scan_cache: Optional[conv.LaserScan2D] = None
         self._scan_cache_at = 0.0  # first time this exact scan content was seen
@@ -444,7 +447,13 @@ class BuiltinSensors:
         name = lidar.name
 
         async def _from_point_cloud() -> Optional[conv.LaserScan2D]:
-            data = await cam.get_point_cloud(timeout=timeout)
+            data = await read_point_cloud(
+                cam,
+                lidar,
+                timeout=timeout,
+                refused=self._crop_refused,
+                log=self._log,
+            )
             raw = data[0] if isinstance(data, tuple) else data
             return self._pcd_to_scan(raw, lidar)
 

@@ -20,6 +20,7 @@ from ...config import (
     body_twist_to_viam_set_velocity,
 )
 from ...geom import conversions as conv
+from ...sensors.point_cloud_read import read_point_cloud
 from ...shm import pcshm
 from ...slam_client import parse_get_grid, slam_pose_to_pose2d
 from .viz_store import NavVizStore
@@ -136,6 +137,8 @@ class ViamWorldIO:
         self._map_cache_s = map_cache_s
         self._scan_bins = scan_bins
         self._logger = logger
+        # Lidars whose driver refused ``extra.crop``: read whole.
+        self._crop_refused: set = set()
         # The robot's arms and attachments past the base (``robot_body``), set
         # by the navigation service; the guard reads its parts every tick.
         self.robot_body = None
@@ -924,7 +927,13 @@ class ViamWorldIO:
                 if cam is None:
                     return
                 requested_at = time.monotonic()
-                data = await cam.get_point_cloud(timeout=2.0)
+                data = await read_point_cloud(
+                    cam,
+                    lidar,
+                    timeout=2.0,
+                    refused=self._crop_refused,
+                    log=self._log,
+                )
                 raw = data[0] if isinstance(data, tuple) else data
                 loop = asyncio.get_running_loop()
                 scan = await loop.run_in_executor(
@@ -1020,7 +1029,13 @@ class ViamWorldIO:
         name = lidar.name
 
         async def _from_point_cloud() -> Optional[conv.LaserScan2D]:
-            data = await cam.get_point_cloud(timeout=timeout)
+            data = await read_point_cloud(
+                cam,
+                lidar,
+                timeout=timeout,
+                refused=self._crop_refused,
+                log=self._log,
+            )
             raw = data[0] if isinstance(data, tuple) else data
             return self._pcd_to_scan(raw, lidar)
 

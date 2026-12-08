@@ -256,6 +256,47 @@ class LidarConfig:
     # robot seeing its own arms, grippers and attachments, posed from their
     # joints (``robot_body``). Only with ``crop_inside_footprint``.
     self_filter: Optional[Any] = field(default=None, repr=False, compare=False)
+    # Ask the driver for only the points kept here (``extra.crop`` on
+    # GetPointCloud; see ``driver_crop``). A driver that does not know it
+    # ignores it; one that rejects it is asked without it from then on.
+    crop_in_driver: bool = True
+
+    def driver_crop(self) -> Optional[dict]:
+        """``extra`` for GetPointCloud asking for this lidar's band, range and the points off the robot.
+
+        Judged with this mount, the way ``prepare_lidar_point_cloud`` judges
+        them; the driver sends the points it keeps unchanged, in its own
+        frame. The cloud is still cropped here too. On G2-Genie's Livox
+        lidars about half of each 20,000-point scan is floor, ceiling or the
+        robot itself, and every SLAM tick read two of them over gRPC.
+        """
+        if not self.crop_in_driver or self.cloud_frame != CLOUD_FRAME_SENSOR:
+            return None
+        crop: dict = {
+            "z_min": float(self.z_min),
+            "z_max": float(self.z_max),
+            "min_range": max(0.0, float(self.min_range)),
+        }
+        if self.max_range > 0:
+            crop["max_range"] = float(self.max_range)
+        if not self.points_in_base_link:
+            crop["mount"] = {
+                "x": float(self.x),
+                "y": float(self.y),
+                "z": float(self.z),
+                "roll": float(self.roll),
+                "pitch": float(self.pitch),
+                "theta": float(self.theta),
+            }
+        if self.crop_inside_footprint:
+            if self.footprint_length_m > 0 and self.footprint_width_m > 0:
+                crop["footprint"] = {
+                    "length": float(self.footprint_length_m),
+                    "width": float(self.footprint_width_m),
+                }
+            elif self.footprint_radius_m > 0:
+                crop["footprint"] = {"radius": float(self.footprint_radius_m)}
+        return {"crop": crop}
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "LidarConfig":
@@ -305,6 +346,7 @@ class LidarConfig:
             fov_deg=float(d.get("fov_deg", 87.0)),
             vfov_deg=float(d.get("vfov_deg", 58.0)),
             crop_inside_footprint=bool(d.get("crop_inside_footprint", True)),
+            crop_in_driver=bool(d.get("crop_in_driver", True)),
         )
 
 
