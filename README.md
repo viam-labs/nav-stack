@@ -111,6 +111,17 @@ removes a stand or mast on the chassis without a radial `min_range`, so a hit
 the same distance in front of the bumper is kept. Set
 `"crop_inside_footprint": false` to keep those returns.
 
+Each `GetPointCloud` for a lidar also asks its driver for just those points
+(`crop_in_driver`, default `true`): `extra.crop` carries the lidar's
+`z_min`/`z_max`, `min_range`/`max_range`, its `mount`, and the robot's box or
+radius when the footprint crop is on. A driver that knows it (such as
+`viam:agibot:g2-lidar`) sends only the points nav-stack would keep, unchanged
+and in its own frame; on G2-Genie that halved each 234 KB Livox scan before
+dropping the robot itself. A driver that does not know it ignores it, and one
+that fails a read carrying it is read whole from then on. Depth cameras
+(`cloud_frame: camera_optical`) are never asked. Set `"crop_in_driver": false`
+to always read whole clouds.
+
 **Footprint resolution** (SLAM, `navigation` and `navigation-external` alike):
 the base's framesystem box geometry is read as Viam +Y forward (length), +X
 right (width). `footprint_length_m` and `footprint_width_m` are optional and
@@ -119,6 +130,46 @@ from the framesystem. A side neither sets takes `2 × robot_radius` when the
 other side is known. With no box and no `footprint_*`, navigation stays on its
 circular `robot_radius` model and SLAM crops a `robot_radius` disc. `0` and
 `null` mean "not set". Nav's `robot_radius` defaults to the box's half-width.
+
+**The rest of the robot** (`robot_body`, SLAM and `navigation`, default on):
+everything that hangs from the base in the machine's frame system and has a
+shape is part of the robot. That covers arms, grippers, a torso or head, cameras with a
+geometry, a mast or tray. Arms, gantries and grippers are posed from their
+joints, read 5 times a second (`get_joint_positions`, `get_position`,
+`get_current_inputs`), through the kinematic models viam-server reports for
+them, so a URDF or SVA arm works as configured. Frames that hang from
+`world` without going through the base are not part of the robot.
+
+- Lidar and depth returns that land on those shapes (within
+  `filter_margin_m`, default 0.04 m) are the robot seeing itself and are
+  dropped for SLAM and navigation alike: an arm held out in front no longer
+  reads as a wall at the bumper.
+- What reaches past the base is part of the robot for the collision guard:
+  one rectangle per arm (with what is mounted on it) or attachment, swept
+  with the base when it drives and turns. The robot stops before the gripper
+  meets a wall or a person, and does not turn an outstretched arm through
+  one. Something under an arm may be backed away from but not driven deeper
+  under, and the base may not reach it.
+- Planning keeps the base's center farther from walls by however far the
+  body reaches past the base to either side; recovery turns allow for the
+  arms' sweep; a recovery reverse needs the whole body clear.
+
+```json
+"robot_body": {"rate_hz": 5, "filter_margin_m": 0.04, "exclude": ["camera-wrist"]}
+```
+
+Slack cords and cables hanging off an arm are taken for the robot too: a
+cluster of at most `cord_max_points` (4) returns, no more than
+`cord_max_size_m` (0.04 m) across, within `cord_reach_m` (0.15 m) of a part.
+A chair's back, a person or a wall that close returns dozens of points and is
+kept. `cord_max_points: 0` turns it off.
+
+`exclude` names frames whose shapes should not count (a geometry that is
+wrong). `"robot_body": false` turns it off. SLAM `get_status` reports it
+under `robot_body`: the frames, which are read, each part's reach, and how
+far its posed arms are from viam-server's own poses (`pose_check`).
+Height is not used yet: an arm held high over a low table counts as if it
+were at the table's height.
 
 **Tuning via Viam config (no YAML editing required):**
 

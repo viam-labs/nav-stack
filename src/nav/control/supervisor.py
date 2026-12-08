@@ -171,6 +171,8 @@ class NavSupervisor:
         body_radius_m = cfg.inscribed_radius_m()
 
         # Rectangular collision guard: exact body; clearance_m sets keep-out pad.
+        # Arms, grippers and attachments that reach past the base come from
+        # the robot body the world tracks (``robot_body``), live.
         self._guard: Optional[FootprintGuard] = None
         if footprint_guard:
             clearance = max(0.0, float(robot_radius_m) - float(body_radius_m))
@@ -179,7 +181,8 @@ class NavSupervisor:
                     length_m=2.0 * nose_offset,
                     width_m=2.0 * float(body_radius_m),
                     padding_m=min(max(clearance, 0.04), 0.15),
-                )
+                ),
+                body=getattr(world, "robot_body", None),
             )
         self._depth_memory = DepthObstacleMemory(
             length_m=2.0 * nose_offset, width_m=2.0 * float(body_radius_m)
@@ -211,9 +214,12 @@ class NavSupervisor:
                     width_m=b.local_costmap_width_m,
                     height_m=b.local_costmap_height_m,
                     resolution=b.local_costmap_resolution,
-                    inflation_radius_m=cfg.effective_local_inflation_radius_m(),
-                    robot_radius_m=robot_radius_m,
-                    body_radius_m=body_radius_m,
+                    # Wider by what reaches past the base to the side, as the
+                    # body stands when the goal starts.
+                    inflation_radius_m=cfg.effective_local_inflation_radius_m()
+                    + self._body_wider_m,
+                    robot_radius_m=robot_radius_m + self._body_wider_m,
+                    body_radius_m=body_radius_m + self._body_wider_m,
                     cost_scaling_factor=b.cost_scaling_factor,
                 )
             )
@@ -320,23 +326,39 @@ class NavSupervisor:
 
     # -- Config accessors (read ``self._cfg``; no kwargs copy) ----------------
     @property
+    def _body_wider_m(self) -> float:
+        """How much farther to either side the body reaches than the base.
+
+        Planning keeps the base's center this much farther from walls, so an
+        arm held out to the side fits through the gaps it plans for. What
+        reaches ahead or behind is left to the guard, as the base's own length
+        is.
+        """
+        guard = self._guard
+        if guard is None or not len(guard.parts):
+            return 0.0
+        return max(0.0, guard.half_width_m - guard._hw)  # noqa: SLF001
+
+    @property
     def _inflation(self) -> float:
-        return self._cfg.effective_inflation_radius_m()
+        return self._cfg.effective_inflation_radius_m() + self._body_wider_m
 
     @property
     def _robot_radius(self) -> float:
-        return self._cfg.hard_clearance_radius_m()
+        return self._cfg.hard_clearance_radius_m() + self._body_wider_m
 
     @property
     def _body_radius(self) -> float:
-        return self._cfg.inscribed_radius_m()
+        return self._cfg.inscribed_radius_m() + self._body_wider_m
 
     @property
     def _spin_radius(self) -> float:
-        return max(
-            self._cfg.hard_clearance_radius_m(),
-            self._cfg.circumscribed_radius_m(),
-        )
+        spin = max(self._robot_radius, self._cfg.circumscribed_radius_m())
+        guard = self._guard
+        if guard is not None and len(guard.parts):
+            # An arm held out sweeps its own circle when the robot turns.
+            spin = max(spin, guard.reach_m)
+        return spin
 
     @property
     def _cost_scaling(self) -> float:
@@ -1624,8 +1646,8 @@ class NavSupervisor:
             bearing = self._corridor_prefer_rad(pose, goal, path)
         yaw = open_corridor_yaw(
             body,
-            half_length_m=guard._hl,
-            half_width_m=guard._hw + guard.cfg.padding_m,
+            half_length_m=guard.front_m,
+            half_width_m=guard.half_width_m + guard.cfg.padding_m,
             prefer_rad=bearing,
             min_travel_m=CORRIDOR_MIN_TRAVEL_M,
             max_yaw_rad=CORRIDOR_MAX_YAW_RAD,

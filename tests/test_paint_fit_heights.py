@@ -296,7 +296,7 @@ def test_the_merged_scan_keeps_the_pose_match_where_every_height_agrees(tmp_path
     found = engine._match_pose(room, _scan(walls), off)  # noqa: SLF001
     want = scan_match.refine_pose(room, _scan(walls), off)
     detail = engine.diagnostics()["match"]
-    assert detail["rule"] == "merged_scan" and len(detail["heights"]) == 2
+    assert detail["rule"] == "merged_scan"
     assert found[0] is not None and want[0] is not None
     assert (found[0].x, found[0].y, found[0].theta) == (
         want[0].x,
@@ -312,9 +312,8 @@ def test_one_lidar_height_is_matched_exactly_as_before(tmp_path):
     off = conv.Pose2D(0.10, 0.15, math.radians(4.0))
     found = engine._match_pose(room, walls, off)  # noqa: SLF001
     want = scan_match.refine_pose(room, walls, off)
-    assert found[4] is walls and engine.diagnostics()["match"] == {
-        "rule": "merged_scan"
-    }
+    assert found[4] is walls
+    assert engine.diagnostics()["match"]["rule"] == "merged_scan"
     assert found[1:4] == want[1:4]
     assert (found[0].x, found[0].y, found[0].theta) == (
         want[0].x,
@@ -425,3 +424,64 @@ def test_a_heading_lost_in_a_spin_is_found_by_the_height_that_fits(tmp_path):
     )  # noqa: SLF001
     assert found is not None and agreement >= _HEIGHT_VOTE_MIN_SCORE
     assert abs(conv.normalize_angle(found.theta)) < math.radians(5.0)
+
+
+def test_heights_are_searched_only_when_one_could_do_better(tmp_path, monkeypatch):
+    truth = conv.Pose2D(0.0, 0.0, 0.0)
+    walls = _room_ranges(truth)
+    searches = []
+    real = scan_match.refine_pose
+
+    def counted(*args, **kwargs):
+        searches.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(scan_match, "refine_pose", counted)
+    # Both heights see the walls and the merged scan fits them all but
+    # perfectly: no height could beat it by the margin, one search.
+    engine = _two_height_engine(tmp_path, walls, walls)
+    room = _map_of(engine)
+    engine._match_pose(room, _scan(walls), truth)  # noqa: SLF001
+    assert len(searches) == 1
+    assert (
+        engine.diagnostics()["match"]["heights"] == "not searched: none can do better"
+    )
+    # Furniture in half the low beams pulls the merged scan off: each height
+    # is searched as well, and the one the map explains takes over.
+    searches.clear()
+    low = _cluttered(walls, share=0.5)
+    engine = _two_height_engine(tmp_path / "clutter", low, walls)
+    room = _map_of(engine)
+    engine._match_pose(room, _scan(np.minimum(low, walls)), conv.Pose2D(0.0, 0.20, 0.0))  # noqa: SLF001
+    assert len(searches) == 3
+    assert engine.diagnostics()["match"]["rule"] == "best_height"
+
+
+def test_only_the_two_heights_that_fit_best_are_searched(tmp_path, monkeypatch):
+    truth = conv.Pose2D(0.0, 0.0, 0.0)
+    walls = _room_ranges(truth)
+    low = _cluttered(walls, share=0.5)
+    engine = _engine(tmp_path)
+    # Four heights: three see furniture, one the walls.
+    frames = [
+        SimpleNamespace(cloud_xyz=_cloud(r, z), range_min=0.05, range_max=25.0)
+        for r, z in ((low, 0.1), (low, 0.35), (low, 0.6), (walls, TOP_Z))
+    ]
+    engine._sensors.mapping_frames = lambda: frames  # noqa: SLF001
+    room = _map_of(engine)
+    searched = []
+    real = scan_match.refine_pose
+
+    def counted(occ_map, scan, pose, **kwargs):
+        searched.append(scan)
+        return real(occ_map, scan, pose, **kwargs)
+
+    monkeypatch.setattr(scan_match, "refine_pose", counted)
+    found = engine._match_pose(
+        room, _scan(np.minimum(low, walls)), conv.Pose2D(0.0, 0.20, 0.0)
+    )  # noqa: SLF001
+    assert len(searched) == 3  # the merged scan and two heights
+    detail = engine.diagnostics()["match"]
+    assert detail["rule"] == "best_height"
+    assert detail["decided_by"] == {"z_min_m": 1.0, "z_max_m": 1.25}
+    assert found[0] is not None and _far(found[0], truth) < 0.06

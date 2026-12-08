@@ -122,7 +122,7 @@ def plan_maneuver(
 ) -> Optional[List[Segment]]:
     """Moves that leave the body facing ``target`` with room to drive, or None."""
     if pts.size:
-        reach = radius_m + STEP_M + 0.3 + math.hypot(guard._hl, guard._hw)  # noqa: SLF001
+        reach = radius_m + STEP_M + 0.3 + guard.reach_m
         d2 = (pts[:, 0] - pose.x) ** 2 + (pts[:, 1] - pose.y) ** 2
         pts = pts[d2 <= reach * reach]
 

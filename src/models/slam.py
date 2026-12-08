@@ -55,6 +55,7 @@ from ..nav.stores.maps import MapStore, validate_map_name
 from ..nav.stores.publish import MapPublisher
 from ..nav.stores.record import SAVE_TO_KEY
 from ..nav.stores.transfer import Transfers
+from ..robot_body import live as robot_body
 from ..runtime import (
     SlamRuntime,
     active_navigation_status,
@@ -197,6 +198,8 @@ class SlamService(SLAM):
         self._vision_prepare_cancel: Optional[threading.Event] = None
         self._vision_runtime: Optional[dict] = None
         self._framesystem_task: Optional[asyncio.Task] = None
+        # The robot's arms, grippers and attachments, posed from their joints.
+        self._robot_body: Optional[robot_body.BodyTracker] = None
         self._framesystem_gen = 0
         self._framesystem_raw_attrs: Optional[Mapping] = None
         self._builtin_sensors: Optional[BuiltinSensors] = None
@@ -216,6 +219,7 @@ class SlamService(SLAM):
     ) -> tuple[Sequence[str], Sequence[str]]:
         attrs = struct_to_dict(config.attributes)
         cfg = SlamConfig.from_dict(attrs)
+        robot_body.BodySettings.from_attrs(attrs)
         return cfg.required_dependencies(), []
 
     def reconfigure(
@@ -356,6 +360,7 @@ class SlamService(SLAM):
         self._schedule_periodic_relocalize(loop)
         self._schedule_mapping_revisit(loop)
         self._schedule_framesystem_mounts(loop)
+        self._attach_robot_body(cfg, attrs, loop)
 
         register_slam(
             self.name,
@@ -438,6 +443,34 @@ class SlamService(SLAM):
         sensors = self._builtin_sensors
         if sensors is not None:
             sensors._mounts_ready = bool(ready)  # noqa: SLF001
+
+    def _attach_robot_body(
+        self, cfg: SlamConfig, attrs: Mapping, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Track the body and drop returns from it on every cropped lidar.
+
+        Navigation reads the same lidar configs, so its scans lose the arm too.
+        """
+        old = self._robot_body
+        self._robot_body = None
+        robot_body.release(old)
+        for lidar in cfg.lidars:
+            lidar.self_filter = None
+        if cfg.uses_sim():
+            return
+        tracker = robot_body.acquire(
+            cfg.base,
+            robot_body.BodySettings.from_attrs(attrs),
+            get_parent_robot(),
+            loop,
+            logger=LOGGER.info,
+        )
+        self._robot_body = tracker
+        if tracker is None:
+            return
+        for lidar in cfg.lidars:
+            if lidar.crop_inside_footprint:
+                lidar.self_filter = tracker.self_returns
 
     def _cancel_framesystem_task(self) -> None:
         task = self._framesystem_task
@@ -1889,6 +1922,8 @@ class SlamService(SLAM):
         status["slam_backend"] = self._cfg.slam_backend if self._cfg else None
         status["localize_worker"] = dict(self._localizer.stats)
         status["active_map"] = store.get_active_map_name()
+        if self._robot_body is not None:
+            status["robot_body"] = self._robot_body.status()
         if self._cfg is not None:
             status["base"] = self._cfg.base
             status["movement_sensor"] = self._cfg.movement_sensor
@@ -3373,6 +3408,8 @@ class SlamService(SLAM):
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_framesystem_task()
+        robot_body.release(self._robot_body)
+        self._robot_body = None
         self._stop_vision()
         unregister_slam(self.name)
         unregister_slam_service(self.name)

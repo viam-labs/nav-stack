@@ -29,6 +29,7 @@ from ..nav import (
     ViamWorldIO,
     make_builtin_navigator,
 )
+from ..robot_body import live as robot_body
 from ..runtime import (
     SlamRuntime,
     get_parent_robot,
@@ -88,6 +89,20 @@ def _sync_slam_pose_at_provider(slam_service_name: str):
         getter = getattr(manager, "get_pose_in_map_at", None)
         if callable(getter):
             return getter(t)
+        return None
+
+    return _get
+
+
+def _sync_slam_pose_age_provider(slam_service_name: str):
+    """Seconds since the reading the in-process SLAM pose ends on."""
+
+    def _get():
+        rt = get_slam(slam_service_name)
+        manager = getattr(rt, "manager", None) if rt is not None else None
+        getter = getattr(manager, "get_pose_age_s", None)
+        if callable(getter):
+            return getter()
         return None
 
     return _get
@@ -171,6 +186,7 @@ class NavigationService(NavServiceBase):
         self._framesystem_gen = 0
         self._framesystem_raw_attrs: Optional[Mapping] = None
         self._nav_host: Optional[BuiltinNavHost] = None
+        self._robot_body: Optional[robot_body.BodyTracker] = None
 
     # -- registration --------------------------------------------------------
     @classmethod
@@ -185,7 +201,9 @@ class NavigationService(NavServiceBase):
     def validate_config(
         cls, config: ServiceConfig
     ) -> tuple[Sequence[str], Sequence[str]]:
-        cfg = NavConfig.from_dict(struct_to_dict(config.attributes))
+        attrs = struct_to_dict(config.attributes)
+        cfg = NavConfig.from_dict(attrs)
+        robot_body.BodySettings.from_attrs(attrs)
         return cfg.required_dependencies(), []
 
     # -- runtime resolution --------------------------------------------------
@@ -249,6 +267,7 @@ class NavigationService(NavServiceBase):
             drive_timeout_s=float(getattr(cfg.builtin, "drive_timeout_s", 5.0)),
             pose_provider=_sync_slam_pose_provider(cfg.slam_service),
             pose_at_provider=_sync_slam_pose_at_provider(cfg.slam_service),
+            pose_age_provider=_sync_slam_pose_age_provider(cfg.slam_service),
             map_provider=_in_process_map_provider(cfg.slam_service),
             localization_hold_provider=_localization_hold_provider(cfg.slam_service),
             localization_check_provider=_localization_check_provider(cfg.slam_service),
@@ -260,6 +279,7 @@ class NavigationService(NavServiceBase):
             ),
             logger=lambda m: LOGGER.info(m),
         )
+        self._attach_robot_body(cfg, attrs, world, slam_rt, loop)
         navigator = make_builtin_navigator(world, cfg, logger=lambda m: LOGGER.info(m))
         host = BuiltinNavHost(navigator, world, viz, nav_cfg=cfg)
         self._nav_host = host
@@ -280,6 +300,29 @@ class NavigationService(NavServiceBase):
             f"nav-stack navigation '{self.name}' configured ({cfg.kinematics}, "
             f"nav_backend=builtin, ViamWorldIO)"
         )
+
+    def _attach_robot_body(self, cfg, attrs, world, slam_rt, loop) -> None:
+        """Give the guard the body's parts; share SLAM's tracker for this base."""
+        old = self._robot_body
+        self._robot_body = None
+        robot_body.release(old)
+        if getattr(slam_rt, "sim_sensors", None) is not None:
+            return
+        tracker = robot_body.acquire(
+            cfg.base,
+            robot_body.BodySettings.from_attrs(attrs),
+            get_parent_robot(),
+            loop,
+            logger=LOGGER.info,
+        )
+        self._robot_body = tracker
+        world.robot_body = tracker
+        if tracker is None:
+            return
+        # SLAM attaches its own; this covers SLAM with ``robot_body: false``.
+        for lidar in slam_rt.slam_cfg.lidars:
+            if lidar.self_filter is None and lidar.crop_inside_footprint:
+                lidar.self_filter = tracker.self_returns
 
     def _cancel_framesystem_task(self) -> None:
         task = self._framesystem_task
@@ -343,6 +386,8 @@ class NavigationService(NavServiceBase):
     async def close(self) -> None:
         await self._cancel_simple_nav()
         self._cancel_framesystem_task()
+        robot_body.release(self._robot_body)
+        self._robot_body = None
         unregister_nav_viz(self.name)
         unregister_nav_host(self.name)
         self._nav_host = None

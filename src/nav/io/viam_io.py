@@ -20,9 +20,16 @@ from ...config import (
     body_twist_to_viam_set_velocity,
 )
 from ...geom import conversions as conv
+from ...sensors import lidar_feed
+from ...sensors.point_cloud_read import read_point_cloud
 from ...shm import pcshm
 from ...slam_client import parse_get_grid, slam_pose_to_pose2d
 from .viz_store import NavVizStore
+
+
+def _scan_key(scan: conv.LaserScan2D) -> int:
+    """Content of a scan, to tell a repeated frame from a new one."""
+    return hash(np.asarray(scan.ranges, dtype=np.float32).tobytes())
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -114,6 +121,7 @@ class ViamWorldIO:
         logger=None,
         pose_provider: Optional[Callable[[], Optional[conv.Pose2D]]] = None,
         pose_at_provider: Optional[Callable[[float], Optional[conv.Pose2D]]] = None,
+        pose_age_provider: Optional[Callable[[], Optional[float]]] = None,
         map_provider: Optional[Callable[[], Optional[dict]]] = None,
         scan_provider: Optional[Callable[[float], Optional[conv.LaserScan2D]]] = None,
         localization_hold_provider: Optional[Callable[[], Optional[dict]]] = None,
@@ -136,6 +144,13 @@ class ViamWorldIO:
         self._map_cache_s = map_cache_s
         self._scan_bins = scan_bins
         self._logger = logger
+        # Lidars whose driver refused ``extra.crop``: read whole.
+        self._crop_refused: set = set()
+        # Reads carrying the crop that failed while plain reads worked.
+        self._crop_strikes: dict = {}
+        # The robot's arms and attachments past the base (``robot_body``), set
+        # by the navigation service; the guard reads its parts every tick.
+        self.robot_body = None
         # Prefer in-process SLAM engine reads over gRPC GetPosition/get_grid.
         # Same-module dependency RPCs share the module event loop with the nav
         # worker's run_coroutine_threadsafe waits and can return the SLAM API's
@@ -145,6 +160,8 @@ class ViamWorldIO:
         # they were taken from; stamping the pose at read time drew every
         # obstacle shifted by speed × latency (rotated during a turn).
         self._pose_at_provider = pose_at_provider
+        self._pose_age_provider = pose_age_provider
+        self._pose_stale_since: Optional[float] = None
         # lidar name -> monotonic capture estimate of the last frame read.
         self._read_captured_at: dict[str, float] = {}
         self._map_provider = map_provider
@@ -178,9 +195,29 @@ class ViamWorldIO:
         self._obstacles_refresh_inflight: Set[str] = set()
         # name -> (generation, monotonic start). A hung refresh is superseded.
         self._obstacles_job_gen: dict[str, tuple[int, float]] = {}
-        # One gRPC scan read per lidar so a dead camera cannot stack
-        # GetPointCloud calls on the module loop until nav-stack restarts.
-        self._lidar_futs: dict[str, tuple[concurrent.futures.Future, float]] = {}
+        # One gRPC read of every lidar without a live shared-memory feed, in
+        # flight between turns: (future, when it was sent, lidar names). One
+        # at a time, so a dead camera cannot stack GetPointCloud calls on the
+        # module loop until nav-stack restarts.
+        self._lidar_read: Optional[
+            tuple[concurrent.futures.Future, float, tuple[str, ...]]
+        ] = None
+        # Each lidar's newest gRPC scan and when its read was sent.
+        self._lidar_latest: dict[str, tuple[conv.LaserScan2D, float]] = {}
+        # When the newest gRPC scans were filed; the merged cache is older then.
+        self._lidar_filed_at = float("-inf")
+        # When each lidar last gave a shared-memory frame.
+        self._shm_seen_at: dict[str, float] = {}
+        # Point clouds are decoded here, off the module's event loop.
+        self._parse_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="nav-lidar-parse"
+        )
+        # The last SLAM frame (``lidar_feed``) used per lidar, each lidar's
+        # last scan content, and when the next read may go out after one that
+        # brought nothing new.
+        self._feed_used: dict[str, int] = {}
+        self._lidar_content: dict[str, int] = {}
+        self._next_lidar_read_at = 0.0
         self._last_drive: Optional[dict] = None
         self._pose_source: str = "none"
         # In-flight Base.SetVelocity future. Never cancel mid-RPC: control ticks
@@ -481,11 +518,15 @@ class ViamWorldIO:
     ) -> Optional[conv.LaserScan2D]:
         now = time.monotonic()
         pose = self.get_pose()
-        # Merged cache includes depth; only reuse when the caller wants that.
+        if self._scan_provider is None:
+            self._poll_lidar_reads()
+        # Merged cache includes depth; only reuse when the caller wants that,
+        # and only until a lidar brings a newer scan.
         if (
             include_obstacles_only
             and self._scan_cache is not None
             and now - self._scan_cache_at <= max_age_s
+            and self._scan_cache_at >= self._lidar_filed_at
             and self._scan_cache_pose is not None
             and pose is not None
         ):
@@ -797,6 +838,7 @@ class ViamWorldIO:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
         )
         self._above_cart_pts[lidar.name] = above if above.size else np.empty((0, 3))
 
@@ -824,6 +866,7 @@ class ViamWorldIO:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
         )
         return conv.points_to_scan(
             pts,
@@ -919,7 +962,14 @@ class ViamWorldIO:
                 if cam is None:
                     return
                 requested_at = time.monotonic()
-                data = await cam.get_point_cloud(timeout=2.0)
+                data = await read_point_cloud(
+                    cam,
+                    lidar,
+                    timeout=2.0,
+                    refused=self._crop_refused,
+                    strikes=self._crop_strikes,
+                    log=self._log,
+                )
                 raw = data[0] if isinstance(data, tuple) else data
                 loop = asyncio.get_running_loop()
                 scan = await loop.run_in_executor(
@@ -958,54 +1008,157 @@ class ViamWorldIO:
         # gRPC GetPointCloud — that lag was causing no_scan spin / circles.
         shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
         if shm_scan is not None:
+            self._shm_seen_at[lidar.name] = time.monotonic()
             return shm_scan
         if lidar.shm_name and lidar.shm_required:
             return None
-        cam = self._cameras.get(lidar.name)
-        if cam is None:
+        # The newest scan the background read brought (``_poll_lidar_reads``),
+        # placed from when its read was sent; ``get_scan`` moves it to now.
+        latest = self._lidar_latest.get(lidar.name)
+        if latest is None:
             return None
-        return self._poll_lidar_grpc(cam, lidar)
+        scan, sent = latest
+        if max_age_s > 0.0 and time.monotonic() - sent > max_age_s:
+            return None
+        self._read_captured_at[lidar.name] = sent
+        return scan
 
-    def _poll_lidar_grpc(self, cam, lidar: LidarConfig) -> Optional[conv.LaserScan2D]:
-        """One in-flight scan RPC. A stuck call is abandoned, not piled up."""
-        name = lidar.name
+    # A lidar whose shared-memory frames stopped this long ago is read over
+    # gRPC instead (shm_required ones never are).
+    _SHM_LIVE_S = 1.0
+    # Only the very first read is waited for, this long.
+    _LIDAR_RPC_WAIT_S = 0.05
+    # A read not back by then is abandoned and sent again.
+    _LIDAR_RPC_STUCK_S = 5.0
+    # SLAM's frame of a lidar (``lidar_feed``) is used while this fresh (s);
+    # older, nav reads the lidar itself.
+    _FEED_FRESH_S = 0.5
+    # After a read that brought no new frame, wait this long before the next.
+    _LIDAR_NOTHING_NEW_WAIT_S = 0.05
+
+    def _poll_lidar_reads(self) -> None:
+        """Keep one background gRPC read of the lidars in flight; file what it brings.
+
+        Every lidar without a live shared-memory feed is read together, and a
+        nav turn never waits for it: a finished read's scans are filed as each
+        lidar's newest, with the time the read was sent, and the next read
+        goes out at once. ``get_scan`` merges each lidar's newest scan, moved
+        to the current pose from its own capture. Waiting 50 ms a lidar for
+        each read, as nav did, cost G2-Genie's two Livox lidars up to 100 ms
+        of a 100 ms control turn; and a turn that got one lidar's new scan
+        while the other's read was out saw the robot's surroundings through
+        that one lidar alone. Only the very first read is waited for, briefly,
+        so nav has a scan on its first turn.
+        """
         now = time.monotonic()
-        slot = self._lidar_futs.get(name)
+        pairs = [
+            (self._cameras[lidar.name], lidar)
+            for lidar in self._lidars
+            if not lidar.obstacles_only
+            and self._cameras.get(lidar.name) is not None
+            and not (lidar.shm_name and lidar.shm_required)
+            and now - self._shm_seen_at.get(lidar.name, float("-inf"))
+            > self._SHM_LIVE_S
+        ]
+        if not pairs:
+            return
+        slot = self._lidar_read
+        if slot is None and now < self._next_lidar_read_at:
+            return
         if slot is not None:
-            fut, started = slot
+            fut, sent, names = slot
             if fut.done():
-                self._lidar_futs.pop(name, None)
-                self._read_captured_at[name] = started
-                try:
-                    return fut.result()
-                except Exception:  # noqa: BLE001
-                    return None
-            if now - started <= 5.0:
-                return None
-            _abandon_future(fut)
-            self._lidar_futs.pop(name, None)
-            self._log(
-                f"lidar {name} scan read stuck for {now - started:.1f}s; retrying"
-            )
+                self._lidar_read = None
+                if not self._file_lidar_read(fut, sent):
+                    self._next_lidar_read_at = now + self._LIDAR_NOTHING_NEW_WAIT_S
+                    return
+            elif now - sent <= self._LIDAR_RPC_STUCK_S:
+                return
+            else:
+                _abandon_future(fut)
+                self._lidar_read = None
+                self._log(
+                    f"lidar read of {', '.join(names)} stuck for "
+                    f"{now - sent:.1f}s; retrying"
+                )
+        fut = self._send_lidar_read(pairs, now)
+        if fut is None or self._lidar_latest:
+            return
+        try:
+            fut.result(timeout=self._LIDAR_RPC_WAIT_S)
+        except TimeoutError:
+            return
+        except Exception:  # noqa: BLE001
+            self._lidar_read = None
+            return
+        self._lidar_read = None
+        self._file_lidar_read(fut, now)
+        self._send_lidar_read(pairs, time.monotonic())
+
+    def _send_lidar_read(
+        self, pairs: list, now: float
+    ) -> Optional[concurrent.futures.Future]:
         if self._loop.is_closed():
             return None
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                self._read_lidar_scan_grpc(cam, lidar), self._loop
+                self._read_lidars_grpc(list(pairs)), self._loop
             )
         except Exception:  # noqa: BLE001
             return None
-        self._lidar_futs[name] = (fut, now)
+        self._lidar_read = (fut, now, tuple(lidar.name for _cam, lidar in pairs))
+        return fut
+
+    def _file_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> bool:
+        """File the read's new scans; False when it brought none."""
         try:
-            result = fut.result(timeout=0.05)
-        except TimeoutError:
-            return None
+            scans = fut.result()
         except Exception:  # noqa: BLE001
-            self._lidar_futs.pop(name, None)
-            return None
-        self._lidar_futs.pop(name, None)
-        self._read_captured_at[name] = now
-        return result
+            return False
+        filed = False
+        for name, got in scans.items():
+            if got is None:
+                continue
+            scan, taken = got
+            key = _scan_key(scan)
+            if self._lidar_content.get(name) == key:
+                continue
+            self._lidar_content[name] = key
+            self._lidar_latest[name] = (scan, sent if taken is None else taken)
+            filed = True
+        if filed:
+            self._lidar_filed_at = time.monotonic()
+        return filed
+
+    async def _read_lidars_grpc(self, pairs: list) -> dict:
+        """Read every lidar in ``pairs`` at once.
+
+        ``{name: (scan, captured) or None}``: ``captured`` is when SLAM sent
+        the read of a frame taken from ``lidar_feed``, ``None`` for this read.
+        """
+        got = await asyncio.gather(
+            *(self._read_one_lidar(cam, lidar) for cam, lidar in pairs),
+            return_exceptions=True,
+        )
+        return {
+            lidar.name: None if isinstance(item, BaseException) else item
+            for (_cam, lidar), item in zip(pairs, got)
+        }
+
+    async def _read_one_lidar(self, cam, lidar: LidarConfig):
+        """SLAM's newest frame of ``lidar`` while it is fresh, else our own read."""
+        fed = lidar_feed.latest(lidar.name)
+        if fed is not None and time.monotonic() - fed[1] <= self._FEED_FRESH_S:
+            raw, sent, seq = fed
+            if self._feed_used.get(lidar.name) == seq:
+                return None  # SLAM has not read a newer one yet
+            self._feed_used[lidar.name] = seq
+            scan = await asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, self._pcd_to_scan, raw, lidar
+            )
+            return None if scan is None else (scan, sent)
+        scan = await self._read_lidar_scan_grpc(cam, lidar)
+        return None if scan is None else (scan, None)
 
     async def _read_lidar_scan_grpc(
         self, cam, lidar: LidarConfig
@@ -1015,9 +1168,18 @@ class ViamWorldIO:
         name = lidar.name
 
         async def _from_point_cloud() -> Optional[conv.LaserScan2D]:
-            data = await cam.get_point_cloud(timeout=timeout)
+            data = await read_point_cloud(
+                cam,
+                lidar,
+                timeout=timeout,
+                refused=self._crop_refused,
+                strikes=self._crop_strikes,
+                log=self._log,
+            )
             raw = data[0] if isinstance(data, tuple) else data
-            return self._pcd_to_scan(raw, lidar)
+            return await asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, self._pcd_to_scan, raw, lidar
+            )
 
         async def _from_get_laser_scan() -> Optional[conv.LaserScan2D]:
             raw_payload = await cam.do_command({"command": "get_laser_scan"})
@@ -1069,8 +1231,37 @@ class ViamWorldIO:
         except Exception:  # noqa: BLE001
             return None
 
+    # Drive at full speed on a pose up to this old (s), slow down past it, and
+    # stop by the second. SLAM's pose moves with odometry between its turns,
+    # so it is normally a sampler period old (0.05 s); this is for when that
+    # stops too.
+    _POSE_STALE_SLOW_S = 0.5
+    _POSE_STALE_STOP_S = 1.0
+
+    def _stale_pose_scale(self) -> tuple[float, Optional[float]]:
+        """``(speed scale, pose age)`` for the next command."""
+        if self._pose_age_provider is None:
+            return 1.0, None
+        try:
+            age = self._pose_age_provider()
+        except Exception:  # noqa: BLE001
+            return 1.0, None
+        if age is None or age <= self._POSE_STALE_SLOW_S:
+            self._pose_stale_since = None
+            return 1.0, age
+        if self._pose_stale_since is None:
+            self._pose_stale_since = time.monotonic()
+            self._log(
+                f"nav: the pose is {age:.2f} s old; slowing down until it moves again"
+            )
+        span = self._POSE_STALE_STOP_S - self._POSE_STALE_SLOW_S
+        return max(0.0, (self._POSE_STALE_STOP_S - age) / span), age
+
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
         vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
+        scale, pose_age = self._stale_pose_scale()
+        if scale < 1.0:
+            vx, vy, vtheta = vx * scale, vy * scale, vtheta * scale
         lx_mm, ly_mm, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, self._convention
         )
@@ -1085,6 +1276,10 @@ class ViamWorldIO:
             "issued": False,
             "error": None,
         }
+        if pose_age is not None:
+            intent["pose_age_s"] = round(float(pose_age), 3)
+        if scale < 1.0:
+            intent["stale_pose_scale"] = round(scale, 3)
         desired = (vx, vy, vtheta)
         now = time.monotonic()
         if (
