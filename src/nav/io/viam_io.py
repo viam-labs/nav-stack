@@ -140,6 +140,8 @@ class ViamWorldIO:
         self._logger = logger
         # Lidars whose driver refused ``extra.crop``: read whole.
         self._crop_refused: set = set()
+        # Reads carrying the crop that failed while plain reads worked.
+        self._crop_strikes: dict = {}
         # The robot's arms and attachments past the base (``robot_body``), set
         # by the navigation service; the guard reads its parts every tick.
         self.robot_body = None
@@ -949,6 +951,7 @@ class ViamWorldIO:
                     lidar,
                     timeout=2.0,
                     refused=self._crop_refused,
+                    strikes=self._crop_strikes,
                     log=self._log,
                 )
                 raw = data[0] if isinstance(data, tuple) else data
@@ -1118,6 +1121,7 @@ class ViamWorldIO:
                 lidar,
                 timeout=timeout,
                 refused=self._crop_refused,
+                strikes=self._crop_strikes,
                 log=self._log,
             )
             raw = data[0] if isinstance(data, tuple) else data

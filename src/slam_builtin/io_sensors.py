@@ -112,6 +112,8 @@ class BuiltinSensors:
         )
         # Lidars whose driver refused ``extra.crop``: read whole.
         self._crop_refused: set = set()
+        # Reads carrying the crop that failed while plain reads worked.
+        self._crop_strikes: dict = {}
         self._scan_max_age_s = float(scan_max_age_s)
         self._scan_cache: Optional[conv.LaserScan2D] = None
         self._scan_cache_at = 0.0  # first time this exact scan content was seen
@@ -560,6 +562,7 @@ class BuiltinSensors:
                 lidar,
                 timeout=timeout,
                 refused=self._crop_refused,
+                strikes=self._crop_strikes,
                 log=self._log,
             )
             raw = data[0] if isinstance(data, tuple) else data

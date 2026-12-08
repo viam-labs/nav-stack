@@ -132,32 +132,65 @@ def test_a_cropped_cloud_makes_the_same_scan(over):
 
 
 class _Cam:
-    """A driver that may refuse ``extra``."""
+    """A driver that may refuse ``extra``, or whose connection drops once."""
 
-    def __init__(self, refuse: bool = False, fail: bool = False):
-        self.refuse, self.fail, self.calls = refuse, fail, []
+    def __init__(self, refuse: bool = False, fail: bool = False, drop: str = ""):
+        self.refuse, self.fail, self.drop, self.calls = refuse, fail, drop, []
 
     async def get_point_cloud(self, *, timeout=None, extra=None):
         self.calls.append(extra)
+        if self.drop and extra:
+            error, self.drop = self.drop, ""
+            raise RuntimeError(error)
         if self.fail or (self.refuse and extra):
             raise RuntimeError("unknown extra" if extra else "lidar offline")
         return (b"pcd", "pointcloud/pcd")
 
 
-def test_a_driver_that_refuses_the_crop_is_read_whole_from_then_on():
-    lidar, refused, logs = _g2_front(), set(), []
+def test_a_driver_that_refuses_the_crop_three_times_is_read_whole():
+    lidar, refused, strikes, logs = _g2_front(), set(), {}, []
     cam = _Cam(refuse=True)
-    for _ in range(2):
+    for _ in range(4):
         data = asyncio.run(
-            read_point_cloud(cam, lidar, timeout=1.0, refused=refused, log=logs.append)
+            read_point_cloud(
+                cam,
+                lidar,
+                timeout=1.0,
+                refused=refused,
+                strikes=strikes,
+                log=logs.append,
+            )
         )
         assert data[0] == b"pcd"
-    assert cam.calls == [lidar.driver_crop(), None, None]
+    crop = lidar.driver_crop()
+    assert cam.calls == [crop, None, crop, None, crop, None, None]
     assert refused == {"lidar-front"} and len(logs) == 1
 
     happy = _Cam()
     asyncio.run(read_point_cloud(happy, lidar, timeout=1.0, refused=set()))
     assert happy.calls == [lidar.driver_crop()]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Received GOAWAY frame, closing connection; error_code: 1",  # G2-Genie
+        "Connection lost",  # G2-Genie
+        "<Status.UNAVAILABLE: 14>",
+        "resource not initialized",
+    ],
+)
+def test_a_dropped_connection_is_not_taken_for_a_refusal(error):
+    lidar, refused, strikes = _g2_front(), set(), {}
+    cam = _Cam(drop=error)
+    for _ in range(3):
+        asyncio.run(
+            read_point_cloud(cam, lidar, timeout=1.0, refused=refused, strikes=strikes)
+        )
+    crop = lidar.driver_crop()
+    # The failed read is tried again whole; the next reads ask for the crop.
+    assert cam.calls == [crop, None, crop, crop]
+    assert refused == set() and strikes == {}
 
 
 def test_a_lidar_that_is_down_is_not_taken_for_a_refusal():
