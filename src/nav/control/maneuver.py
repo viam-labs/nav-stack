@@ -32,6 +32,16 @@ if TYPE_CHECKING:
 LOGGER = getLogger(__name__)
 
 FORWARD, BACK, LEFT, RIGHT = "F", "B", "L", "R"
+# Car-like moves: arcs at the minimum turning radius. Value is
+# (direction, steer): direction +1 forward / -1 back, steer +1 left / -1 right.
+FWD_LEFT, FWD_RIGHT, BACK_LEFT, BACK_RIGHT = "FL", "FR", "BL", "BR"
+ARCS = {
+    FWD_LEFT: (1.0, 1.0),
+    FWD_RIGHT: (1.0, -1.0),
+    BACK_LEFT: (-1.0, 1.0),
+    BACK_RIGHT: (-1.0, -1.0),
+}
+_DIRECTION = {FORWARD: 1.0, BACK: -1.0, **{k: d for k, (d, _s) in ARCS.items()}}
 
 STEP_M = 0.05
 STEP_RAD = math.radians(5.0)
@@ -41,6 +51,12 @@ _CELL_M = 0.025
 # tight spot, not for route planning.
 SEARCH_RADIUS_M = 0.7
 MAX_EXPANSIONS = 2500
+# ponytail: pure-Python A*; a car searches a bigger space. Over the timing
+# test's budget, the answer is a heading-aware global planner, not tuning.
+ACKERMANN_MAX_EXPANSIONS = 8000
+# ponytail: weighted A* — plans are not shortest, but at weight 1.0 a 2 m
+# hallway turnaround needs ~16000 expansions (1.7 s); at 2.0 it takes ~5 ms.
+ACKERMANN_HEURISTIC_WEIGHT = 2.0
 # Done when the body faces the route this closely with room to drive on
 # (inside the follower's 25 degree rotate-to-heading exit).
 GOAL_TOL_RAD = math.radians(15.0)
@@ -59,7 +75,16 @@ _SEG_DONE_RAD = math.radians(2.5)
 # Search costs, in steps. Reversing costs a little more than driving forward,
 # and changing what the robot is doing costs more than continuing, so plans
 # are a few long moves rather than many short ones.
-_COST = {FORWARD: 1.0, BACK: 1.3, LEFT: 1.0, RIGHT: 1.0}
+_COST = {
+    FORWARD: 1.0,
+    BACK: 1.3,
+    LEFT: 1.0,
+    RIGHT: 1.0,
+    FWD_LEFT: 1.0,
+    FWD_RIGHT: 1.0,
+    BACK_LEFT: 1.3,
+    BACK_RIGHT: 1.3,
+}
 _SWITCH_COST = 4.0
 _REVERSAL_COST = 8.0
 _OPPOSITE = {FORWARD: BACK, BACK: FORWARD, LEFT: RIGHT, RIGHT: LEFT}
@@ -68,7 +93,7 @@ _HEURISTIC_WEIGHT = 1.0
 
 @dataclass(frozen=True)
 class Segment:
-    kind: str  # F | B | L | R
+    kind: str  # F | B | L | R | FL | FR | BL | BR (arcs)
     amount: float  # meters or radians
 
 
@@ -110,17 +135,80 @@ def _moves_free(
     )
 
 
+def arc_end(
+    x: float, y: float, th: float, direction: float, steer: float, r: float
+) -> Tuple[float, float, float]:
+    """Pose after one arc step (turns STEP_RAD) at radius ``r``."""
+    th1 = th + direction * steer * STEP_RAD
+    return (
+        x + steer * r * (math.sin(th1) - math.sin(th)),
+        y - steer * r * (math.cos(th1) - math.cos(th)),
+        th1,
+    )
+
+
+def _car_children(
+    guard: "FootprintGuard", x: float, y: float, k: int, th: float, pts: np.ndarray
+) -> List[Tuple[str, bool, Tuple[float, float, int]]]:
+    """Straight and arc moves from a pose, each checked against ``pts``."""
+    from .footprint_guard import _arc_poses
+
+    cfg = guard.cfg
+    r = float(cfg.min_turn_radius_m)
+    pose = Pose2D(x, y, th)
+    t_margin, _ = _margins(guard)
+    sweeps = [
+        _arc_poses(pose, 1.0, 0.0, STEP_M + t_margin, cfg.step_m),
+        _arc_poses(pose, -1.0, 0.0, STEP_M + t_margin, cfg.step_m),
+    ] + [
+        _arc_poses(pose, d, d * s / r, r * STEP_RAD + t_margin, cfg.step_m)
+        for d, s in ARCS.values()
+    ]
+    far, near, floor = guard._split(pose, pts)  # noqa: SLF001
+    hits = guard._hits(np.concatenate(sweeps), far, near, floor)  # noqa: SLF001
+    free, i = [], 0
+    for sw in sweeps:
+        free.append(not hits[i : i + len(sw)].any())
+        i += len(sw)
+    c, s = math.cos(th), math.sin(th)
+    out = [
+        (FORWARD, free[0], (x + STEP_M * c, y + STEP_M * s, k)),
+        (BACK, free[1], (x - STEP_M * c, y - STEP_M * s, k)),
+    ]
+    for (kind, (d, st)), ok in zip(ARCS.items(), free[2:]):
+        ax, ay, _ = arc_end(x, y, th, d, st, r)
+        out.append((kind, ok, (ax, ay, k + int(d * st))))
+    return out
+
+
 def plan_maneuver(
     guard: "FootprintGuard",
     pose: Pose2D,
     pts: np.ndarray,
-    target: Pose2D,
+    target: Optional[Pose2D],
     *,
-    max_expansions: int = MAX_EXPANSIONS,
+    goal_pose: Optional[Pose2D] = None,
+    max_expansions: Optional[int] = None,
     radius_m: float = SEARCH_RADIUS_M,
     goal_tol_rad: float = GOAL_TOL_RAD,
 ) -> Optional[List[Segment]]:
-    """Moves that leave the body facing ``target`` with room to drive, or None."""
+    """Moves that leave the body facing ``target`` with room to drive, or None.
+
+    With ``goal_pose`` the search instead ends within the guard's goal
+    tolerances of that pose (parking). A guard with ``min_turn_radius_m``
+    (car-like base) searches arcs instead of turns in place.
+    """
+    r = guard.cfg.min_turn_radius_m
+    if r is not None:
+        radius_m = max(radius_m, 1.5 * float(r))
+    xy_tol = max(guard.cfg.goal_xy_tol_m, 2 * _CELL_M)
+    if (
+        goal_pose is not None
+        and math.hypot(goal_pose.x - pose.x, goal_pose.y - pose.y) > radius_m + xy_tol
+    ):
+        return None  # outside the search area: don't burn the expansion budget
+    if max_expansions is None:
+        max_expansions = MAX_EXPANSIONS if r is None else ACKERMANN_MAX_EXPANSIONS
     if pts.size:
         reach = radius_m + STEP_M + 0.3 + math.hypot(guard._hl, guard._hw)  # noqa: SLF001
         d2 = (pts[:, 0] - pose.x) ** 2 + (pts[:, 1] - pose.y) ** 2
@@ -132,21 +220,40 @@ def plan_maneuver(
     def key(x: float, y: float, k: int) -> Tuple[int, int, int]:
         return (round((x - pose.x) / _CELL_M), round((y - pose.y) / _CELL_M), k % 72)
 
+    if goal_pose is None:
+
+        def done(x: float, y: float, th: float, room: bool) -> bool:
+            return room and err(x, y, th) <= goal_tol_rad
+
+        def h(x: float, y: float, th: float) -> float:
+            return err(x, y, th) / STEP_RAD
+
+    else:
+        # ponytail: tolerances floored at the lattice (2.5 cm, 5 deg); the
+        # follower re-plans from the new pose if the residual is still out.
+        yaw_tol = max(guard.cfg.goal_yaw_tol_rad, 0.6 * STEP_RAD)
+        step_len = STEP_M if r is None else float(r) * STEP_RAD
+
+        def yaw_err(th: float) -> float:
+            return abs(conv.normalize_angle(goal_pose.theta - th))
+
+        def done(x: float, y: float, th: float, room: bool) -> bool:
+            dist = math.hypot(goal_pose.x - x, goal_pose.y - y)
+            return dist <= xy_tol and yaw_err(th) <= yaw_tol
+
+        def h(x: float, y: float, th: float) -> float:
+            dist = math.hypot(goal_pose.x - x, goal_pose.y - y)
+            return max(dist / step_len, yaw_err(th) / STEP_RAD)
+
+    weight = _HEURISTIC_WEIGHT if r is None else ACKERMANN_HEURISTIC_WEIGHT
+
     # Heading is tracked as an integer count of steps from the start heading,
     # so it never drifts off the 5 degree lattice.
     start = (pose.x, pose.y, 0)
     best = {key(pose.x, pose.y, 0): 0.0}
     parent: dict = {}
     counter = 0
-    heap: List[tuple] = [
-        (
-            _HEURISTIC_WEIGHT * err(pose.x, pose.y, pose.theta) / STEP_RAD,
-            0,
-            0.0,
-            start,
-            "",
-        )
-    ]
+    heap: List[tuple] = [(weight * h(pose.x, pose.y, pose.theta), 0, 0.0, start, "")]
     expansions = 0
     while heap and expansions < max_expansions:
         _f, _c, g, node, last = heapq.heappop(heap)
@@ -156,16 +263,20 @@ def plan_maneuver(
             continue
         th = pose.theta + k * STEP_RAD
         expansions += 1
-        ok_f, ok_b, ok_l, ok_r = _moves_free(guard, x, y, th, pts)
-        if node != start and ok_f and err(x, y, th) <= goal_tol_rad:
+        if r is None:
+            ok_f, ok_b, ok_l, ok_r = _moves_free(guard, x, y, th, pts)
+            c, s = math.cos(th), math.sin(th)
+            children = (
+                (FORWARD, ok_f, (x + STEP_M * c, y + STEP_M * s, k)),
+                (BACK, ok_b, (x - STEP_M * c, y - STEP_M * s, k)),
+                (LEFT, ok_l, (x, y, k + 1)),
+                (RIGHT, ok_r, (x, y, k - 1)),
+            )
+        else:
+            children = _car_children(guard, x, y, k, th, pts)
+            ok_f = children[0][1]
+        if node != start and done(x, y, th, ok_f):
             return _segments(parent, node_key)
-        c, s = math.cos(th), math.sin(th)
-        children = (
-            (FORWARD, ok_f, (x + STEP_M * c, y + STEP_M * s, k)),
-            (BACK, ok_b, (x - STEP_M * c, y - STEP_M * s, k)),
-            (LEFT, ok_l, (x, y, k + 1)),
-            (RIGHT, ok_r, (x, y, k - 1)),
-        )
         for kind, ok, child in children:
             if not ok:
                 continue
@@ -174,7 +285,11 @@ def plan_maneuver(
                 continue
             step = _COST[kind]
             if last and kind != last:
-                step += _REVERSAL_COST if _OPPOSITE[kind] == last else _SWITCH_COST
+                if r is None:
+                    rev = _OPPOSITE[kind] == last
+                else:
+                    rev = _DIRECTION[kind] * _DIRECTION[last] < 0
+                step += _REVERSAL_COST if rev else _SWITCH_COST
             ng = g + step
             child_key = key(cx, cy, ck)
             if ng >= best.get(child_key, math.inf) - 1e-9:
@@ -182,8 +297,8 @@ def plan_maneuver(
             best[child_key] = ng
             parent[child_key] = (node_key, kind)
             counter += 1
-            h = err(cx, cy, pose.theta + ck * STEP_RAD) / STEP_RAD
-            heapq.heappush(heap, (ng + _HEURISTIC_WEIGHT * h, counter, ng, child, kind))
+            hc = h(cx, cy, pose.theta + ck * STEP_RAD)
+            heapq.heappush(heap, (ng + weight * hc, counter, ng, child, kind))
     return None
 
 
@@ -206,7 +321,16 @@ def _segments(parent: dict, goal_key) -> List[Segment]:
 
 def describe(plan: List[Segment]) -> str:
     """Short text for logs: ``back 15 cm, right 70 deg``."""
-    names = {FORWARD: "forward", BACK: "back", LEFT: "left", RIGHT: "right"}
+    names = {
+        FORWARD: "forward",
+        BACK: "back",
+        LEFT: "left",
+        RIGHT: "right",
+        FWD_LEFT: "forward-left",
+        FWD_RIGHT: "forward-right",
+        BACK_LEFT: "back-left",
+        BACK_RIGHT: "back-right",
+    }
     return ", ".join(
         f"{names[s.kind]} {s.amount * 100:.0f} cm"
         if s.kind in (FORWARD, BACK)
@@ -284,19 +408,26 @@ class ManeuverRunner:
         pose: Pose2D,
         pts: np.ndarray,
         target: Optional[Pose2D],
+        *,
+        goal_pose: Optional[Pose2D] = None,
     ) -> Optional[Tuple[float, float]]:
         """Plan from ``pose`` and return the first command, or None."""
         self.cancel()
-        if target is None or self._retry_in > 0 or self._hold > 0:
+        if (
+            (target is None and goal_pose is None)
+            or self._retry_in > 0
+            or self._hold > 0
+        ):
             return None
-        plan = plan_maneuver(guard, pose, pts, target)
+        plan = plan_maneuver(guard, pose, pts, target, goal_pose=goal_pose)
         if not plan:
             self._retry_in = self.RETRY_TICKS
             return None
         self._plan = plan
         self.plans_made += 1
         LOGGER.info(
-            "maneuver: turn blocked at (%.2f, %.2f, %.0f deg); plan %s",
+            "maneuver (%s) at (%.2f, %.2f, %.0f deg); plan %s",
+            "reach_pose" if goal_pose is not None else "face_route",
             pose.x,
             pose.y,
             math.degrees(pose.theta),
@@ -318,6 +449,34 @@ class ManeuverRunner:
                 self._last_theta = pose.theta
                 self._turned = 0.0
             s0 = self._seg_start
+            if seg.kind in ARCS:
+                d, st = ARCS[seg.kind]
+                r = float(cfg.min_turn_radius_m)
+                self._turned += (
+                    d * st * conv.normalize_angle(pose.theta - self._last_theta)
+                )
+                self._last_theta = pose.theta
+                remaining = seg.amount - self._turned
+                if remaining <= _SEG_DONE_RAD:
+                    self._next_segment()
+                    continue
+                free = guard.free_distance(
+                    pose,
+                    d * SPEED_MPS,
+                    d * st * SPEED_MPS / r,
+                    pts,
+                    min(cfg.horizon_m, remaining * r + 0.3),
+                )
+                v = min(SPEED_MPS, max(MIN_SPEED_MPS, remaining * r * 1.5))
+                if math.isfinite(free):
+                    v = min(v, 0.9 * (free - cfg.stop_gap_m) / cfg.time_to_collision_s)
+                if v < LIN_EPS_MPS:
+                    if remaining <= STEP_RAD:
+                        self._next_segment()
+                        continue
+                    self._abort()
+                    return None
+                return d * v, d * st * v / r
             if seg.kind in (FORWARD, BACK):
                 sign = 1.0 if seg.kind == FORWARD else -1.0
                 travelled = sign * (

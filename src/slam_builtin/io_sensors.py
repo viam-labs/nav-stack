@@ -454,7 +454,9 @@ class BuiltinSensors:
                 if not isinstance(raw_payload, dict)
                 else raw_payload
             )
-            mir_pts = conv.points_from_mir_laser_scan_payload(payload)
+            mir_pts = conv.points_from_mir_laser_scan_payload(
+                payload, mount=conv.Pose2D(lidar.x, lidar.y, lidar.theta)
+            )
             if mir_pts.sensor_scan is not None and conv.scan_has_returns(
                 mir_pts.sensor_scan
             ):

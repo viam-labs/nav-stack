@@ -240,6 +240,7 @@ class NavigationService(NavServiceBase):
             cameras=slam_rt.cameras,
             lidars=slam_rt.slam_cfg.lidars,
             base_velocity_convention=slam_rt.slam_cfg.base_velocity_convention,
+            min_turn_radius_m=cfg.min_turning_radius_m,
             viz=viz,
             shm_lidar=slam_rt.shm_lidar,
             scan_max_age_s=float(
@@ -276,8 +277,11 @@ class NavigationService(NavServiceBase):
         register_nav_host(self.name, host)
         self._refresh_zone_masks()
         self._schedule_framesystem_footprint(loop)
+        r_min = (
+            f", R_min={cfg.min_turning_radius_m} m" if cfg.min_turning_radius_m else ""
+        )
         LOGGER.info(
-            f"nav-stack navigation '{self.name}' configured ({cfg.kinematics}, "
+            f"nav-stack navigation '{self.name}' configured ({cfg.kinematics}{r_min}, "
             f"nav_backend=builtin, ViamWorldIO)"
         )
 

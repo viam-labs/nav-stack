@@ -1755,7 +1755,8 @@ _MIR250_FRONT_MOUNT = Pose2D(0.315 - 0.004485, 0.205, 0.25 * math.pi)
 _MIR250_BACK_MOUNT = Pose2D(-0.315 - 0.004485, -0.205, -0.75 * math.pi)
 
 
-def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
+def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Optional[Pose2D]:
+    """The MiR250 laser's mount for this frame or topic; None for any other lidar."""
     normalized = (frame_id or "").strip().lower()
     if "front" in normalized and "laser" in normalized:
         return _MIR250_FRONT_MOUNT
@@ -1766,7 +1767,7 @@ def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
         return _MIR250_FRONT_MOUNT
     if key in {"b_raw_scan", "b_scan"}:
         return _MIR250_BACK_MOUNT
-    return Pose2D(0.0, 0.0, 0.0)
+    return None
 
 
 def _transform_xy(points_xy: np.ndarray, mount: Pose2D) -> np.ndarray:
@@ -1784,8 +1785,10 @@ def _laser_scan_dict_to_points(
     scan: Mapping,
     *,
     topic: str = "",
+    mount: Optional[Pose2D] = None,
 ) -> LidarPoints:
-    """Convert a MiR LaserScan dict into sensor- and base-frame points."""
+    """Convert a LaserScan dict into sensor- and base-frame points: a MiR250
+    laser's frame by its known mount, any other lidar's by ``mount``."""
     ranges = scan.get("ranges") or []
     if not ranges:
         return LidarPoints(sensor=np.empty((0, 3)), base_link=np.empty((0, 3)))
@@ -1796,7 +1799,7 @@ def _laser_scan_dict_to_points(
     range_max = float(scan.get("range_max", 25.0))
     header = scan.get("header") or {}
     frame_id = str(header.get("frame_id") or "")
-    mount = _mir_mount_for_scan(frame_id, topic)
+    mount = _mir_mount_for_scan(frame_id, topic) or mount or Pose2D(0.0, 0.0, 0.0)
 
     sensor_xy: List[Tuple[float, float]] = []
     for index, raw_range in enumerate(ranges):
@@ -2007,8 +2010,18 @@ def base_link_cloud_to_lidar_scan(
     return points_to_scan(xy, **scan_kwargs)
 
 
-def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
-    """Parse ``viam-labs:mir-base:lidar`` ``get_laser_scan`` output into points."""
+def points_from_mir_laser_scan_payload(
+    payload: Mapping, *, mount: Optional[Pose2D] = None
+) -> LidarPoints:
+    """Parse ``get_laser_scan`` output (``viam-labs:mir-base:lidar``, or any
+    lidar serving its shape) into points.
+
+    ``mount`` is the lidar's configured (or framesystem) mount on the base. It
+    places scans whose frame is not a MiR250 laser; those keep their known
+    mounts. A scan placed off the base origin offers no ``sensor_scan`` (its
+    angles are the sensor's, not the base's), so callers use ``base_link``.
+    """
+    offset = mount is not None and bool(mount.x or mount.y or mount.theta)
     sensor_chunks: List[np.ndarray] = []
     base_chunks: List[np.ndarray] = []
     sensor_scan: Optional[LaserScan2D] = None
@@ -2023,11 +2036,13 @@ def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
         entry_age = _coerce_optional_float(entry.get("age_s"))
         if entry_age is not None:
             ages.append(entry_age)
-        if sensor_scan is None:
+        frame_id = str((msg.get("header") or {}).get("frame_id") or "")
+        native = not offset or _mir_mount_for_scan(frame_id, topic) is not None
+        if sensor_scan is None and native:
             candidate = mir_laser_scan_message_to_scan2d(msg)
             if scan_has_returns(candidate):
                 sensor_scan = candidate
-        chunk = _laser_scan_dict_to_points(msg, topic=topic)
+        chunk = _laser_scan_dict_to_points(msg, topic=topic, mount=mount)
         if chunk.sensor.size:
             sensor_chunks.append(chunk.sensor)
         if chunk.base_link.size:

@@ -60,8 +60,10 @@ def run_path_follow(
         guard_extra_pts=tick.mem_pts,
         scan_world_pts=tick.scan_world_pts,
         # The block policy has committed to a heading round an obstacle on
-        # the route: that turn is its, not a maneuver's.
-        allow_maneuver=tick.corridor_yaw is None,
+        # the route: that turn is its, not a maneuver's. A car has no
+        # corridor spin (final_gate skips it), so its maneuvers stay on.
+        allow_maneuver=tick.corridor_yaw is None
+        or (nav._guard is not None and nav._guard.cfg.min_turn_radius_m is not None),  # noqa: SLF001
     )
     ep.rotate_active = bool(progress.get("rotate_to_heading"))
     ep.local_planner_active = bool(progress.get("local_planner"))

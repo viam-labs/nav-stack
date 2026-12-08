@@ -78,6 +78,7 @@ class RunResult:
     obstacle_states: List[str] = field(default_factory=list)
     reversing_s: float = 0.0
     trace: List[Tuple[float, float, float, float, float]] = field(default_factory=list)
+    spin_requests: int = 0
 
     def length_flips(self, ratio: float = 1.4) -> int:
         """Count short↔long alternations of the committed global path."""
@@ -161,7 +162,13 @@ class RectWorld:
         yaw_gain: float = 1.0,
         rot_center_fwd_m: float = 0.0,
         depth_cam: Optional[Tuple[float, float, float, float, float]] = None,
+        min_turn_radius_m: Optional[float] = None,
     ):
+        self.min_turn_radius_m = min_turn_radius_m
+        # Commands a car-like base cannot drive, counted before sanitizing:
+        # a layer asked for a turn in place. The sanitizer would stop the
+        # robot, so each one is a stall waiting to happen.
+        self.spin_requests = 0
         self.rng = np.random.default_rng(seed)
         # Forward depth camera (fwd, left, hfov_deg, min_range, max_range): sees
         # body-only parts too, but only inside its narrow field of view.
@@ -508,8 +515,17 @@ class RectWorld:
 
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
         from src.nav.io.viam_io import _sanitize_base_cmd
+        from src.nav.motion.base_envelope import ANG_EPS_RAD_S, LIN_EPS_MPS
 
-        vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
+        if (
+            self.min_turn_radius_m is not None
+            and abs(vx) < LIN_EPS_MPS
+            and abs(vtheta) >= ANG_EPS_RAD_S
+        ):
+            self.spin_requests += 1
+        vx, vy, vtheta = _sanitize_base_cmd(
+            vx, vy, vtheta, min_turn_radius_m=self.min_turn_radius_m
+        )
         self.cmd = (float(vx), float(vtheta))
         if self.clock is not None:
             self.trace.append(
@@ -582,6 +598,20 @@ def run(
     body_only = np.zeros_like(nav_grid)
     for ob in body_only_obstacles:
         box(body_only, *ob)
+    cfg = NavConfig.from_dict(
+        {
+            "slam_service": "slam",
+            "base": "base",
+            "kinematics": "differential",
+            "control_rate_hz": 20,
+            "footprint_length_m": LENGTH,
+            "footprint_width_m": WIDTH,
+            "clearance_m": clearance_m,
+            "max_linear_velocity": 0.4,
+            "max_vel_theta": 1.0,
+            **(nav_overrides or {}),
+        }
+    )
     world = RectWorld(
         nav_grid,
         truth,
@@ -597,6 +627,7 @@ def run(
         yaw_gain=yaw_gain,
         rot_center_fwd_m=rot_center_fwd_m,
         depth_cam=depth_cam,
+        min_turn_radius_m=cfg.min_turning_radius_m,
     )
     world.timed = list(timed_obstacles)
     world.timed_map = list(timed_map_obstacles)
@@ -624,20 +655,6 @@ def run(
     )
     assert monkeypatch is not None
     monkeypatch.setattr(sup_mod, "time", fake_time)
-    cfg = NavConfig.from_dict(
-        {
-            "slam_service": "slam",
-            "base": "base",
-            "kinematics": "differential",
-            "control_rate_hz": 20,
-            "footprint_length_m": LENGTH,
-            "footprint_width_m": WIDTH,
-            "clearance_m": clearance_m,
-            "max_linear_velocity": 0.4,
-            "max_vel_theta": 1.0,
-            **(nav_overrides or {}),
-        }
-    )
     sup = NavSupervisor(world, cfg, nav_loc_refine_on_disagree=False)
     lengths: List[float] = []
     states: List[str] = []
@@ -669,4 +686,5 @@ def run(
         obstacle_states=states,
         reversing_s=world.reversing_s,
         trace=world.trace,
+        spin_requests=world.spin_requests,
     )

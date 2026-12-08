@@ -1105,3 +1105,50 @@ def test_extract_dominant_wall_angled_then_corrects():
     # Soft step toward canceling the bias (negative of wall yaw).
     assert delta < 0.0
     assert abs(delta) <= math.radians(2.0) + 1e-9
+
+
+def _plain_scan_payload(frame_id="lidar"):
+    """A non-MiR lidar's get_laser_scan: a wall 1 m along the sensor's +X."""
+    return {
+        "scans": [
+            {
+                "topic": frame_id,
+                "message": {
+                    "header": {"frame_id": frame_id},
+                    "angle_min": 0.0,
+                    "angle_increment": math.pi / 2,
+                    "range_min": 0.1,
+                    "range_max": 10.0,
+                    "ranges": [1.0, None, None, None],
+                },
+            }
+        ]
+    }
+
+
+def test_laser_scan_payload_uses_the_lidars_mount_for_a_non_mir_frame():
+    # Viam base, lidar 0.25 m forward and turned so its +X is the base's right.
+    mount = conv.Pose2D(0.25, 0.0, -math.pi / 2)
+    pts = conv.points_from_mir_laser_scan_payload(_plain_scan_payload(), mount=mount)
+    assert pts.base_link[:, :2] == pytest.approx(np.array([[0.25, -1.0]]))
+    # the native scan is in the sensor frame; callers must use base_link
+    assert pts.sensor_scan is None
+
+
+def test_laser_scan_payload_keeps_the_native_scan_at_an_identity_mount():
+    pts = conv.points_from_mir_laser_scan_payload(
+        _plain_scan_payload(), mount=conv.Pose2D(0.0, 0.0, 0.0)
+    )
+    assert pts.base_link[:, :2] == pytest.approx(np.array([[1.0, 0.0]]))
+    assert pts.sensor_scan is not None
+
+
+def test_laser_scan_payload_mir_frames_ignore_the_configured_mount():
+    plain = conv.points_from_mir_laser_scan_payload(
+        _plain_scan_payload("front_laser_link")
+    )
+    mounted = conv.points_from_mir_laser_scan_payload(
+        _plain_scan_payload("front_laser_link"), mount=conv.Pose2D(5.0, 5.0, 1.0)
+    )
+    assert mounted.base_link == pytest.approx(plain.base_link)
+    assert mounted.sensor_scan is not None
