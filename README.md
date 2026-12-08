@@ -158,6 +158,12 @@ them, so a URDF or SVA arm works as configured. Frames that hang from
 "robot_body": {"rate_hz": 5, "filter_margin_m": 0.04, "exclude": ["camera-wrist"]}
 ```
 
+Slack cords and cables hanging off an arm are taken for the robot too: a
+cluster of at most `cord_max_points` (4) returns, no more than
+`cord_max_size_m` (0.04 m) across, within `cord_reach_m` (0.15 m) of a part.
+A chair's back, a person or a wall that close returns dozens of points and is
+kept. `cord_max_points: 0` turns it off.
+
 `exclude` names frames whose shapes should not count (a geometry that is
 wrong). `"robot_body": false` turns it off. SLAM `get_status` reports it
 under `robot_body`: the frames, which are read, each part's reach, and how

@@ -160,3 +160,45 @@ def reach(polys: Sequence[np.ndarray]) -> Optional[Tuple[float, float, float, fl
         float(pts[:, 1].min()),
         float(pts[:, 1].max()),
     )
+
+
+def small_clusters(
+    points: np.ndarray, *, link_m: float, max_points: int, max_size_m: float
+) -> np.ndarray:
+    """Which of ``points`` (N, 3) belong to a small, sparse cluster.
+
+    Points within ``link_m`` of each other are one cluster. A cluster counts
+    when it has at most ``max_points`` points and no two of them are more
+    than ``max_size_m`` apart: a cord or a cable, not a chair's back or a
+    person, which a lidar this close returns dozens of points from.
+    """
+    pts = np.asarray(points, dtype=float)
+    n = len(pts)
+    small = np.zeros(n, dtype=bool)
+    if n == 0:
+        return small
+    label = np.full(n, -1)
+    group = 0
+    for i in range(n):
+        if label[i] >= 0:
+            continue
+        label[i] = group
+        stack = [i]
+        while stack:
+            j = stack.pop()
+            near = np.flatnonzero(
+                (label < 0)
+                & (np.einsum("ij,ij->i", pts - pts[j], pts - pts[j]) <= link_m**2)
+            )
+            label[near] = group
+            stack.extend(near.tolist())
+        group += 1
+    for g in range(group):
+        members = np.flatnonzero(label == g)
+        if len(members) > max_points:
+            continue
+        cl = pts[members]
+        diff = cl[:, None, :] - cl[None, :, :]
+        if float(np.sqrt((diff**2).sum(-1)).max()) <= max_size_m:
+            small[members] = True
+    return small

@@ -244,3 +244,48 @@ def test_the_same_frame_system_in_another_order_is_not_a_change():
     tracker._loaded_at = 0.0  # noqa: SLF001
     _run(tracker._load(robot))  # noqa: SLF001
     assert tracker._tree is tree  # noqa: SLF001
+
+
+def test_a_cord_hanging_off_the_arm_is_dropped_and_a_chair_leg_is_not():
+    tracker = _loaded(_Arm([0.0, 0.0]))
+    # The forearm runs 0.65-0.95 m ahead, 6 cm thick, 0.4 m up. A slack cord
+    # 8 cm beside it: two returns, a centimeter apart.
+    cord = np.array([[0.80, 0.11, 0.40], [0.80, 0.11, 0.41]])
+    # A chair's back or a leg as close on the other side: 3 cm across, a
+    # column of returns.
+    zs = np.linspace(0.33, 0.47, 10)
+    leg = np.array([[0.80 + dx, -0.11, z] for z in zs for dx in (0.0, 0.03)])
+    wall = np.array([[1.30, y, 0.40] for y in np.linspace(-0.2, 0.2, 5)])
+    pts = np.vstack([cord, leg, wall])
+    drop = tracker.self_returns(pts)
+    assert drop[:2].all()  # the cord
+    assert not drop[2 : 2 + len(leg)].any()  # the leg
+    assert not drop[-len(wall) :].any()  # the wall past the gripper
+    assert tracker.status()["cord_returns_dropped"] == 2
+
+
+def test_cords_are_kept_when_turned_off():
+    tracker = _loaded(_Arm([0.0, 0.0]), cord_max_points=0)
+    cord = np.array([[0.80, 0.11, 0.40], [0.80, 0.11, 0.41]])
+    assert not tracker.self_returns(cord).any()
+    s = live.BodySettings.from_attrs(
+        {"robot_body": {"cord_max_points": 6, "cord_max_size_m": 0.05}}
+    )
+    assert (s.cord_max_points, s.cord_max_size_m) == (6, 0.05)
+    with pytest.raises(ValueError):
+        live.BodySettings.from_attrs({"robot_body": {"cord_reach_m": -1}})
+
+
+def test_small_clusters_counts_and_sizes():
+    from src.robot_body.shapes import small_clusters
+
+    pts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],  # a pair: small
+            [1.0, 0.0, 0.0],  # alone: small
+            *[[2.0, 0.0, 0.01 * k] for k in range(6)],  # six in a row: too many
+        ]
+    )
+    got = small_clusters(pts, link_m=0.03, max_points=4, max_size_m=0.04)
+    assert got.tolist() == [True, True, True] + [False] * 6

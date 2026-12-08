@@ -25,7 +25,7 @@ import numpy as np
 
 from .frames import FrameTree
 from .kinematics import Shape, invert, pose_matrix
-from .shapes import contains, outline, z_range
+from .shapes import contains, outline, small_clusters, z_range
 
 LOGGER = logging.getLogger(__name__)
 
@@ -50,6 +50,14 @@ class BodySettings:
     filter_margin_m: float = 0.04
     # Frames whose shapes are not part of the body (a geometry that is wrong).
     exclude: Tuple[str, ...] = ()
+    # Cords and cables hanging off an arm, slack and moving: a cluster this
+    # close to a part (past ``filter_margin_m``) of at most this many
+    # returns, no wider than this, is the robot too. On G2-Genie its cords
+    # gave 1-3 returns 4-10 cm from the arm, at most 2.1 cm across; a chair's
+    # back or a person there gives dozens. 0 turns it off.
+    cord_reach_m: float = 0.15
+    cord_max_points: int = 4
+    cord_max_size_m: float = 0.04
 
     @classmethod
     def from_attrs(cls, attrs: Mapping) -> "BodySettings":
@@ -60,7 +68,12 @@ class BodySettings:
             raise ValueError("robot_body must be true, false or an object")
         rate = float(raw.get("rate_hz", cls.rate_hz))
         margin = float(raw.get("filter_margin_m", cls.filter_margin_m))
+        cord_reach = float(raw.get("cord_reach_m", cls.cord_reach_m))
+        cord_points = int(raw.get("cord_max_points", cls.cord_max_points))
+        cord_size = float(raw.get("cord_max_size_m", cls.cord_max_size_m))
         exclude = raw.get("exclude") or []
+        if cord_reach < 0.0 or cord_points < 0 or cord_size < 0.0:
+            raise ValueError("robot_body cord settings must not be negative")
         if rate <= 0.0:
             raise ValueError("robot_body.rate_hz must be positive")
         if margin < 0.0:
@@ -72,6 +85,9 @@ class BodySettings:
             rate_hz=rate,
             filter_margin_m=margin,
             exclude=tuple(str(x) for x in exclude),
+            cord_reach_m=cord_reach,
+            cord_max_points=cord_points,
+            cord_max_size_m=cord_size,
         )
 
 
@@ -199,6 +215,7 @@ class BodyTracker:
         self._loaded_at = 0.0
         self._fs_signature = ""
         self.dropped = 0  # returns removed as the robot seeing itself
+        self.cords_dropped = 0  # of those, small clusters taken for cords
 
     # -- reading ------------------------------------------------------------
     @property
@@ -225,9 +242,39 @@ class BodyTracker:
         shapes: Sequence[Shape] = snap.shapes
         if snap.moving and self._previous.shapes:
             shapes = tuple(snap.shapes) + tuple(self._previous.shapes)
-        mask = contains(shapes, pts[:, :3], pad=self.settings.filter_margin_m)
+        xyz = pts[:, :3]
+        mask = contains(shapes, xyz, pad=self.settings.filter_margin_m)
+        cords = self._cords(xyz, shapes, mask)
+        if cords is not None:
+            mask |= cords
+            self.cords_dropped += int(cords.sum())
         self.dropped += int(mask.sum())
         return mask
+
+    # Past this many returns near the parts, something big is beside the
+    # robot (a wall, a person): no cord is looked for in it.
+    _CORD_CANDIDATES_MAX = 400
+    # Returns this close together are one cord.
+    _CORD_LINK_M = 0.03
+
+    def _cords(self, xyz: np.ndarray, shapes: Sequence[Shape], own: np.ndarray):
+        """Small, sparse clusters just past the margin: cords hanging off a part."""
+        st = self.settings
+        if st.cord_reach_m <= st.filter_margin_m or st.cord_max_points <= 0:
+            return None
+        near = contains(shapes, xyz, pad=st.cord_reach_m) & ~own
+        idx = np.flatnonzero(near)
+        if idx.size == 0 or idx.size > self._CORD_CANDIDATES_MAX:
+            return None
+        small = small_clusters(
+            xyz[idx],
+            link_m=self._CORD_LINK_M,
+            max_points=st.cord_max_points,
+            max_size_m=st.cord_max_size_m,
+        )
+        out = np.zeros(len(xyz), dtype=bool)
+        out[idx[small]] = True
+        return out
 
     def status(self) -> Dict[str, Any]:
         snap = self._snapshot
@@ -254,6 +301,7 @@ class BodyTracker:
             "moving": snap.moving,
             "age_s": round(time.monotonic() - snap.at, 2) if snap.at else None,
             "self_returns_dropped": self.dropped,
+            "cord_returns_dropped": self.cords_dropped,
         }
         if self._readers:
             out["pose_check"] = dict(self._pose_check)
