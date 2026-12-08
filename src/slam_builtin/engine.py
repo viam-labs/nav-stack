@@ -4270,15 +4270,12 @@ class BuiltinSlamEngine:
     # the map the merged scan has more walls to match and was the more
     # precise of the two on a robot's own keyframes.
     _MATCH_HEIGHT_MARGIN = 0.15
-    # Each height is matched only while the merged scan scores under this.
-    # Above it a height had to score 0.15 better still to take over, and
-    # on tracer2a's own keyframes (lidars at 0.21 m and 1.2 m; 18,775
-    # matches from the true pose and 3 deg, 10, 15 and 20 cm off) that
-    # happened 16 times: 14 gave the merged scan's pose, one was 2 cm
-    # worse, one 2 cm better. Below it heights took over 3,103 times. On
-    # G2-Genie, whose 3D lidars give four heights, the merged scan fits at
-    # about 0.85 and each height's search cost up to a second a match.
-    _MATCH_HEIGHTS_UNDER = 0.75
+    # At most this many heights are searched, the ones whose walls sit best
+    # on the map at the predicted pose. A height wins by fitting the map
+    # better, and one that already fits better before the search almost
+    # always does after it. On G2-Genie (two Livox units, six heights) the
+    # merged scan and six height searches took up to a second a match.
+    _MATCH_HEIGHTS_SEARCHED = 2
 
     @_step("match")
     def _match_pose(
@@ -4981,18 +4978,22 @@ class BuiltinSlamEngine:
             occ_map, scan, scan_pose, occupied_lookup=lookup
         )
         merged_fit = float(merged[1]) if math.isfinite(merged[1]) else float("-inf")
-        if merged_fit >= self._MATCH_HEIGHTS_UNDER:
-            # The merged scan sits on the map: no height is searched.
+        if merged_fit + self._MATCH_HEIGHT_MARGIN > 1.0:
+            # A score is at most 1: no height can beat this one by the
+            # margin, so none is searched.
             self._match_detail = {
                 "rule": "merged_scan",
                 "merged_score": round(merged_fit, 3),
-                "heights": "not searched: the merged scan fits",
+                "heights": "not searched: none can do better",
             }
             return (*merged, scan)
         bands, votes = self._heights_at(occ_map, scan_pose)
         if len(votes) < 2:
             self._match_detail = {"rule": "merged_scan"}
             return (*merged, scan)
+        votes = sorted(votes, key=lambda vote: -vote.score)[
+            : self._MATCH_HEIGHTS_SEARCHED
+        ]
         from .height_bands import BAND_M
 
         best = None
