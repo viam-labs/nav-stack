@@ -184,9 +184,19 @@ class ViamWorldIO:
         self._obstacles_refresh_inflight: Set[str] = set()
         # name -> (generation, monotonic start). A hung refresh is superseded.
         self._obstacles_job_gen: dict[str, tuple[int, float]] = {}
-        # One gRPC scan read per lidar so a dead camera cannot stack
-        # GetPointCloud calls on the module loop until nav-stack restarts.
-        self._lidar_futs: dict[str, tuple[concurrent.futures.Future, float]] = {}
+        # One gRPC read of every lidar without a live shared-memory feed, in
+        # flight between turns: (future, when it was sent, lidar names). One
+        # at a time, so a dead camera cannot stack GetPointCloud calls on the
+        # module loop until nav-stack restarts.
+        self._lidar_read: Optional[
+            tuple[concurrent.futures.Future, float, tuple[str, ...]]
+        ] = None
+        # Each lidar's newest gRPC scan and when its read was sent.
+        self._lidar_latest: dict[str, tuple[conv.LaserScan2D, float]] = {}
+        # When the newest gRPC scans were filed; the merged cache is older then.
+        self._lidar_filed_at = float("-inf")
+        # When each lidar last gave a shared-memory frame.
+        self._shm_seen_at: dict[str, float] = {}
         self._last_drive: Optional[dict] = None
         self._pose_source: str = "none"
         # In-flight Base.SetVelocity future. Never cancel mid-RPC: control ticks
@@ -487,11 +497,15 @@ class ViamWorldIO:
     ) -> Optional[conv.LaserScan2D]:
         now = time.monotonic()
         pose = self.get_pose()
-        # Merged cache includes depth; only reuse when the caller wants that.
+        if self._scan_provider is None:
+            self._poll_lidar_reads()
+        # Merged cache includes depth; only reuse when the caller wants that,
+        # and only until a lidar brings a newer scan.
         if (
             include_obstacles_only
             and self._scan_cache is not None
             and now - self._scan_cache_at <= max_age_s
+            and self._scan_cache_at >= self._lidar_filed_at
             and self._scan_cache_pose is not None
             and pose is not None
         ):
@@ -972,54 +986,121 @@ class ViamWorldIO:
         # gRPC GetPointCloud — that lag was causing no_scan spin / circles.
         shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
         if shm_scan is not None:
+            self._shm_seen_at[lidar.name] = time.monotonic()
             return shm_scan
         if lidar.shm_name and lidar.shm_required:
             return None
-        cam = self._cameras.get(lidar.name)
-        if cam is None:
+        # The newest scan the background read brought (``_poll_lidar_reads``),
+        # placed from when its read was sent; ``get_scan`` moves it to now.
+        latest = self._lidar_latest.get(lidar.name)
+        if latest is None:
             return None
-        return self._poll_lidar_grpc(cam, lidar)
+        scan, sent = latest
+        if max_age_s > 0.0 and time.monotonic() - sent > max_age_s:
+            return None
+        self._read_captured_at[lidar.name] = sent
+        return scan
 
-    def _poll_lidar_grpc(self, cam, lidar: LidarConfig) -> Optional[conv.LaserScan2D]:
-        """One in-flight scan RPC. A stuck call is abandoned, not piled up."""
-        name = lidar.name
+    # A lidar whose shared-memory frames stopped this long ago is read over
+    # gRPC instead (shm_required ones never are).
+    _SHM_LIVE_S = 1.0
+    # Only the very first read is waited for, this long.
+    _LIDAR_RPC_WAIT_S = 0.05
+    # A read not back by then is abandoned and sent again.
+    _LIDAR_RPC_STUCK_S = 5.0
+
+    def _poll_lidar_reads(self) -> None:
+        """Keep one background gRPC read of the lidars in flight; file what it brings.
+
+        Every lidar without a live shared-memory feed is read together, and a
+        nav turn never waits for it: a finished read's scans are filed as each
+        lidar's newest, with the time the read was sent, and the next read
+        goes out at once. ``get_scan`` merges each lidar's newest scan, moved
+        to the current pose from its own capture. Waiting 50 ms a lidar for
+        each read, as nav did, cost G2-Genie's two Livox lidars up to 100 ms
+        of a 100 ms control turn; and a turn that got one lidar's new scan
+        while the other's read was out saw the robot's surroundings through
+        that one lidar alone. Only the very first read is waited for, briefly,
+        so nav has a scan on its first turn.
+        """
         now = time.monotonic()
-        slot = self._lidar_futs.get(name)
+        pairs = [
+            (self._cameras[lidar.name], lidar)
+            for lidar in self._lidars
+            if not lidar.obstacles_only
+            and self._cameras.get(lidar.name) is not None
+            and not (lidar.shm_name and lidar.shm_required)
+            and now - self._shm_seen_at.get(lidar.name, float("-inf"))
+            > self._SHM_LIVE_S
+        ]
+        if not pairs:
+            return
+        slot = self._lidar_read
         if slot is not None:
-            fut, started = slot
+            fut, sent, names = slot
             if fut.done():
-                self._lidar_futs.pop(name, None)
-                self._read_captured_at[name] = started
-                try:
-                    return fut.result()
-                except Exception:  # noqa: BLE001
-                    return None
-            if now - started <= 5.0:
-                return None
-            _abandon_future(fut)
-            self._lidar_futs.pop(name, None)
-            self._log(
-                f"lidar {name} scan read stuck for {now - started:.1f}s; retrying"
-            )
+                self._lidar_read = None
+                self._file_lidar_read(fut, sent)
+            elif now - sent <= self._LIDAR_RPC_STUCK_S:
+                return
+            else:
+                _abandon_future(fut)
+                self._lidar_read = None
+                self._log(
+                    f"lidar read of {', '.join(names)} stuck for "
+                    f"{now - sent:.1f}s; retrying"
+                )
+        fut = self._send_lidar_read(pairs, now)
+        if fut is None or self._lidar_latest:
+            return
+        try:
+            fut.result(timeout=self._LIDAR_RPC_WAIT_S)
+        except TimeoutError:
+            return
+        except Exception:  # noqa: BLE001
+            self._lidar_read = None
+            return
+        self._lidar_read = None
+        self._file_lidar_read(fut, now)
+        self._send_lidar_read(pairs, time.monotonic())
+
+    def _send_lidar_read(
+        self, pairs: list, now: float
+    ) -> Optional[concurrent.futures.Future]:
         if self._loop.is_closed():
             return None
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                self._read_lidar_scan_grpc(cam, lidar), self._loop
+                self._read_lidars_grpc(list(pairs)), self._loop
             )
         except Exception:  # noqa: BLE001
             return None
-        self._lidar_futs[name] = (fut, now)
+        self._lidar_read = (fut, now, tuple(lidar.name for _cam, lidar in pairs))
+        return fut
+
+    def _file_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> None:
         try:
-            result = fut.result(timeout=0.05)
-        except TimeoutError:
-            return None
+            scans = fut.result()
         except Exception:  # noqa: BLE001
-            self._lidar_futs.pop(name, None)
-            return None
-        self._lidar_futs.pop(name, None)
-        self._read_captured_at[name] = now
-        return result
+            return
+        filed = False
+        for name, scan in scans.items():
+            if scan is not None:
+                self._lidar_latest[name] = (scan, sent)
+                filed = True
+        if filed:
+            self._lidar_filed_at = time.monotonic()
+
+    async def _read_lidars_grpc(self, pairs: list) -> dict:
+        """Read every lidar in ``pairs`` at once: ``{name: scan or None}``."""
+        scans = await asyncio.gather(
+            *(self._read_lidar_scan_grpc(cam, lidar) for cam, lidar in pairs),
+            return_exceptions=True,
+        )
+        return {
+            lidar.name: None if isinstance(scan, BaseException) else scan
+            for (_cam, lidar), scan in zip(pairs, scans)
+        }
 
     async def _read_lidar_scan_grpc(
         self, cam, lidar: LidarConfig
