@@ -328,6 +328,28 @@ def test_prepare_lidar_point_cloud_radius_crop_without_box():
     assert out[0, 0] == pytest.approx(0.40)
 
 
+def test_prepare_lidar_point_cloud_drops_what_the_self_filter_calls_the_robot():
+    """The robot body's filter sees base_link points after the height band."""
+    pts = np.array(
+        [
+            [0.6, 0.0, 0.4],  # an arm held out in front
+            [1.3, 0.0, 0.4],  # a wall past it
+            [0.6, 0.0, 3.0],  # above the band: never reaches the filter
+        ]
+    )
+    seen = []
+
+    def own(cloud):
+        seen.append(cloud.copy())
+        return cloud[:, 0] < 1.0
+
+    out = conv.prepare_lidar_point_cloud(
+        pts, points_in_base_link=True, z_min=0.0, z_max=2.0, self_filter=own
+    )
+    assert out.tolist() == [[1.3, 0.0, 0.4]]
+    assert seen[0].tolist() == pts[:2].tolist()
+
+
 def test_prepare_lidar_point_cloud_downsamples_after_gates_keeps_near_hits():
     """Early uniform downsample used to erase sparse near obstacles in a
     mostly-far depth frame. Crop by optical depth + height, then downsample."""

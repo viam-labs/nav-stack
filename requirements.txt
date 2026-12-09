@@ -5,3 +5,6 @@ PyYAML>=6.0
 # Pillow renders the nav-camera occupancy/plan overlay to PNG.
 Pillow>=10.0
 pyserial>=3.5
+# The robot's body (arms, grippers, attachments) from its frame system:
+# https://github.com/viam-labs/robot-body
+robot-body @ https://github.com/viam-labs/robot-body/releases/download/v0.1.0/robot_body-0.1.0-py3-none-any.whl

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, cast
 
 import numpy as np
+from robot_body import live as robot_body
 from typing_extensions import Self
 from viam.components.base import Base
 from viam.components.camera import Camera
@@ -55,7 +56,6 @@ from ..nav.stores.maps import MapStore, validate_map_name
 from ..nav.stores.publish import MapPublisher
 from ..nav.stores.record import SAVE_TO_KEY
 from ..nav.stores.transfer import Transfers
-from ..robot_body import live as robot_body
 from ..runtime import (
     SlamRuntime,
     active_navigation_status,
