@@ -1682,7 +1682,10 @@ class NavConfig:
     acc_lim_theta: float = 2.0
     # Soft-inflation band width *past* the hard clearance (additive).
     inflation_margin_m: Optional[float] = None
-    cmd_vel_timeout: float = 2.0  # seconds (watchdog)
+    # Stop the base when the control loop has sent nothing for this long while
+    # the robot moves (seconds; 0 turns it off). Viam bases keep the last
+    # command, so a stalled tick otherwise leaves the robot driving blind.
+    cmd_vel_timeout: float = 0.5
     # Builtin nav control rate (Hz). Local costmap refreshes separately via
     # ``builtin.local_costmap_rate_hz`` (default 10) so follower ticks stay cheap.
     control_rate_hz: float = 10.0
@@ -1781,6 +1784,14 @@ class NavConfig:
                 "inflation_radius is removed; use clearance_m (hard buffer past "
                 "the body) and inflation_margin_m (optional soft band past that)"
             )
+        if "cmd_vel_timeout" in d:
+            timeout = float(d["cmd_vel_timeout"])
+            if not math.isfinite(timeout) or timeout < 0.0:
+                raise ValueError(
+                    f"cmd_vel_timeout must be >= 0 seconds (0 turns it off), "
+                    f"got {d['cmd_vel_timeout']!r}"
+                )
+            overrides["cmd_vel_timeout"] = timeout
         return _dataclass_from_dict(cls, d, overrides=overrides)
 
     def inscribed_radius_m(self) -> float:

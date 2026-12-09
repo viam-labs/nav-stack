@@ -139,6 +139,11 @@ def send_tick_velocity(
     from .controller import update_speed_estimate
 
     cmd = tick.cmd
+    if nav._cancel.is_set():  # noqa: SLF001
+        # Canceled while this tick was computing: the cancel already stopped
+        # the base, and the loop's next pass reports it. Sending this tick's
+        # command would start the robot again for a moment.
+        return True
     try:
         nav._world.set_velocity(cmd.vx, cmd.vy, cmd.vtheta)  # noqa: SLF001
         nav._io_timeout_streak = 0  # noqa: SLF001

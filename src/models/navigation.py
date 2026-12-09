@@ -265,6 +265,7 @@ class NavigationService(NavServiceBase):
             ),
             obstacles_only_period_s=cfg.obstacles_only_period_s(),
             drive_timeout_s=float(getattr(cfg.builtin, "drive_timeout_s", 5.0)),
+            cmd_timeout_s=float(cfg.cmd_vel_timeout),
             pose_provider=_sync_slam_pose_provider(cfg.slam_service),
             pose_at_provider=_sync_slam_pose_at_provider(cfg.slam_service),
             pose_age_provider=_sync_slam_pose_age_provider(cfg.slam_service),

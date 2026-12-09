@@ -186,6 +186,7 @@ class ExternalNavigationService(NavServiceBase):
             scan_max_age_s=float(ext.bridge.scan_max_age_s or 2.0),
             obstacles_only_period_s=ext.nav.obstacles_only_period_s(),
             drive_timeout_s=float(getattr(ext.nav.builtin, "drive_timeout_s", 5.0)),
+            cmd_timeout_s=float(ext.nav.cmd_vel_timeout),
             logger=lambda m: LOGGER.info(m),
         )
         navigator = make_builtin_navigator(

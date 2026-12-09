@@ -1,13 +1,30 @@
 """Multi-point maneuvers for a turn the body cannot make where it stands."""
 
 import math
+import threading
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
 
-from src.nav.control.footprint_guard import FootprintGuard, GuardConfig, _rect_dist
-from src.nav.control.maneuver import BACK, FORWARD, LEFT, RIGHT, plan_maneuver
+from src.nav.control import maneuver
+from src.nav.control.footprint_guard import (
+    FootprintGuard,
+    GuardConfig,
+    _arc_poses,
+    _rect_dist,
+    _rot_poses,
+)
+from src.nav.control.maneuver import (
+    BACK,
+    FORWARD,
+    LEFT,
+    RIGHT,
+    ManeuverRunner,
+    ManeuverSearch,
+    plan_maneuver,
+)
 from src.nav.types import Pose2D
 
 HL, HW = 0.36, 0.295
@@ -253,3 +270,202 @@ def test_plan_description_for_logs():
 
     plan = [Segment(BACK, 0.15), Segment(RIGHT, math.radians(70))]
     assert describe(plan) == "back 15 cm, right 70 deg"
+
+
+# --- searching without holding up the control loop (G2-Genie, 2026-12-09) ---
+
+
+@dataclass
+class _Part:
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+
+
+class _Arms:
+    """Two arms held out past the nose, as robot_body reports them."""
+
+    version = 1
+
+    def parts(self):
+        return [
+            _Part(0.15, 0.55, 0.18, 0.36),
+            _Part(0.15, 0.55, -0.36, -0.18),
+        ]
+
+
+def _all_points_at_once(guard, x, y, th, pts):
+    """How a position's moves were checked before: against every point at once."""
+    cfg = guard.cfg
+    pose = Pose2D(x, y, th)
+    t_margin, r_margin = maneuver._margins(guard)
+    step, turn = maneuver.STEP_M + t_margin, maneuver.STEP_RAD + r_margin
+    fwd = _arc_poses(pose, 1.0, 0.0, step, cfg.step_m)
+    back = _arc_poses(pose, -1.0, 0.0, step, cfg.step_m)
+    left = _rot_poses(pose, 1.0, turn, cfg.rot_step_rad)
+    right = _rot_poses(pose, -1.0, turn, cfg.rot_step_rad)
+    far, near, floor = guard._split(pose, pts)
+    lin = guard._hits(np.concatenate([fwd, back]), far, near, floor)
+    p_rot = min(cfg.rot_padding_m, cfg.padding_m)
+    if abs(p_rot - cfg.padding_m) > 1e-9:
+        far, near, floor = guard._split(pose, pts, p_rot)
+    rot = guard._hits(np.concatenate([left, right]), far, near, floor, p_rot)
+    nf, nl = len(fwd), len(left)
+    return (
+        not lin[:nf].any(),
+        not lin[nf:].any(),
+        not rot[:nl].any(),
+        not rot[nl:].any(),
+    )
+
+
+@pytest.mark.parametrize(
+    "arms,rot_padding", [(False, 0.04), (True, 0.04), (True, 0.02)]
+)
+def test_moves_checked_a_few_points_at_a_time_match_all_at_once(arms, rot_padding):
+    rng = np.random.default_rng(11)
+    g = FootprintGuard(
+        GuardConfig(
+            length_m=2 * HL, width_m=2 * HW, padding_m=0.04, rot_padding_m=rot_padding
+        ),
+        body=_Arms() if arms else None,
+    )
+    seen = set()
+    for i in range(400):
+        # Mostly a few dozen points; sometimes hundreds, past one group.
+        n = int(rng.integers(0, 40)) if i % 5 else int(rng.integers(300, 700))
+        pts = rng.uniform(-1.3, 1.3, size=(n, 2))
+        x, y = rng.uniform(-0.2, 0.2, size=2)
+        th = float(rng.uniform(-math.pi, math.pi))
+        got = maneuver._moves_free(g, float(x), float(y), th, pts)
+        assert got == _all_points_at_once(g, float(x), float(y), th, pts)
+        seen.add(got)
+    assert len(seen) >= 4  # the scenes exercise both answers for each move
+
+
+def test_plans_are_the_same_as_checking_all_points_at_once(monkeypatch):
+    arms = FootprintGuard(
+        GuardConfig(length_m=2 * HL, width_m=2 * HW, padding_m=0.04), body=_Arms()
+    )
+    cases = [
+        (_guard(), np.array([[0.05, -HW - 0.08]]), _target(130)),
+        (_guard(), np.array(_line(HL + 0.015, -0.6, HL + 0.015, 0.6)), _target(-84)),
+        (_guard(), _pocket(), _target(180)),
+        (_guard(), _boxed_like_tracer2a(), _target(94)),
+        (arms, _boxed_like_tracer2a(), _target(94)),
+        (
+            arms,
+            np.array(_line(0.9, -0.5, 0.9, 0.5) + _line(-0.6, -0.55, 0.9, -0.55)),
+            _target(-60),
+        ),
+    ]
+    now = [plan_maneuver(g, START, pts, t) for g, pts, t in cases]
+    monkeypatch.setattr(maneuver, "_moves_free", _all_points_at_once)
+    before = [plan_maneuver(g, START, pts, t) for g, pts, t in cases]
+    assert now == before
+    assert sum(p is not None for p in now) >= 5
+
+
+def test_search_stays_quick_while_another_thread_is_busy():
+    # NumPy lets other threads run during work on more than 500 elements and
+    # then waits out a busy thread's 5 ms switch interval. Checked against all
+    # the points at once, this search took over a minute beside one busy
+    # thread on a laptop; G2-Genie's SLAM is that thread.
+    w, length = 1.0, 1.6
+    box = np.array(
+        _line(-length / 2, w / 2, length / 2, w / 2)
+        + _line(-length / 2, -w / 2, length / 2, -w / 2)
+        + _line(length / 2, -w / 2, length / 2, w / 2)
+        + _line(-length / 2, -w / 2, -length / 2, w / 2)
+    )
+    stop = threading.Event()
+
+    def busy():
+        x = 0
+        while not stop.is_set():
+            for i in range(10000):
+                x += i * i
+
+    worker = threading.Thread(target=busy, daemon=True)
+    worker.start()
+    try:
+        t = time.perf_counter()
+        plan_maneuver(_guard(), START, box, _target(90, 3.0))
+        took = time.perf_counter() - t
+    finally:
+        stop.set()
+        worker.join()
+    assert took < 10.0
+
+
+def test_a_search_run_in_slices_finds_the_same_plan():
+    pts, target = _boxed_like_tracer2a(), _target(94)
+    whole = plan_maneuver(_guard(), START, pts, target)
+    search = ManeuverSearch(_guard(), START, pts, target)
+    calls = 1
+    while not search.run(0.0):  # one position per call
+        calls += 1
+    assert calls > 10 and search.plan == whole
+
+
+def test_the_robot_stands_still_while_a_search_carries_on(monkeypatch):
+    monkeypatch.setattr(ManeuverRunner, "SEARCH_TICK_S", 0.0)
+    pts, target = _boxed_like_tracer2a(), _target(94)
+    expected = plan_maneuver(_guard(), START, pts, target)
+    g = _guard()
+    ticks = 0
+    while True:
+        res = g.guard(START, 0.0, 0.6, pts, target=target, max_dist_m=3.0, plan=True)
+        ticks += 1
+        if not g.maneuver.searching:
+            break
+        assert (res.vx, res.vtheta, res.state) == (0.0, 0.0, "maneuver")
+    assert ticks > 10
+    assert g.maneuver.active and g.maneuver.plan == expected
+    assert res.state == "maneuver" and (res.vx, res.vtheta) != (0.0, 0.0)
+
+
+def test_a_search_that_runs_too_long_is_given_up(monkeypatch):
+    monkeypatch.setattr(ManeuverRunner, "SEARCH_TICK_S", 0.0)
+    monkeypatch.setattr(ManeuverRunner, "SEARCH_MAX_S", 0.0)
+    g = _guard()
+    res = g.guard(
+        START,
+        0.0,
+        0.6,
+        _boxed_like_tracer2a(),
+        target=_target(94),
+        max_dist_m=3.0,
+        plan=True,
+    )
+    assert not g.maneuver.searching and not g.maneuver.active
+    assert res.state != "maneuver"
+
+
+def test_a_search_starts_again_from_a_new_place(monkeypatch):
+    monkeypatch.setattr(ManeuverRunner, "SEARCH_TICK_S", 0.0)
+    pts, target = _boxed_like_tracer2a(), _target(94)
+    runner, g = ManeuverRunner(), _guard()
+    assert runner.start(g, START, pts, target) == (0.0, 0.0)
+    first = runner._search
+    assert runner.start(g, START, pts, target) == (0.0, 0.0)
+    assert runner._search is first and first.expansions == 2
+    runner.start(g, Pose2D(-0.06, 0.0, 0.0), pts, target)
+    assert runner._search is not first
+
+
+def test_a_search_is_dropped_when_it_is_no_longer_needed(monkeypatch):
+    monkeypatch.setattr(ManeuverRunner, "SEARCH_TICK_S", 0.0)
+    pts, target = _boxed_like_tracer2a(), _target(94)
+    g = _guard()
+    g.guard(START, 0.0, 0.6, pts, target=target, max_dist_m=3.0, plan=True)
+    assert g.maneuver.searching
+    # Whatever blocked the turn has gone: turn.
+    res = g.guard(START, 0.0, 0.6, np.empty((0, 2)), target=target, plan=True)
+    assert res.state == "clear" and res.vtheta == 0.6 and not g.maneuver.searching
+    # The follower drives on instead.
+    g.guard(START, 0.0, 0.6, pts, target=target, max_dist_m=3.0, plan=True)
+    assert g.maneuver.searching
+    g.guard(START, 0.2, 0.0, np.empty((0, 2)), target=target, plan=True)
+    assert not g.maneuver.searching

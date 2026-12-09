@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import heapq
 import math
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
 from viam.logging import getLogger
@@ -65,6 +66,14 @@ _REVERSAL_COST = 8.0
 _OPPOSITE = {FORWARD: BACK, BACK: FORWARD, LEFT: RIGHT, RIGHT: LEFT}
 _HEURISTIC_WEIGHT = 1.0
 
+# NumPy lets other threads run while it works on more than 500 elements, and
+# a thread that let go then waits out the busy thread's switch interval
+# (5 ms) to carry on. One position checked against all the points made
+# several such calls, so with SLAM busy in the same process a search that
+# takes 0.25 s alone took minutes (G2-Genie, 2026-12-09: 28 s inside one
+# control tick). The search keeps every array at or under this size.
+_NUMPY_KEEPS_LOCK = 500
+
 
 @dataclass(frozen=True)
 class Segment:
@@ -80,10 +89,30 @@ def _margins(guard: "FootprintGuard") -> Tuple[float, float]:
     return translate, rotate
 
 
+def _within(pts: np.ndarray, x: float, y: float, r: float) -> np.ndarray:
+    """Points within ``r`` of ``(x, y)``, a few hundred at a time."""
+    rows = _NUMPY_KEEPS_LOCK // 2
+    if len(pts) <= rows:
+        d2 = (pts[:, 0] - x) ** 2 + (pts[:, 1] - y) ** 2
+        return pts[d2 <= r * r]
+    out = []
+    for i in range(0, len(pts), rows):
+        part = pts[i : i + rows]
+        d2 = (part[:, 0] - x) ** 2 + (part[:, 1] - y) ** 2
+        out.append(part[d2 <= r * r])
+    return np.concatenate(out)
+
+
 def _moves_free(
     guard: "FootprintGuard", x: float, y: float, th: float, pts: np.ndarray
 ) -> Tuple[bool, bool, bool, bool]:
-    """Whether one step forward / back / left / right is allowed from a pose."""
+    """Whether one step forward / back / left / right is allowed from a pose.
+
+    Only points the body could reach in one step can block it. Those are
+    checked a few dozen at a time, so no array goes over
+    ``_NUMPY_KEEPS_LOCK``. Each point is judged on its own, so the answer is
+    the same as checking all the points together.
+    """
     from .footprint_guard import _arc_poses, _rot_poses
 
     cfg = guard.cfg
@@ -93,21 +122,35 @@ def _moves_free(
     back = _arc_poses(pose, -1.0, 0.0, STEP_M + t_margin, cfg.step_m)
     left = _rot_poses(pose, 1.0, STEP_RAD + r_margin, cfg.rot_step_rad)
     right = _rot_poses(pose, -1.0, STEP_RAD + r_margin, cfg.rot_step_rad)
-    far, near, floor = guard._split(pose, pts)  # noqa: SLF001
-    lin = guard._hits(np.concatenate([fwd, back]), far, near, floor)  # noqa: SLF001
+    lin_poses = np.concatenate([fwd, back])
+    rot_poses = np.concatenate([left, right])
     p_rot = min(cfg.rot_padding_m, cfg.padding_m)
-    if abs(p_rot - cfg.padding_m) > 1e-9:
-        far, near, floor = guard._split(pose, pts, p_rot)  # noqa: SLF001
-    rot = guard._hits(  # noqa: SLF001
-        np.concatenate([left, right]), far, near, floor, p_rot
+    other_rot_padding = abs(p_rot - cfg.padding_m) > 1e-9
+    # A point farther than this from the pose is outside every padded shape
+    # (base and parts) at every pose of every move.
+    reach = (
+        STEP_M + t_margin + guard.reach_m + math.sqrt(2.0) * max(cfg.padding_m, p_rot)
     )
+    pts = _within(pts, x, y, reach + 1e-6)
     nf, nl = len(fwd), len(left)
-    return (
-        not lin[:nf].any(),
-        not lin[nf:].any(),
-        not rot[:nl].any(),
-        not rot[nl:].any(),
-    )
+    ok_f = ok_b = ok_l = ok_r = True
+    group = max(1, _NUMPY_KEEPS_LOCK // max(len(lin_poses), len(rot_poses)))
+    for i in range(0, len(pts), group):
+        part = pts[i : i + group]
+        far, near, floor = guard._split(pose, part)  # noqa: SLF001
+        if ok_f or ok_b:
+            lin = guard._hits(lin_poses, far, near, floor)  # noqa: SLF001
+            ok_f = ok_f and not lin[:nf].any()
+            ok_b = ok_b and not lin[nf:].any()
+        if ok_l or ok_r:
+            if other_rot_padding:
+                far, near, floor = guard._split(pose, part, p_rot)  # noqa: SLF001
+            rot = guard._hits(rot_poses, far, near, floor, p_rot)  # noqa: SLF001
+            ok_l = ok_l and not rot[:nl].any()
+            ok_r = ok_r and not rot[nl:].any()
+        if not (ok_f or ok_b or ok_l or ok_r):
+            break
+    return ok_f, ok_b, ok_l, ok_r
 
 
 def plan_maneuver(
@@ -121,70 +164,143 @@ def plan_maneuver(
     goal_tol_rad: float = GOAL_TOL_RAD,
 ) -> Optional[List[Segment]]:
     """Moves that leave the body facing ``target`` with room to drive, or None."""
-    if pts.size:
-        reach = radius_m + STEP_M + 0.3 + guard.reach_m
-        d2 = (pts[:, 0] - pose.x) ** 2 + (pts[:, 1] - pose.y) ** 2
-        pts = pts[d2 <= reach * reach]
+    search = ManeuverSearch(
+        guard,
+        pose,
+        pts,
+        target,
+        max_expansions=max_expansions,
+        radius_m=radius_m,
+        goal_tol_rad=goal_tol_rad,
+    )
+    search.run()
+    return search.plan
 
-    def err(x: float, y: float, th: float) -> float:
-        return abs(conv.normalize_angle(math.atan2(target.y - y, target.x - x) - th))
 
-    def key(x: float, y: float, k: int) -> Tuple[int, int, int]:
-        return (round((x - pose.x) / _CELL_M), round((y - pose.y) / _CELL_M), k % 72)
+class ManeuverSearch:
+    """``plan_maneuver``'s search, which can stop and carry on later.
 
-    # Heading is tracked as an integer count of steps from the start heading,
-    # so it never drifts off the 5 degree lattice.
-    start = (pose.x, pose.y, 0)
-    best = {key(pose.x, pose.y, 0): 0.0}
-    parent: dict = {}
-    counter = 0
-    heap: List[tuple] = [
-        (
-            _HEURISTIC_WEIGHT * err(pose.x, pose.y, pose.theta) / STEP_RAD,
-            0,
-            0.0,
-            start,
-            "",
-        )
-    ]
-    expansions = 0
-    while heap and expansions < max_expansions:
-        _f, _c, g, node, last = heapq.heappop(heap)
-        x, y, k = node
-        node_key = key(x, y, k)
-        if g > best.get(node_key, math.inf) + 1e-9:
-            continue
-        th = pose.theta + k * STEP_RAD
-        expansions += 1
-        ok_f, ok_b, ok_l, ok_r = _moves_free(guard, x, y, th, pts)
-        if node != start and ok_f and err(x, y, th) <= goal_tol_rad:
-            return _segments(parent, node_key)
-        c, s = math.cos(th), math.sin(th)
-        children = (
-            (FORWARD, ok_f, (x + STEP_M * c, y + STEP_M * s, k)),
-            (BACK, ok_b, (x - STEP_M * c, y - STEP_M * s, k)),
-            (LEFT, ok_l, (x, y, k + 1)),
-            (RIGHT, ok_r, (x, y, k - 1)),
-        )
-        for kind, ok, child in children:
-            if not ok:
-                continue
-            cx, cy, ck = child
-            if math.hypot(cx - pose.x, cy - pose.y) > radius_m:
-                continue
-            step = _COST[kind]
-            if last and kind != last:
-                step += _REVERSAL_COST if _OPPOSITE[kind] == last else _SWITCH_COST
-            ng = g + step
-            child_key = key(cx, cy, ck)
-            if ng >= best.get(child_key, math.inf) - 1e-9:
-                continue
-            best[child_key] = ng
-            parent[child_key] = (node_key, kind)
-            counter += 1
-            h = err(cx, cy, pose.theta + ck * STEP_RAD) / STEP_RAD
-            heapq.heappush(heap, (ng + _HEURISTIC_WEIGHT * h, counter, ng, child, kind))
-    return None
+    A* over short moves (forward, back, turn left, turn right) from ``pose``.
+    ``run`` searches for as long as it is given and picks up where it left
+    off on the next call, so a control tick never waits on a whole search.
+    """
+
+    def __init__(
+        self,
+        guard: "FootprintGuard",
+        pose: Pose2D,
+        pts: np.ndarray,
+        target: Pose2D,
+        *,
+        max_expansions: int = MAX_EXPANSIONS,
+        radius_m: float = SEARCH_RADIUS_M,
+        goal_tol_rad: float = GOAL_TOL_RAD,
+    ) -> None:
+        if pts.size:
+            pts = _within(pts, pose.x, pose.y, radius_m + STEP_M + 0.3 + guard.reach_m)
+        self.guard = guard
+        self.pose = pose
+        self.target = target
+        self._pts = pts
+        self._max_expansions = int(max_expansions)
+        self._radius_m = float(radius_m)
+        self._goal_tol_rad = float(goal_tol_rad)
+        # Heading is tracked as an integer count of steps from the start
+        # heading, so it never drifts off the 5 degree lattice.
+        self._start = (pose.x, pose.y, 0)
+        self._best: Dict[Tuple[int, int, int], float] = {
+            self._key(pose.x, pose.y, 0): 0.0
+        }
+        self._parent: dict = {}
+        self._counter = 0
+        self._heap: List[tuple] = [
+            (
+                _HEURISTIC_WEIGHT * self._err(pose.x, pose.y, pose.theta) / STEP_RAD,
+                0,
+                0.0,
+                self._start,
+                "",
+            )
+        ]
+        self.expansions = 0
+        self.seconds = 0.0
+        self.finished = False
+        self.plan: Optional[List[Segment]] = None
+
+    def _err(self, x: float, y: float, th: float) -> float:
+        t = self.target
+        return abs(conv.normalize_angle(math.atan2(t.y - y, t.x - x) - th))
+
+    def _key(self, x: float, y: float, k: int) -> Tuple[int, int, int]:
+        p = self.pose
+        return (round((x - p.x) / _CELL_M), round((y - p.y) / _CELL_M), k % 72)
+
+    def run(self, budget_s: float = math.inf) -> bool:
+        """Search for about ``budget_s``; True once finished (answer in ``plan``).
+
+        Each call expands at least one position, so it always makes progress.
+        """
+        if self.finished:
+            return True
+        t0 = time.perf_counter()
+        deadline = t0 + budget_s
+        pose, heap, best = self.pose, self._heap, self._best
+        expanded = False
+        try:
+            while heap and self.expansions < self._max_expansions:
+                if expanded and time.perf_counter() >= deadline:
+                    return False
+                _f, _c, g, node, last = heapq.heappop(heap)
+                x, y, k = node
+                node_key = self._key(x, y, k)
+                if g > best.get(node_key, math.inf) + 1e-9:
+                    continue
+                th = pose.theta + k * STEP_RAD
+                self.expansions += 1
+                expanded = True
+                ok_f, ok_b, ok_l, ok_r = _moves_free(self.guard, x, y, th, self._pts)
+                if (
+                    node != self._start
+                    and ok_f
+                    and self._err(x, y, th) <= self._goal_tol_rad
+                ):
+                    self.plan = _segments(self._parent, node_key)
+                    self.finished = True
+                    return True
+                c, s = math.cos(th), math.sin(th)
+                children = (
+                    (FORWARD, ok_f, (x + STEP_M * c, y + STEP_M * s, k)),
+                    (BACK, ok_b, (x - STEP_M * c, y - STEP_M * s, k)),
+                    (LEFT, ok_l, (x, y, k + 1)),
+                    (RIGHT, ok_r, (x, y, k - 1)),
+                )
+                for kind, ok, child in children:
+                    if not ok:
+                        continue
+                    cx, cy, ck = child
+                    if math.hypot(cx - pose.x, cy - pose.y) > self._radius_m:
+                        continue
+                    step = _COST[kind]
+                    if last and kind != last:
+                        step += (
+                            _REVERSAL_COST if _OPPOSITE[kind] == last else _SWITCH_COST
+                        )
+                    ng = g + step
+                    child_key = self._key(cx, cy, ck)
+                    if ng >= best.get(child_key, math.inf) - 1e-9:
+                        continue
+                    best[child_key] = ng
+                    self._parent[child_key] = (node_key, kind)
+                    self._counter += 1
+                    h = self._err(cx, cy, pose.theta + ck * STEP_RAD) / STEP_RAD
+                    heapq.heappush(
+                        heap,
+                        (ng + _HEURISTIC_WEIGHT * h, self._counter, ng, child, kind),
+                    )
+            self.finished = True
+            return True
+        finally:
+            self.seconds += time.perf_counter() - t0
 
 
 def _segments(parent: dict, goal_key) -> List[Segment]:
@@ -232,6 +348,18 @@ class ManeuverRunner:
     # Ticks to hold still after a plan had to be abandoned (something moved,
     # or the pose shifted) before planning again from the new situation.
     ABORT_HOLD_TICKS = 6
+    # A search gets this much of each control tick and carries on in the
+    # next; meanwhile the robot is told to stand still. On G2-Genie
+    # (2026-12-09) one search ran 28 s inside a single tick while the base
+    # kept turning.
+    SEARCH_TICK_S = 0.1
+    # A search still going after this long is given up and tried again later.
+    SEARCH_MAX_S = 5.0
+    # A search belongs to where it started: from a pose that has since moved
+    # this far, or toward a target this far off, it starts again.
+    SEARCH_MOVED_M = 0.05
+    SEARCH_TURNED_RAD = math.radians(5.0)
+    SEARCH_TARGET_M = 0.25
 
     def __init__(self) -> None:
         self._plan: List[Segment] = []
@@ -242,11 +370,18 @@ class ManeuverRunner:
         self._settle = 0
         self._retry_in = 0
         self._hold = 0
+        self._search: Optional[ManeuverSearch] = None
+        self._search_started = 0.0
         self.plans_made = 0
 
     @property
     def active(self) -> bool:
         return self._i < len(self._plan)
+
+    @property
+    def searching(self) -> bool:
+        """A search has started and not finished; the robot stands still."""
+        return self._search is not None
 
     @property
     def plan(self) -> List[Segment]:
@@ -257,6 +392,7 @@ class ManeuverRunner:
         self._i = 0
         self._seg_start = None
         self._settle = 0
+        self._search = None
 
     @property
     def holding(self) -> bool:
@@ -285,24 +421,57 @@ class ManeuverRunner:
         pts: np.ndarray,
         target: Optional[Pose2D],
     ) -> Optional[Tuple[float, float]]:
-        """Plan from ``pose`` and return the first command, or None."""
+        """Plan from ``pose`` and return the first command, or None.
+
+        A search that does not finish within ``SEARCH_TICK_S`` carries on at
+        the next call, and the command until then is to stand still.
+        """
+        search = self._search
         self.cancel()
         if target is None or self._retry_in > 0 or self._hold > 0:
             return None
-        plan = plan_maneuver(guard, pose, pts, target)
+        if search is None or not self._search_fits(search, pose, target):
+            search = ManeuverSearch(guard, pose, pts, target)
+            self._search_started = time.monotonic()
+        if not search.run(self.SEARCH_TICK_S):
+            if time.monotonic() - self._search_started < self.SEARCH_MAX_S:
+                self._search = search
+                return 0.0, 0.0
+            LOGGER.info(
+                "maneuver: no plan after %.1f s of searching (%d positions); "
+                "trying again shortly",
+                time.monotonic() - self._search_started,
+                search.expansions,
+            )
+            self._retry_in = self.RETRY_TICKS
+            return None
+        plan = search.plan
         if not plan:
             self._retry_in = self.RETRY_TICKS
             return None
         self._plan = plan
         self.plans_made += 1
+        took = time.monotonic() - self._search_started
         LOGGER.info(
-            "maneuver: turn blocked at (%.2f, %.2f, %.0f deg); plan %s",
+            "maneuver: turn blocked at (%.2f, %.2f, %.0f deg); plan %s%s",
             pose.x,
             pose.y,
             math.degrees(pose.theta),
             describe(plan),
+            f" (searched {took:.1f} s)" if took > self.SEARCH_TICK_S else "",
         )
         return self.step(guard, pose, pts)
+
+    def _search_fits(
+        self, search: "ManeuverSearch", pose: Pose2D, target: Pose2D
+    ) -> bool:
+        p, t = search.pose, search.target
+        return (
+            math.hypot(pose.x - p.x, pose.y - p.y) <= self.SEARCH_MOVED_M
+            and abs(conv.normalize_angle(pose.theta - p.theta))
+            <= self.SEARCH_TURNED_RAD
+            and math.hypot(target.x - t.x, target.y - t.y) <= self.SEARCH_TARGET_M
+        )
 
     def step(
         self, guard: "FootprintGuard", pose: Pose2D, pts: np.ndarray

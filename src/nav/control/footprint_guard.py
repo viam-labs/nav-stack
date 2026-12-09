@@ -627,6 +627,9 @@ class FootprintGuard:
                 return GuardResult(0.0, 0.0, "maneuver", math.inf, False)
             free = self.free_rotation(pose, math.copysign(1.0, vtheta), pts)
             if free >= min(cfg.rot_horizon_rad, abs(vtheta) * 0.5 + cfg.rot_step_rad):
+                if plan and self.maneuver.searching:
+                    # Whatever blocked the turn has gone: no maneuver needed.
+                    self.maneuver.cancel()
                 return GuardResult(0.0, vtheta, "clear", math.inf, False)
             if allow_steer:
                 if plan and maneuver_ok:
