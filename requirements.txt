@@ -7,4 +7,4 @@ Pillow>=10.0
 pyserial>=3.5
 # The robot's body (arms, grippers, attachments) from its frame system:
 # https://github.com/viam-labs/robot-body
-robot-body @ https://github.com/viam-labs/robot-body/releases/download/v0.2.1/robot_body-0.2.1-py3-none-any.whl
+robot-body @ https://github.com/viam-labs/robot-body/releases/download/v0.2.2/robot_body-0.2.2-py3-none-any.whl
