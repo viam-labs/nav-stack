@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from typing import ClassVar, Mapping, Optional, Sequence, cast
 
+from robot_body import live as robot_body
 from typing_extensions import Self
 from viam.components.base import Base
 from viam.logging import getLogger
@@ -29,7 +30,6 @@ from ..nav import (
     ViamWorldIO,
     make_builtin_navigator,
 )
-from ..robot_body import live as robot_body
 from ..runtime import (
     SlamRuntime,
     get_parent_robot,

@@ -138,7 +138,9 @@ geometry, a mast or tray. Arms, gantries and grippers are posed from their
 joints, read 5 times a second (`get_joint_positions`, `get_position`,
 `get_current_inputs`), through the kinematic models viam-server reports for
 them, so a URDF or SVA arm works as configured. Frames that hang from
-`world` without going through the base are not part of the robot.
+`world` without going through the base are not part of the robot. The body
+comes from the [robot-body](https://github.com/viam-labs/robot-body) library,
+shared with other modules (avoidance-base).
 
 - Lidar and depth returns that land on those shapes (within
   `filter_margin_m`, default 0.04 m) are the robot seeing itself and are

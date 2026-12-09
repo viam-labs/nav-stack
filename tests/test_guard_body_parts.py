@@ -7,11 +7,11 @@ from dataclasses import dataclass
 
 import numpy as np
 import pytest
+from robot_body.live import Part
 
 from src.nav.control import escape
 from src.nav.control.footprint_guard import FootprintGuard, GuardConfig
 from src.nav.types import Pose2D
-from src.robot_body.live import Part
 
 L, W = 0.6, 0.5
 HL, HW = L / 2, W / 2
