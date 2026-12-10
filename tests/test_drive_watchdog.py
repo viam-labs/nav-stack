@@ -92,7 +92,7 @@ async def test_no_watchdog_after_a_stop_or_when_turned_off():
 
 def test_cmd_vel_timeout_config():
     base = {"slam_service": "slam", "base": "base"}
-    assert NavConfig.from_dict(base).cmd_vel_timeout == 0.5
+    assert NavConfig.from_dict(base).cmd_vel_timeout == 1.0
     assert NavConfig.from_dict({**base, "cmd_vel_timeout": 0}).cmd_vel_timeout == 0.0
     assert NavConfig.from_dict({**base, "cmd_vel_timeout": 1.5}).cmd_vel_timeout == 1.5
     with pytest.raises(ValueError, match="cmd_vel_timeout"):

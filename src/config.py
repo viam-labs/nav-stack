@@ -1685,7 +1685,9 @@ class NavConfig:
     # Stop the base when the control loop has sent nothing for this long while
     # the robot moves (seconds; 0 turns it off). Viam bases keep the last
     # command, so a stalled tick otherwise leaves the robot driving blind.
-    cmd_vel_timeout: float = 0.5
+    # 1.0 s, not 0.5: on G2-Genie, whose SLAM shares the process, nav's loop
+    # goes up to 0.67 s between commands in ordinary driving.
+    cmd_vel_timeout: float = 1.0
     # Builtin nav control rate (Hz). Local costmap refreshes separately via
     # ``builtin.local_costmap_rate_hz`` (default 10) so follower ticks stay cheap.
     control_rate_hz: float = 10.0
