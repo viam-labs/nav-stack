@@ -6,6 +6,7 @@ import asyncio
 import base64
 import concurrent.futures
 import math
+import threading
 import time
 from typing import Callable, Mapping, Optional, Sequence, Set
 
@@ -116,6 +117,7 @@ class ViamWorldIO:
         scan_max_age_s: float = 2.0,
         obstacles_only_period_s: float = 0.20,
         drive_timeout_s: float = 5.0,
+        cmd_timeout_s: float = 0.0,
         map_cache_s: float = 1.0,
         scan_bins: int = 360,
         logger=None,
@@ -248,6 +250,20 @@ class ViamWorldIO:
         # full drive_timeout_s made every tick look like a hard IO failure even
         # though a later manual SetVelocity worked fine.
         self._drive_ack_timeout_s = min(0.35, max(0.05, float(drive_timeout_s)))
+        # Command watchdog. A Viam base keeps the last SetVelocity until told
+        # otherwise, so a control tick that stalls leaves the robot moving
+        # blind: on G2-Genie (2026-12-09) one tick ran a 28 s maneuver search
+        # while SLAM kept the process busy, and the base turned at 34 deg/s
+        # the whole time. While the last command moves the robot, a thread
+        # checks that another arrives within ``cmd_timeout_s`` and otherwise
+        # stops the base (0 turns this off). Commands go out under
+        # ``_drive_lock`` so the watchdog's stop and nav's own stay in order.
+        self._cmd_timeout_s = max(0.0, float(cmd_timeout_s))
+        self._drive_lock = threading.RLock()
+        self._last_cmd_at = 0.0
+        self._last_cmd_moves = False
+        self._watchdog: Optional[threading.Thread] = None
+        self._watchdog_stops = 0
 
     def _log(self, msg: str) -> None:
         if self._logger is not None:
@@ -379,6 +395,7 @@ class ViamWorldIO:
                 self._pending_drive_fut is not None
                 and not self._pending_drive_fut.done()
             ),
+            "watchdog_stops": self._watchdog_stops,
         }
 
     def pose_source(self) -> str:
@@ -1258,10 +1275,22 @@ class ViamWorldIO:
         return max(0.0, (self._POSE_STALE_STOP_S - age) / span), age
 
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
+        with self._drive_lock:
+            self._set_velocity_locked(vx, vy, vtheta)
+
+    def _set_velocity_locked(
+        self,
+        vx: float,
+        vy: float,
+        vtheta: float,
+        *,
+        wait_s: Optional[float] = None,
+    ) -> None:
         vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
         scale, pose_age = self._stale_pose_scale()
         if scale < 1.0:
             vx, vy, vtheta = vx * scale, vy * scale, vtheta * scale
+        self._note_command(moves=(vx, vy, vtheta) != (0.0, 0.0, 0.0))
         lx_mm, ly_mm, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, self._convention
         )
@@ -1339,15 +1368,16 @@ class ViamWorldIO:
             self._schedule_drive(
                 _make_coro,
                 intent,
-                wait_s=self._drive_ack_timeout_s,
+                wait_s=self._drive_ack_timeout_s if wait_s is None else wait_s,
             )
         except TimeoutError:
             if intent.get("pending") and not intent.get("error"):
                 # Command is still queued on the module loop; do not fail the tick.
-                self._log(
-                    f"SetVelocity ack slow on base {self._base_name!r} "
-                    f"(loop busy; leaving command pending)"
-                )
+                if wait_s is None:
+                    self._log(
+                        f"SetVelocity ack slow on base {self._base_name!r} "
+                        f"(loop busy; leaving command pending)"
+                    )
                 return
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1364,6 +1394,53 @@ class ViamWorldIO:
         # Shares skip-duplicate + coalesce paths with set_velocity so loc_hold /
         # succeed / cancel do not re-issue SetVelocity(0) every tick.
         self.set_velocity(0.0, 0.0, 0.0)
+
+    def _note_command(self, *, moves: bool) -> None:
+        """Record a command (under ``_drive_lock``); watch for silence while it moves."""
+        self._last_cmd_at = time.monotonic()
+        self._last_cmd_moves = moves
+        if moves and self._cmd_timeout_s > 0.0 and self._watchdog is None:
+            self._watchdog = threading.Thread(
+                target=self._watch_commands, name="nav-drive-watchdog", daemon=True
+            )
+            self._watchdog.start()
+
+    def _watch_commands(self) -> None:
+        """Stop the base if no command follows a moving one within the timeout.
+
+        Runs only while the robot is commanded to move; it ends when a stop
+        arrives or once it has stopped the base itself.
+        """
+        timeout = self._cmd_timeout_s
+        period = min(0.1, timeout / 4.0)
+        while True:
+            time.sleep(period)
+            with self._drive_lock:
+                if not self._last_cmd_moves or self._loop.is_closed():
+                    self._watchdog = None
+                    return
+                quiet = time.monotonic() - self._last_cmd_at
+                if quiet < timeout:
+                    continue
+                self._watchdog = None
+                self._watchdog_stops += 1
+                last = dict(self._last_drive or {})
+                error = None
+                try:
+                    self._set_velocity_locked(0.0, 0.0, 0.0, wait_s=0.0)
+                except Exception as exc:  # noqa: BLE001 - report, never raise here
+                    error = str(exc).strip() or type(exc).__name__
+                # The control loop's next command goes out even if it repeats
+                # the one before the stop.
+                self._last_desired_twist = None
+            vx = float(last.get("body_vx_mps") or 0.0)
+            turn = math.degrees(float(last.get("body_vtheta_rad_s") or 0.0))
+            self._log(
+                f"nav: the control loop sent no command for {quiet:.1f} s while the "
+                f"base was moving ({vx:.2f} m/s, {turn:.0f} deg/s); stopped the base"
+                + (f" (stop failed: {error})" if error else "")
+            )
+            return
 
     def set_viz_plan(
         self,
