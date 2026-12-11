@@ -200,6 +200,9 @@ class RemoteEngine:
             "match_period_s": float(match_period_s),
         }
 
+        # The engine's turn: odometry is read at least this often, as the
+        # engine read it in this process (``_odom_due``).
+        self._turn_s = 1.0 / max(float(rate_hz), 1.0)
         self._lock = threading.Lock()
         self._track = PoseTrack(
             ahead_max_s=BuiltinSlamEngine._POSE_AHEAD_MAX_S,
@@ -458,6 +461,25 @@ class RemoteEngine:
         )
         return "new"
 
+    def _odom_due(self, now: float, last_read_at: float) -> bool:
+        """Whether to read odometry now.
+
+        As the engine did in this process: a reading per turn. And, to keep
+        navigation's pose fresh, as soon as the sampler has a new one, but
+        not more often. Between the sampler's readings ``get_odom`` hands out
+        a stand-in (on tracer2a, the IMU's: no pose, no wheel speed), which
+        the engine in this process almost never saw: reading at 50 Hz sent
+        it more stand-ins than real readings.
+        """
+        ready_fn = getattr(self._sensors, "odom_ready", None)
+        if callable(ready_fn):
+            try:
+                if ready_fn():
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return now - last_read_at >= self._turn_s
+
     def _feed(self) -> None:
         """Send odometry as it is read, and answer the child's requests for a scan."""
         from ..runtime import any_navigation_active
@@ -465,6 +487,7 @@ class RemoteEngine:
         period = 1.0 / FEED_HZ
         sensors = self._sensors
         status_at = nav_at = 0.0
+        odom_read_at = -math.inf
         next_push = time.monotonic()
         while not self._closed.is_set():
             try:
@@ -482,12 +505,18 @@ class RemoteEngine:
             if began >= next_push:
                 next_push = max(next_push + period, began)
             msg: Dict[str, Any] = {}
-            # The newest reading goes with a scan too, so the engine pairs the
-            # scan with odometry read at the same moment.
-            try:
-                odom = sensors.get_odom()
-            except Exception:  # noqa: BLE001
-                odom = None
+            # A reading the sampler has goes out at once, with a scan if one
+            # is wanted, so the engine pairs the scan with odometry read at
+            # the same moment. A scan request alone does not read: the reading
+            # for this turn may already have gone, and reading again would
+            # send the stand-in instead.
+            odom = None
+            if self._odom_due(began, odom_read_at):
+                odom_read_at = began
+                try:
+                    odom = sensors.get_odom()
+                except Exception:  # noqa: BLE001
+                    odom = None
             if odom is not None:
                 at = self._odom_label()
                 self._track.add_odom(at, odom)
