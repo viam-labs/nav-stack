@@ -605,3 +605,124 @@ time.sleep(60)
     finally:
         if module.poll() is None:
             module.kill()
+
+
+# -- odometry goes over as the engine read it in the module's process ----------
+
+
+def test_the_module_s_sensors_say_when_a_new_reading_is_waiting():
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from src.slam_builtin.io_sensors import BuiltinSensors
+
+    def sensors(movement):
+        cfg = SlamConfig.from_dict(
+            {"base": "b", "lidar": "front", "movement_sensor": "m"}
+        )
+        s = BuiltinSensors(
+            cfg=cfg,
+            cameras={},
+            movement_sensor=movement,
+            heading_sensor=None,
+            shm_lidar=None,
+            loop=asyncio.new_event_loop(),
+        )
+        s._sampler_closed = True  # noqa: SLF001 - readings are fed by hand
+        return s
+
+    assert sensors(None).odom_ready() is None  # no sampler: read on the spot
+    s = sensors(MagicMock())
+    assert s.odom_ready() is False
+    s._record_sample(_reading(0.1, 0.0, 0.0), 42.0)  # noqa: SLF001
+    assert s.odom_ready() is True
+    assert s.get_odom() is not None
+    assert s.odom_ready() is False
+
+
+class _SamplerRoom(_Room):
+    """A 20 Hz odometry sampler; between its readings, a stand-in with no pose.
+
+    As ``BuiltinSensors`` on tracer2a: ``get_odom`` with nothing new from the
+    sampler hands out the IMU's reading (no pose, no wheel speed).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.handed: list = []
+        self._next = time.monotonic()
+        self._waiting = False
+        self._calls_lock = threading.Lock()
+
+    def _tick_sampler(self) -> None:
+        now = time.monotonic()
+        if now >= self._next:
+            self._waiting = True
+            self._next = now + 0.05
+
+    def odom_ready(self):
+        with self._calls_lock:
+            self._tick_sampler()
+            return self._waiting
+
+    def get_odom(self):
+        with self._calls_lock:
+            self._tick_sampler()
+            if self._waiting:
+                self._waiting = False
+                self.handed.append("sampler")
+                return super().get_odom()
+            self.handed.append("stand-in")
+            return conv.OdomReading(vx=0.0, vy=0.0, vtheta=0.0)
+
+
+def test_odometry_crosses_as_the_sampler_reads_it_not_its_stand_in(tmp_path):
+    # tracer2a on 1.7.0-rc1: polled at 50 Hz, the module sent the IMU's
+    # stand-in more often than the 20 Hz sampler's readings, and the engine
+    # took it for its turn. In the module's process the engine read once a
+    # turn, after the sampler had a new reading almost every time.
+    cfg = SlamConfig.from_dict(
+        {"base": "b", "lidar": "front", "maps_dir": str(tmp_path), "mode": "mapping"}
+    )
+    store = MapStore(str(tmp_path))
+    handle = store.get_or_create_map("room")
+    store.set_active_map("room")
+    room = _SamplerRoom()
+    engine = RemoteEngine(cfg, room, store, rate_hz=10.0)
+    try:
+        engine.configure_mode(MODE_MAPPING, handle.root)
+        engine.start()
+        assert _wait_for(lambda: engine.diagnostics()["tick_timing"]["turns"] >= 10)
+        room.handed.clear()
+        time.sleep(2.0)
+        handed = list(room.handed)
+        assert handed.count("sampler") >= 30  # about 40 in 2 s at 20 Hz
+        assert handed.count("stand-in") <= 2
+        # Navigation's pose moves on with the sampler's readings.
+        assert engine.pose_now_age_s() < 0.2
+    finally:
+        engine.stop()
+
+
+def test_without_a_sampler_odometry_is_read_once_a_turn(tmp_path):
+    cfg = SlamConfig.from_dict(
+        {"base": "b", "lidar": "front", "maps_dir": str(tmp_path), "mode": "mapping"}
+    )
+    room = _Room()
+    calls: list = []
+    real = room.get_odom
+
+    def counting():
+        calls.append(time.monotonic())
+        return real()
+
+    room.get_odom = counting
+    engine = RemoteEngine(cfg, room, MapStore(str(tmp_path)), rate_hz=10.0)
+    try:
+        engine.start()
+        time.sleep(0.5)
+        calls.clear()
+        time.sleep(2.0)
+        assert 15 <= len(calls) <= 25  # 10 a second, not the feed's 50
+    finally:
+        engine.stop()

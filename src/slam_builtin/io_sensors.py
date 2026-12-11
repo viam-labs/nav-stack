@@ -888,6 +888,22 @@ class BuiltinSensors:
             read[0].cancel()
         self._parse_pool.shutdown(wait=False, cancel_futures=True)
 
+    def odom_ready(self) -> Optional[bool]:
+        """True when the sampler holds a reading ``get_odom`` has not handed out.
+
+        ``None`` without a sampler (``get_odom`` then reads on the spot). SLAM's
+        own process reads odometry when this says so, and otherwise once per
+        turn of the engine, as the engine did here.
+        """
+        if self._movement is None or self._sample_hz <= 0.0:
+            return None
+        self._ensure_sampler()
+        with self._sample_lock:
+            return (
+                self._sample_latest is not None
+                and self._sample_seq != self._sample_taken_seq
+            )
+
     def odom_taken_at(self) -> Optional[float]:
         """When the reading ``get_odom`` last returned was taken, if the sampler read it.
 
