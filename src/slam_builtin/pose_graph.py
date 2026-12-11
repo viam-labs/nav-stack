@@ -467,6 +467,9 @@ class RenderCheckpoint:
     last_seq: int
     base: Optional[LogOddsGrid]
     resolution: float
+    # Each band's grid as drawn so far, packed (``occupancy.PackedGrid``):
+    # read once, by the next render that starts here. Held as arrays, the
+    # eight height layers of a 3D-lidar map were 40% of the map's memory.
     bands: dict
 
     def fits(
@@ -533,7 +536,7 @@ def render_grid(
     if nodes is not None or center is not None:
         resume = keep_at = None
     if resume is not None and resume.fits(snap, poses, base, resolution):
-        bands: dict = {b: occ.copy_grid(g) for b, g in resume.bands.items()}
+        bands: dict = {b: occ.unpack_grid(g) for b, g in resume.bands.items()}
         first = resume.nodes
         next_clear = sum(1 for seq, _apply in pending if seq < resume.last_seq)
     else:
@@ -586,7 +589,7 @@ def render_grid(
                     last_seq=last_seq,
                     base=base,
                     resolution=float(resolution),
-                    bands={b: occ.copy_grid(g) for b, g in bands.items()},
+                    bands={b: occ.pack_grid(g) for b, g in bands.items()},
                 )
             )
         p = poses[i]

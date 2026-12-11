@@ -76,6 +76,7 @@ from ..slam_builtin.lost_filter import (
     ParticleParams,
     distance_field,
 )
+from ..slam_builtin.process_host import RemoteEngine
 from ..viam_frames import (
     apply_framesystem_to_slam_cfg,
     fetch_frame_system_config,
@@ -332,7 +333,12 @@ class SlamService(SLAM):
             if self._lidars_need_framesystem(attrs) and get_parent_robot() is not None:
                 # Hold scans until FS mounts land — identity mounts poison maps.
                 sensors._mounts_ready = False  # noqa: SLF001
-        self._engine = BuiltinSlamEngine(
+        # The engine runs in its own process (``process_host``), so its work
+        # never holds this process's interpreter lock against navigation and
+        # the Viam API. The simulator's world lives here, so in sim the
+        # engine does too.
+        engine_cls = BuiltinSlamEngine if cfg.uses_sim() else RemoteEngine
+        self._engine = engine_cls(
             cfg,
             sensors,
             self._map_store,

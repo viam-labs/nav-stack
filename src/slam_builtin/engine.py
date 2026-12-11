@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
@@ -41,11 +41,14 @@ from . import (
 from . import calibration as sensor_cal
 from . import occupancy as occ
 from . import pose_graph as pg
-from .io_sensors import BuiltinSensors
 from .lidar_odom import LidarOdometry
 from .tick_timing import TickTiming
 from .tick_timing import describe as describe_turn
 from .types import LogOddsGrid
+
+if TYPE_CHECKING:
+    # A type only: importing it would load the Viam SDK into SLAM's own process.
+    from .io_sensors import BuiltinSensors
 
 # A scan is drawn only when it lands on walls already in the map.
 _MAP_INSERT_MIN_SCORE = 0.5
@@ -293,6 +296,9 @@ class BuiltinSlamEngine:
         self._tick_timing = TickTiming()
         # When the update loop last finished a turn (``pose_now_age_s``).
         self._turn_done_at: Optional[float] = None
+        # When the odometry reading the pose was last moved to was taken
+        # (``pose_anchor``), as the sensors report it.
+        self._pose_odom_at: Optional[float] = None
         self._watch_thread: Optional[threading.Thread] = None
         # Where the last map rebuild stood partway through (see
         # ``_RENDER_CHECKPOINT_LAG``), and the box clears it had applied.
@@ -3268,6 +3274,28 @@ class BuiltinSlamEngine:
         with self._lock:
             return self._last_odom_twist
 
+    def _odom_taken_at(self) -> Optional[float]:
+        """When the reading ``get_odom`` just returned was taken, if the sensors say."""
+        fn = getattr(self._sensors, "odom_taken_at", None)
+        if not callable(fn):
+            return None
+        try:
+            at = fn()
+        except Exception:  # noqa: BLE001
+            return None
+        return None if at is None else float(at)
+
+    def pose_anchor(self) -> tuple[conv.Pose2D, Optional[float], Optional[float], int]:
+        """``(pose, odom_at, turn_done_at, generation)``, read together.
+
+        ``odom_at`` is when the odometry reading the pose was last moved to was
+        taken (as the sensors report it, ``None`` before the first): the pose
+        is where the robot was then. Odometry read after it, added to the pose,
+        gives where the robot is now.
+        """
+        with self._lock:
+            return self._pose, self._pose_odom_at, self._turn_done_at, self._generation
+
     def odometry_chain(self) -> conv.Pose2D:
         """Odometry alone, composed since the engine started (no scan corrections)."""
         with self._lock:
@@ -3586,6 +3614,7 @@ class BuiltinSlamEngine:
         self._add_step("scan_read", perf_counter() - began)
         began = perf_counter()
         odom = self._sensors.get_odom()
+        odom_at = self._odom_taken_at() if odom is not None else None
         self._add_step("odom_read", perf_counter() - began)
         now = time.monotonic()
         age_fn = getattr(self._sensors, "scan_age_s", None)
@@ -3616,7 +3645,7 @@ class BuiltinSlamEngine:
             # seed lands — do not odom-integrate from an assumed start point.
             # The odometry chain still follows, for the lost filter.
             with self._lock:
-                self._follow_odom_unseeded(odom, now)
+                self._follow_odom_unseeded(odom, now if odom_at is None else odom_at)
             if scan is None:
                 return
             if now - self._last_seed_attempt_at < 2.0:
@@ -3629,9 +3658,19 @@ class BuiltinSlamEngine:
             self._ticks += 1
             prev_pose, prev_at = self._last_tick_pose, self._last_tick_at
             before = self._pose
-            predicted = self._correct_odometry(before, self._predict(odom, now), now)
+            # The gap between two readings is measured by when they were
+            # taken, when the sensors say: a reading that reaches this turn a
+            # little early or late (from SLAM's own process, up to a feed
+            # period) otherwise makes an honest turn look like more than the
+            # body can do in one turn's time, and the step is thrown away.
+            odom_time = now if odom_at is None else odom_at
+            predicted = self._correct_odometry(
+                before, self._predict(odom, odom_time), now
+            )
             predicted = self._fk_predict(before, predicted)
             self._pose = predicted
+            if odom_at is not None:
+                self._pose_odom_at = odom_at
             if self._paint_miss_since is not None:
                 self._paint_miss_travel_m += math.hypot(
                     predicted.x - before.x, predicted.y - before.y

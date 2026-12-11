@@ -219,3 +219,31 @@ def test_a_new_map_does_not_start_from_the_old_maps_checkpoint(tmp_path, monkeyp
     with engine._lock:  # noqa: SLF001
         engine._reset_graph_locked()  # noqa: SLF001
     assert engine._render_ckpt is None  # noqa: SLF001
+
+
+def test_a_packed_grid_unpacks_to_the_same_cells():
+    # The checkpoint keeps its grids packed: they are read once, by the next
+    # render that starts from it, and as arrays the eight height layers of a
+    # 3D-lidar map were 40% of the map's memory.
+    import numpy as np
+
+    from src.slam_builtin import occupancy as occ
+    from src.slam_builtin.types import LogOddsGrid
+
+    rng = np.random.default_rng(3)
+    cells = np.zeros((300, 420), dtype=np.float32)
+    seen = rng.random(cells.shape) < 0.2
+    cells[seen] = rng.choice(
+        np.array([-4.0, -2.125, -0.4, 0.45, 0.5, 0.85, 4.0], dtype=np.float32),
+        size=int(seen.sum()),
+    )
+    grid = LogOddsGrid(log_odds=cells, resolution=0.05, origin_x=-3.5, origin_y=2.25)
+    packed = occ.pack_grid(grid)
+    assert len(packed.data) < cells.nbytes / 4
+    back = occ.unpack_grid(packed)
+    assert back.log_odds.dtype == np.float32
+    assert np.array_equal(back.log_odds, cells)
+    assert (back.resolution, back.origin_x, back.origin_y) == (0.05, -3.5, 2.25)
+    # A fresh, writable copy: painting on it leaves the packed grid as it was.
+    back.log_odds[0, 0] = 1.0
+    assert occ.unpack_grid(packed).log_odds[0, 0] == cells[0, 0]
