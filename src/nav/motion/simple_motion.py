@@ -382,6 +382,19 @@ def apply_velocity_floor(cmd: DriveCommand, cfg: SimpleMotionConfig) -> DriveCom
     """
     if cmd.done:
         return cmd
+    if cmd.vy != 0.0:
+        # A slide (a base that moves sideways): the floor is on the speed of
+        # the whole motion, so a diagonal keeps its direction instead of its
+        # small forward part being raised alone, and a turn alongside it is
+        # not floored as if the base stood still.
+        speed = math.hypot(cmd.vx, cmd.vy)
+        scale = cfg.min_linear_mps / speed if speed < cfg.min_linear_mps else 1.0
+        return DriveCommand(
+            cmd.vx * scale,
+            cmd.vy * scale,
+            _apply_min_speed(cmd.vtheta, 0.0, cfg.max_angular_rad_s),
+            False,
+        )
     ang_floor = cfg.min_angular_rad_s if cmd.vx == 0.0 else 0.0
     return DriveCommand(
         _apply_min_speed(cmd.vx, cfg.min_linear_mps, cfg.max_linear_mps),

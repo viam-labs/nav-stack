@@ -13,6 +13,10 @@ actual obstacles — live lidar returns plus lethal cells of the local costmap
 
 It never reverses: backing up is a supervisor recovery, not a reflex.
 
+A base that moves sideways (``crab`` / ``omni``) has its slides checked the
+same way: the rectangle is swept along the sideways or diagonal line, speed
+is regulated by the free distance along it, and a slide with no room stops.
+
 Obstacles are checked as points against the padded rectangle, so a 0.85 m
 doorway is passable for a 0.59 m wide robot as long as the body actually
 clears the jambs — no circular approximation of a rectangle.
@@ -87,6 +91,10 @@ class GuardConfig:
     # Defaults come from ``base_envelope`` so every layer agrees.
     base_spin_vx_floor: float = 0.125  # CRAWL_FLOOR_MPS
     base_spin_w_cap: float = 0.25  # SPIN_W_CAP_RAD_S
+    # The base can slide sideways (``crab`` / ``omni``): the maneuver search
+    # may use slides, at up to ``max_vel_y``.
+    sideways: bool = False
+    max_vel_y: float = 0.0
 
 
 @dataclass
@@ -96,6 +104,7 @@ class GuardResult:
     state: str  # clear | slow | steer | rotate | blocked | maneuver
     free_m: float
     rotation_blocked: bool
+    vy: float = 0.0
 
 
 def open_corridor_yaw(
@@ -246,6 +255,34 @@ def _arc_poses(
         ths = th0 + kappa * s
         xs = pose.x + (np.sin(ths) - math.sin(th0)) / kappa
         ys = pose.y - (np.cos(ths) - math.cos(th0)) / kappa
+    return np.stack([xs, ys, ths], axis=1)
+
+
+def _twist_poses(
+    pose: Pose2D, vx: float, vy: float, w: float, dist_m: float, step_m: float
+) -> np.ndarray:
+    """Poses along a constant body twist, every ``step_m`` of travel.
+
+    The general form of ``_arc_poses`` for a base that also moves sideways:
+    ``(vx, vy)`` is the velocity in the body frame (+x forward, +y left) and
+    ``w`` the turn rate, for ``dist_m`` of travel.
+    """
+    speed = math.hypot(vx, vy)
+    n = max(1, int(math.ceil(dist_m / step_m)))
+    if speed < 1e-9:
+        return np.repeat(np.array([[pose.x, pose.y, pose.theta]]), n, axis=0)
+    t = np.arange(1, n + 1) * (dist_m / n) / speed
+    th0 = pose.theta
+    if abs(w) < 1e-9:
+        c, s = math.cos(th0), math.sin(th0)
+        xs = pose.x + (vx * c - vy * s) * t
+        ys = pose.y + (vx * s + vy * c) * t
+        ths = np.full_like(t, th0)
+    else:
+        ths = th0 + w * t
+        ds, dc = np.sin(ths) - math.sin(th0), np.cos(ths) - math.cos(th0)
+        xs = pose.x + (vx * ds + vy * dc) / w
+        ys = pose.y + (-vx * dc + vy * ds) / w
     return np.stack([xs, ys, ths], axis=1)
 
 
@@ -489,10 +526,20 @@ class FootprintGuard:
         return int(idx[0]) if idx.size else len(poses)
 
     def free_distance(
-        self, pose: Pose2D, v: float, w: float, pts: np.ndarray, horizon_m: float
+        self,
+        pose: Pose2D,
+        v: float,
+        w: float,
+        pts: np.ndarray,
+        horizon_m: float,
+        vy: float = 0.0,
     ) -> float:
+        """Free travel along the twist ``(v, vy, w)`` before the body hits something."""
         far, near, floor = self._split(pose, pts)
-        poses = _arc_poses(pose, v, w, horizon_m, self.cfg.step_m)
+        if abs(vy) > 1e-9:
+            poses = _twist_poses(pose, v, vy, w, horizon_m, self.cfg.step_m)
+        else:
+            poses = _arc_poses(pose, v, w, horizon_m, self.cfg.step_m)
         k = self._first_hit(poses, far, near, floor)
         if k >= len(poses):
             return math.inf
@@ -590,8 +637,13 @@ class FootprintGuard:
         allow_steer: bool = True,
         plan: bool = False,
         maneuver_ok: bool = True,
+        vy: float = 0.0,
     ) -> GuardResult:
         """Shape one command so the rectangle does not hit anything.
+
+        ``vy`` is the sideways speed of a base that slides (+ left). A slide
+        is regulated along its own line and never steered: with no room it
+        stops, and the caller decides what to do instead.
 
         ``plan`` marks the follower's own call for this tick. Only that call
         may run a multi-point maneuver when a turn is blocked; the final
@@ -608,6 +660,11 @@ class FootprintGuard:
         horizon = cfg.horizon_m
         if max_dist_m is not None:
             horizon = max(0.1, min(horizon, float(max_dist_m) + cfg.stop_gap_m + 0.05))
+        if abs(vy) >= 1e-3:
+            if plan:
+                # The follower slides on: any maneuver has done its job.
+                self.maneuver.cancel()
+            return self._guard_slide(pose, vx, vy, vtheta, pts, horizon)
         if abs(vx) < 1e-3:
             if abs(vtheta) < 1e-3:
                 if plan:
@@ -620,7 +677,9 @@ class FootprintGuard:
                 # or translating to make the room this turn needs.
                 move = self.maneuver.step(self, pose, pts)
                 if move is not None:
-                    return GuardResult(move[0], move[1], "maneuver", math.inf, False)
+                    return GuardResult(
+                        move[0], move[2], "maneuver", math.inf, False, vy=move[1]
+                    )
             if plan and maneuver_ok and self.maneuver.holding:
                 # A plan was just abandoned. Stand still for a moment, then
                 # plan again from where the robot now is.
@@ -639,7 +698,7 @@ class FootprintGuard:
                     move = self.maneuver.start(self, pose, pts, target)
                     if move is not None:
                         return GuardResult(
-                            move[0], move[1], "maneuver", math.inf, False
+                            move[0], move[2], "maneuver", math.inf, False, vy=move[1]
                         )
                 # No maneuver within reach: creep along a free forward arc
                 # in case the room to turn is further on.
@@ -694,6 +753,31 @@ class FootprintGuard:
                     if self.free_rotation(pose, sg, pts) >= cfg.rot_horizon_rad * 0.5:
                         return GuardResult(0.0, sg * 0.4, "rotate", free, False)
         return GuardResult(0.0, 0.0, "blocked", free, True)
+
+    def _guard_slide(
+        self,
+        pose: Pose2D,
+        vx: float,
+        vy: float,
+        vtheta: float,
+        pts: np.ndarray,
+        horizon: float,
+    ) -> GuardResult:
+        """Regulate a sideways or diagonal command by the free travel along it."""
+        cfg = self.cfg
+        speed = math.hypot(vx, vy)
+        free = self.free_distance(pose, vx, vtheta, pts, horizon, vy=vy)
+        v_ok = self._regulate(speed, free)
+        if v_ok >= min(speed, BASE_LIN_EPS_MPS) and free >= min(
+            cfg.stop_gap_m + 0.02, horizon
+        ):
+            scale = v_ok / speed
+            if twist_reaches_base(vx * scale, vtheta * scale, vy * scale):
+                state = "clear" if scale >= 0.999 else "slow"
+                return GuardResult(
+                    vx * scale, vtheta * scale, state, free, False, vy=vy * scale
+                )
+        return GuardResult(0.0, 0.0, "blocked", free, False)
 
     def best_forward_arc(
         self,

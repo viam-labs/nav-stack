@@ -181,6 +181,8 @@ class NavSupervisor:
                     length_m=2.0 * nose_offset,
                     width_m=2.0 * float(body_radius_m),
                     padding_m=min(max(clearance, 0.04), 0.15),
+                    sideways=cfg.moves_sideways(),
+                    max_vel_y=float(cfg.max_vel_y) if cfg.moves_sideways() else 0.0,
                 ),
                 body=getattr(world, "robot_body", None),
             )
@@ -292,6 +294,9 @@ class NavSupervisor:
             max_linear_accel_mps2=b.max_linear_accel_mps2,
             max_linear_decel_mps2=b.max_linear_decel_mps2,
             max_angular_accel_rad_s2=b.max_angular_accel_rad_s2,
+            kinematics=cfg.kinematics,
+            max_vel_y=float(cfg.max_vel_y) if cfg.moves_sideways() else 0.0,
+            slide_max_m=float(cfg.slide_max_m),
             motion=SimpleMotionConfig(
                 poll_interval_s=cfg.control_period_s(),
                 xy_tolerance_m=b.xy_goal_tolerance,

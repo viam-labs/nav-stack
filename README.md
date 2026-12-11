@@ -238,6 +238,7 @@ were at the table's height.
 | `slam_params` | SLAM | Advanced map/scan tuning keys (merged into engine defaults) |
 | `max_linear_velocity` | Nav | Forward/backward speed cap in m/s (default `0.6`). This is along the base's forward axis whatever its frame convention — Viam `linear.y` on a standard Y-forward base. Every navigation command, including backups and the simple `go_to_*` commands, is clamped to it. Legacy name `max_vel_x` is still accepted; `max_linear_velocity` wins if both are set |
 | `robot_radius`, `max_vel_theta`, … | Nav | Top-level footprint / velocity limits. Without a rectangular footprint, `robot_radius` sizes the collision guard's body (a `2 × robot_radius` square), and the live "path blocked" check samples a 0.10 m band around the route |
+| `kinematics`, `max_vel_y`, `slide_max_m` | Nav | How the base moves: `differential` (default), `crab` or `omni`, with the sideways speed cap and how far from the goal a sideways base slides instead of turning. See [Bases that move sideways](#bases-that-move-sideways) |
 | `clearance_m` | Nav | **Hard buffer past the body, on each side** (default `0.2` m). Same inscribed radius for the global planner costmap and the local costmap: half-width (or `robot_radius`) + `clearance_m`. Soft inflation, if any, starts outside this. Set `0` for a body-only hard disk |
 | `inflation_margin_m` | Nav | Optional soft-cost band **past the hard clearance** (additive). E.g. a 0.295 m half-width with `clearance_m: 0.2` and `inflation_margin_m: 0.05` is hard out to 0.495 m and soft out to 0.545 m |
 | `local_inflation_margin_m` | Nav | Extra soft band past the hard clearance for **live scan hits** in the rolling local costmap (additive). Unset means live hits are hard-clearance only |
@@ -313,7 +314,7 @@ For a **bare IMU** movement sensor (Wit, etc. with accel + gyro, no wheel pose),
 
 For **Viam wheeled bases** (`rdk:builtin:wheeled`) and **MiR250** (`viam-labs:mir-base`), keep the default `"base_velocity_convention": "viam"` so forward builtin nav commands map to Viam `linear.y` (Viam wheeled / MiR expect forward on Y, not X). Use `"x_forward"` only for bases that drive on `linear.x`. Legacy `"mir"` is accepted and normalized to `"viam"`. Odometry from `viam-labs:mir-base:movement` is already X-forward and does not need swapping. Nav-stack stops builtin nav motion with `set_velocity(0)` (not `Base.stop()`), so MiR Manualcontrol and `go_to_location` keep working after a navigation cancel or goal completion.
 
-The MiR250 is **differential drive** — use `"kinematics": "differential"` (the default). Configuring `omni` makes builtin nav command lateral velocities the robot cannot execute. Tune lookahead / tolerances under the `builtin` attribute block.
+The MiR250 is **differential drive** — use `"kinematics": "differential"` (the default). Configuring `crab` or `omni` makes builtin nav command sideways velocities the robot cannot execute. Tune lookahead / tolerances under the `builtin` attribute block.
 
 For **MiR** movement sensors (`viam-labs:mir-base:movement`), the bridge reads a single `get_readings()` per odom tick. It uses **`odom_position_x_m` / `odom_position_y_m` / `odom_yaw_deg`** when present (true `/odom` frame from mir-base ≥ the odom-fields update). Map-frame `position_x_m`/`position_y_m` and fused `yaw_deg` are **not** used for `/odom` — builtin SLAM needs a smooth odom frame. Until mir-base exposes the odom fields, orientation falls back to velocity integration; upgrade mir-base or patch it to publish `odom_*` keys from the parsed `/odom` message. Raise mir-base's bridge timeout (≥5 s, on the `viam-labs:mir-base` component, not this module) and `scan_rate_hz` / `odom_rate_hz` (e.g. `15`–`20`) if updates lag.
 
@@ -384,7 +385,33 @@ path ahead bears more than `builtin.rotate_in_place_rad` off the heading
 lower both, for example to 0.26 and 0.09, and it turns, drives straight and
 turns again.
 
-Set `"kinematics": "omni"` and a non-zero `max_vel_y` for omnidirectional bases.
+#### Bases that move sideways
+
+`kinematics` says which velocity commands the base accepts, not what its
+wheels are:
+
+| `kinematics` | Commands nav sends | Examples |
+|---|---|---|
+| `differential` (default) | forward/back and turn | skid-steer, two-wheel drive, MiR |
+| `crab` | that, or forward/back and sideways, but never sideways while turning | four-wheel steering with Ackermann and crab modes, such as an AgiBot G2 |
+| `omni` | any mix of forward, sideways and turn | mecanum, omni wheels, swerve |
+
+A `crab` or `omni` base uses sideways motion in two places:
+
+- **The end of a path.** Over the last `slide_max_m` (default 1.0 m; 0 turns
+  it off) it slides toward the goal, holding its heading, and turns to the
+  goal heading once there. A goal beside or just behind the robot is reached
+  without turning twice. An `omni` base turns toward the goal heading as it
+  slides. If the slide has no room, that stretch is driven like a
+  `differential` base.
+- **Tight spots.** When a turn does not fit where the robot stands, the
+  maneuver search can also slide left or right, such as stepping off a wall
+  to make room to turn.
+
+`max_vel_y` caps sideways speed (m/s; default half of `max_linear_velocity`).
+The collision guard checks every slide against the full footprint, including
+arms and other parts that reach past the base. Nav sends sideways velocity as
+Viam `linear.x`, positive to the robot's right.
 
 ### Navigation with an external SLAM service
 
@@ -1136,7 +1163,8 @@ the current results.
 ## Scope / notes
 
 - 2D ground-robot navigation. One base per service.
-- Differential and omnidirectional kinematics supported; Ackermann is out of scope.
+- Differential, crab (four-wheel steering) and omnidirectional kinematics
+  supported; car-like Ackermann-only bases are out of scope.
 - Multi-lidar merging for SLAM assumes roughly coplanar lidars with accurate mount
   transforms; all lidars still contribute to builtin obstacle avoidance
   regardless. Set ``"obstacles_only": true`` on a lidar (e.g. a short-range depth

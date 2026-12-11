@@ -25,9 +25,9 @@ CRAWL_FLOOR_MPS = 0.125
 BLOCKED_NOSE_TURN_RAD_S = 0.4
 
 
-def twist_reaches_base(vx: float, vtheta: float) -> bool:
-    """False when the base driver will drop both axes."""
-    return abs(vx) >= LIN_EPS_MPS or abs(vtheta) >= ANG_EPS_RAD_S
+def twist_reaches_base(vx: float, vtheta: float, vy: float = 0.0) -> bool:
+    """False when the base driver will drop the whole twist."""
+    return math.hypot(vx, vy) >= LIN_EPS_MPS or abs(vtheta) >= ANG_EPS_RAD_S
 
 
 def sanitize_base_cmd(
@@ -35,18 +35,44 @@ def sanitize_base_cmd(
 ) -> Tuple[float, float, float]:
     """Snap sub-deadband speeds to zero so wheeled bases do not reject RPM.
 
+    Forward and sideways speed are one velocity: under the deadband together
+    they are dropped together, and above it both are kept, so a diagonal
+    slide is not cut down to a sideways one.
+
     Diff-drive with tiny ``vx`` + large ``vtheta`` also drives one wheel
     through ~0 RPM — prefer pure spin in that case.
     """
-    if abs(vx) < LIN_EPS_MPS:
-        vx = 0.0
-    if abs(vy) < LIN_EPS_MPS:
-        vy = 0.0
+    if math.hypot(vx, vy) < LIN_EPS_MPS:
+        vx = vy = 0.0
     if abs(vtheta) < ANG_EPS_RAD_S:
         vtheta = 0.0
-    if vx != 0.0 and abs(vx) < SPIN_VX_FLOOR_MPS and abs(vtheta) > SPIN_W_CAP_RAD_S:
+    if (
+        vy == 0.0
+        and vx != 0.0
+        and abs(vx) < SPIN_VX_FLOOR_MPS
+        and abs(vtheta) > SPIN_W_CAP_RAD_S
+    ):
         vx = 0.0
     return vx, vy, vtheta
+
+
+def fit_kinematics(cmd: DriveCommand, kinematics: str) -> DriveCommand:
+    """The command as the base can drive it (``config.KINEMATICS``).
+
+    A ``differential`` base never moves sideways. A ``crab`` base cannot turn
+    while it slides: a sideways command stops the turn (stopping is always
+    safe; the turn's own ramp-down would otherwise overlap the slide's
+    ramp-up for a few ticks). An ``omni`` base takes any mix.
+    """
+    if cmd.done or cmd.vy == 0.0:
+        return cmd
+    if kinematics == "omni":
+        return cmd
+    if kinematics == "crab":
+        if cmd.vtheta == 0.0:
+            return cmd
+        return DriveCommand(cmd.vx, cmd.vy, 0.0, cmd.done)
+    return DriveCommand(cmd.vx, 0.0, cmd.vtheta, cmd.done)
 
 
 def keep_arc_inside_envelope(
@@ -84,7 +110,7 @@ def lift_sub_deadband(
             0.0, 0.0, math.copysign(BLOCKED_NOSE_TURN_RAD_S, cmd.vtheta), False
         )
 
-    if cmd.done or twist_reaches_base(cmd.vx, cmd.vtheta):
+    if cmd.done or twist_reaches_base(cmd.vx, cmd.vtheta, cmd.vy):
         return cmd
     if abs(cmd.vx) < 1e-6 and abs(cmd.vtheta) < 1e-6:
         return cmd

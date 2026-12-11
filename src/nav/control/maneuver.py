@@ -5,7 +5,10 @@ place: the tail swings into whatever is next to it. A person would turn the
 other way a little, back up, and then turn. This module finds such a sequence
 by searching over short moves (forward, back, turn left, turn right), each
 checked against the live obstacle points with the footprint guard's own
-collision rules, until the body faces the route with room to drive.
+collision rules, until the body faces the route with room to drive. A base
+that moves sideways (``crab`` / ``omni``) can also slide left and right: a
+step sideways away from a table leg often makes room to turn where backing
+up would take several moves.
 
 The search replaces single-purpose rules ("back out when the route is
 behind", "keep the direction you started in"): those each fixed one layout
@@ -33,6 +36,9 @@ if TYPE_CHECKING:
 LOGGER = getLogger(__name__)
 
 FORWARD, BACK, LEFT, RIGHT = "F", "B", "L", "R"
+# Slides, for a base that moves sideways: the heading stays as it is.
+SLIDE_LEFT, SLIDE_RIGHT = "SL", "SR"
+_TRANSLATIONS = (FORWARD, BACK, SLIDE_LEFT, SLIDE_RIGHT)
 
 STEP_M = 0.05
 STEP_RAD = math.radians(5.0)
@@ -60,10 +66,24 @@ _SEG_DONE_RAD = math.radians(2.5)
 # Search costs, in steps. Reversing costs a little more than driving forward,
 # and changing what the robot is doing costs more than continuing, so plans
 # are a few long moves rather than many short ones.
-_COST = {FORWARD: 1.0, BACK: 1.3, LEFT: 1.0, RIGHT: 1.0}
+_COST = {
+    FORWARD: 1.0,
+    BACK: 1.3,
+    LEFT: 1.0,
+    RIGHT: 1.0,
+    SLIDE_LEFT: 1.0,
+    SLIDE_RIGHT: 1.0,
+}
 _SWITCH_COST = 4.0
 _REVERSAL_COST = 8.0
-_OPPOSITE = {FORWARD: BACK, BACK: FORWARD, LEFT: RIGHT, RIGHT: LEFT}
+_OPPOSITE = {
+    FORWARD: BACK,
+    BACK: FORWARD,
+    LEFT: RIGHT,
+    RIGHT: LEFT,
+    SLIDE_LEFT: SLIDE_RIGHT,
+    SLIDE_RIGHT: SLIDE_LEFT,
+}
 _HEURISTIC_WEIGHT = 1.0
 
 # NumPy lets other threads run while it works on more than 500 elements, and
@@ -77,8 +97,17 @@ _NUMPY_KEEPS_LOCK = 500
 
 @dataclass(frozen=True)
 class Segment:
-    kind: str  # F | B | L | R
+    kind: str  # F | B | L | R | SL | SR
     amount: float  # meters or radians
+
+
+def _slide_speed(guard: "FootprintGuard") -> float:
+    """Speed for a slide segment, or 0 when the base does not slide."""
+    cfg = guard.cfg
+    if not cfg.sideways:
+        return 0.0
+    v = min(SPEED_MPS, float(cfg.max_vel_y))
+    return v if v >= MIN_SPEED_MPS else 0.0
 
 
 def _margins(guard: "FootprintGuard") -> Tuple[float, float]:
@@ -105,15 +134,17 @@ def _within(pts: np.ndarray, x: float, y: float, r: float) -> np.ndarray:
 
 def _moves_free(
     guard: "FootprintGuard", x: float, y: float, th: float, pts: np.ndarray
-) -> Tuple[bool, bool, bool, bool]:
-    """Whether one step forward / back / left / right is allowed from a pose.
+) -> Tuple[bool, bool, bool, bool, bool, bool]:
+    """Whether one step forward / back / turn left / turn right / slide left /
+    slide right is allowed from a pose. Slides are False for a base that does
+    not slide.
 
     Only points the body could reach in one step can block it. Those are
     checked a few dozen at a time, so no array goes over
     ``_NUMPY_KEEPS_LOCK``. Each point is judged on its own, so the answer is
     the same as checking all the points together.
     """
-    from .footprint_guard import _arc_poses, _rot_poses
+    from .footprint_guard import _arc_poses, _rot_poses, _twist_poses
 
     cfg = guard.cfg
     pose = Pose2D(x, y, th)
@@ -122,7 +153,12 @@ def _moves_free(
     back = _arc_poses(pose, -1.0, 0.0, STEP_M + t_margin, cfg.step_m)
     left = _rot_poses(pose, 1.0, STEP_RAD + r_margin, cfg.rot_step_rad)
     right = _rot_poses(pose, -1.0, STEP_RAD + r_margin, cfg.rot_step_rad)
-    lin_poses = np.concatenate([fwd, back])
+    slides = _slide_speed(guard) > 0.0
+    lin = [fwd, back]
+    if slides:
+        lin.append(_twist_poses(pose, 0.0, 1.0, 0.0, STEP_M + t_margin, cfg.step_m))
+        lin.append(_twist_poses(pose, 0.0, -1.0, 0.0, STEP_M + t_margin, cfg.step_m))
+    lin_poses = np.concatenate(lin)
     rot_poses = np.concatenate([left, right])
     p_rot = min(cfg.rot_padding_m, cfg.padding_m)
     other_rot_padding = abs(p_rot - cfg.padding_m) > 1e-9
@@ -134,23 +170,27 @@ def _moves_free(
     pts = _within(pts, x, y, reach + 1e-6)
     nf, nl = len(fwd), len(left)
     ok_f = ok_b = ok_l = ok_r = True
+    ok_sl = ok_sr = slides
     group = max(1, _NUMPY_KEEPS_LOCK // max(len(lin_poses), len(rot_poses)))
     for i in range(0, len(pts), group):
         part = pts[i : i + group]
         far, near, floor = guard._split(pose, part)  # noqa: SLF001
-        if ok_f or ok_b:
-            lin = guard._hits(lin_poses, far, near, floor)  # noqa: SLF001
-            ok_f = ok_f and not lin[:nf].any()
-            ok_b = ok_b and not lin[nf:].any()
+        if ok_f or ok_b or ok_sl or ok_sr:
+            hit = guard._hits(lin_poses, far, near, floor)  # noqa: SLF001
+            ok_f = ok_f and not hit[:nf].any()
+            ok_b = ok_b and not hit[nf : 2 * nf].any()
+            if slides:
+                ok_sl = ok_sl and not hit[2 * nf : 3 * nf].any()
+                ok_sr = ok_sr and not hit[3 * nf :].any()
         if ok_l or ok_r:
             if other_rot_padding:
                 far, near, floor = guard._split(pose, part, p_rot)  # noqa: SLF001
             rot = guard._hits(rot_poses, far, near, floor, p_rot)  # noqa: SLF001
             ok_l = ok_l and not rot[:nl].any()
             ok_r = ok_r and not rot[nl:].any()
-        if not (ok_f or ok_b or ok_l or ok_r):
+        if not (ok_f or ok_b or ok_l or ok_r or ok_sl or ok_sr):
             break
-    return ok_f, ok_b, ok_l, ok_r
+    return ok_f, ok_b, ok_l, ok_r, ok_sl, ok_sr
 
 
 def plan_maneuver(
@@ -180,7 +220,8 @@ def plan_maneuver(
 class ManeuverSearch:
     """``plan_maneuver``'s search, which can stop and carry on later.
 
-    A* over short moves (forward, back, turn left, turn right) from ``pose``.
+    A* over short moves (forward, back, turn left, turn right, and slides for
+    a base that moves sideways) from ``pose``.
     ``run`` searches for as long as it is given and picks up where it left
     off on the next call, so a control tick never waits on a whole search.
     """
@@ -258,7 +299,9 @@ class ManeuverSearch:
                 th = pose.theta + k * STEP_RAD
                 self.expansions += 1
                 expanded = True
-                ok_f, ok_b, ok_l, ok_r = _moves_free(self.guard, x, y, th, self._pts)
+                ok_f, ok_b, ok_l, ok_r, ok_sl, ok_sr = _moves_free(
+                    self.guard, x, y, th, self._pts
+                )
                 if (
                     node != self._start
                     and ok_f
@@ -273,6 +316,9 @@ class ManeuverSearch:
                     (BACK, ok_b, (x - STEP_M * c, y - STEP_M * s, k)),
                     (LEFT, ok_l, (x, y, k + 1)),
                     (RIGHT, ok_r, (x, y, k - 1)),
+                    # Body left is (-sin, cos) in the world.
+                    (SLIDE_LEFT, ok_sl, (x - STEP_M * s, y + STEP_M * c, k)),
+                    (SLIDE_RIGHT, ok_sr, (x + STEP_M * s, y - STEP_M * c, k)),
                 )
                 for kind, ok, child in children:
                     if not ok:
@@ -312,7 +358,7 @@ def _segments(parent: dict, goal_key) -> List[Segment]:
     kinds.reverse()
     out: List[Segment] = []
     for kind in kinds:
-        amount = STEP_M if kind in (FORWARD, BACK) else STEP_RAD
+        amount = STEP_M if kind in _TRANSLATIONS else STEP_RAD
         if out and out[-1].kind == kind:
             out[-1] = Segment(kind, out[-1].amount + amount)
         else:
@@ -321,11 +367,18 @@ def _segments(parent: dict, goal_key) -> List[Segment]:
 
 
 def describe(plan: List[Segment]) -> str:
-    """Short text for logs: ``back 15 cm, right 70 deg``."""
-    names = {FORWARD: "forward", BACK: "back", LEFT: "left", RIGHT: "right"}
+    """Short text for logs: ``back 15 cm, right 70 deg, slide left 10 cm``."""
+    names = {
+        FORWARD: "forward",
+        BACK: "back",
+        LEFT: "left",
+        RIGHT: "right",
+        SLIDE_LEFT: "slide left",
+        SLIDE_RIGHT: "slide right",
+    }
     return ", ".join(
         f"{names[s.kind]} {s.amount * 100:.0f} cm"
-        if s.kind in (FORWARD, BACK)
+        if s.kind in _TRANSLATIONS
         else f"{names[s.kind]} {math.degrees(s.amount):.0f} deg"
         for s in plan
     )
@@ -334,7 +387,7 @@ def describe(plan: List[Segment]) -> str:
 class ManeuverRunner:
     """Executes a planned maneuver one control tick at a time.
 
-    ``step`` returns ``(vx, vtheta)`` while the plan is running and ``None``
+    ``step`` returns ``(vx, vy, vtheta)`` while the plan is running and ``None``
     once it has finished or can no longer be followed. Every command is
     re-checked against the live obstacle points, with the limits the guard's
     own veto applies, so a plan made on an older scan cannot drive into
@@ -420,7 +473,7 @@ class ManeuverRunner:
         pose: Pose2D,
         pts: np.ndarray,
         target: Optional[Pose2D],
-    ) -> Optional[Tuple[float, float]]:
+    ) -> Optional[Tuple[float, float, float]]:
         """Plan from ``pose`` and return the first command, or None.
 
         A search that does not finish within ``SEARCH_TICK_S`` carries on at
@@ -436,7 +489,7 @@ class ManeuverRunner:
         if not search.run(self.SEARCH_TICK_S):
             if time.monotonic() - self._search_started < self.SEARCH_MAX_S:
                 self._search = search
-                return 0.0, 0.0
+                return 0.0, 0.0, 0.0
             LOGGER.info(
                 "maneuver: no plan after %.1f s of searching (%d positions); "
                 "trying again shortly",
@@ -475,12 +528,12 @@ class ManeuverRunner:
 
     def step(
         self, guard: "FootprintGuard", pose: Pose2D, pts: np.ndarray
-    ) -> Optional[Tuple[float, float]]:
+    ) -> Optional[Tuple[float, float, float]]:
         cfg = guard.cfg
         while self.active:
             if self._settle > 0:
                 self._settle -= 1
-                return 0.0, 0.0
+                return 0.0, 0.0, 0.0
             seg = self._plan[self._i]
             if self._seg_start is None:
                 self._seg_start = pose
@@ -516,7 +569,37 @@ class ManeuverRunner:
                         continue
                     self._abort()
                     return None
-                return sign * v, 0.0
+                return sign * v, 0.0, 0.0
+            if seg.kind in (SLIDE_LEFT, SLIDE_RIGHT):
+                sign = 1.0 if seg.kind == SLIDE_LEFT else -1.0
+                # Along the body's left axis at the start, (-sin, cos).
+                travelled = sign * (
+                    -(pose.x - s0.x) * math.sin(s0.theta)
+                    + (pose.y - s0.y) * math.cos(s0.theta)
+                )
+                remaining = seg.amount - travelled
+                if remaining <= _SEG_DONE_M:
+                    self._next_segment()
+                    continue
+                speed = _slide_speed(guard)
+                free = guard.free_distance(
+                    pose,
+                    0.0,
+                    0.0,
+                    pts,
+                    min(cfg.horizon_m, remaining + 0.3),
+                    vy=sign * max(speed, MIN_SPEED_MPS),
+                )
+                v = min(speed, max(MIN_SPEED_MPS, remaining * 1.5))
+                if math.isfinite(free):
+                    v = min(v, 0.9 * (free - cfg.stop_gap_m) / cfg.time_to_collision_s)
+                if speed <= 0.0 or v < LIN_EPS_MPS:
+                    if remaining <= STEP_M:
+                        self._next_segment()
+                        continue
+                    self._abort()
+                    return None
+                return 0.0, sign * v, 0.0
             sign = 1.0 if seg.kind == LEFT else -1.0
             # Summed tick by tick: a turn the long way round is over 180 deg.
             self._turned += sign * conv.normalize_angle(pose.theta - self._last_theta)
@@ -537,7 +620,7 @@ class ManeuverRunner:
                     continue
                 self._abort()
                 return None
-            return 0.0, sign * w
+            return 0.0, 0.0, sign * w
         self.cancel()
         return None
 

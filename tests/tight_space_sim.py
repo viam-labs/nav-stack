@@ -78,6 +78,8 @@ class RunResult:
     obstacle_states: List[str] = field(default_factory=list)
     reversing_s: float = 0.0
     trace: List[Tuple[float, float, float, float, float]] = field(default_factory=list)
+    # (t, heading, vy) per command: what a sliding base did with its heading.
+    slide_trace: List[Tuple[float, float, float]] = field(default_factory=list)
 
     def length_flips(self, ratio: float = 1.4) -> int:
         """Count short↔long alternations of the committed global path."""
@@ -205,7 +207,10 @@ class RectWorld:
         self.samples = _body_samples(length, width, RES / 2.0)
         self.scan_bins = scan_bins
         self.range_max = range_max
-        self.cmd = (0.0, 0.0)
+        # (vx, vy, vtheta) in the body frame: +x forward, +y left.
+        self.cmd = (0.0, 0.0, 0.0)
+        # (t, heading, vy) at each command, for bases that slide.
+        self.slide_trace: List[Tuple[float, float, float]] = []
         self.contacts = 0
         self.first_contact: Optional[Tuple[float, float, float]] = None
         self._in_contact = False
@@ -269,20 +274,21 @@ class RectWorld:
         self._update_timed_map()
         sub = 0.01
         t = 0.0
-        vx, vth = self.cmd
+        vx, vy, vth = self.cmd
         while t < dt - 1e-12:
             h = min(sub, dt - t)
             t += h
             if vx < -1e-4:
                 self.reversing_s += h
-            if abs(vx) < 1e-9 and abs(vth) < 1e-9:
+            if abs(vx) < 1e-9 and abs(vy) < 1e-9 and abs(vth) < 1e-9:
                 continue
             w = vth * self.yaw_gain
             th = self.pose.theta + w * h
             mid = self.pose.theta + 0.5 * w * h
             # Pivot about a point ``rot_center_fwd_m`` ahead of the centre:
-            # the centre then moves sideways at -w * offset.
-            lat = -w * self.rot_center_fwd_m
+            # the centre then moves sideways at -w * offset. A base that
+            # slides adds its own sideways speed.
+            lat = vy - w * self.rot_center_fwd_m
             nx = self.pose.x + (vx * math.cos(mid) - lat * math.sin(mid)) * h
             ny = self.pose.y + (vx * math.sin(mid) + lat * math.cos(mid)) * h
             trial = conv.Pose2D(nx, ny, conv.normalize_angle(th))
@@ -510,14 +516,15 @@ class RectWorld:
         from src.nav.io.viam_io import _sanitize_base_cmd
 
         vx, vy, vtheta = _sanitize_base_cmd(vx, vy, vtheta)
-        self.cmd = (float(vx), float(vtheta))
+        self.cmd = (float(vx), float(vy), float(vtheta))
         if self.clock is not None:
             self.trace.append(
                 (self.clock.t, self.pose.x, self.pose.y, float(vx), float(vtheta))
             )
+            self.slide_trace.append((self.clock.t, self.pose.theta, float(vy)))
 
     def stop(self) -> None:
-        self.cmd = (0.0, 0.0)
+        self.cmd = (0.0, 0.0, 0.0)
 
     def set_viz_plan(self, path_xy, goal=None) -> None:
         return None
@@ -669,4 +676,5 @@ def run(
         obstacle_states=states,
         reversing_s=world.reversing_s,
         trace=world.trace,
+        slide_trace=world.slide_trace,
     )

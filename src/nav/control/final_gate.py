@@ -49,7 +49,15 @@ def run_final_gate(
     # single-step recoveries (corridor turn, undrivable-nose escape) must not
     # replace one of its moves with their own.
     maneuvering = progress.get("obstacle") == "maneuver"
-    if corridor_yaw is not None and not tick.loc_hold_motion and not maneuvering:
+    # A base sliding to its goal moves sideways with no forward speed; the
+    # corridor turn would read that as standing still and turn it instead.
+    sliding = bool(progress.get("slide")) and abs(cmd.vy) > 1e-6
+    if (
+        corridor_yaw is not None
+        and not tick.loc_hold_motion
+        and not maneuvering
+        and not sliding
+    ):
         ep.escape_m.yaw_sign = math.copysign(1.0, corridor_yaw)
         if abs(corridor_yaw) >= CORRIDOR_ALIGN_RAD or cmd.vx < LIN_EPS_MPS:
             cmd, label = nav._corridor_motion(  # noqa: SLF001
@@ -94,10 +102,15 @@ def run_final_gate(
                 veto_pts,
                 max_dist_m=distance_m(tick.pose, tick.goal),
                 allow_steer=False,
+                vy=c.vy,
             )
 
         def _reduced(c: DriveCommand, v) -> bool:
-            return abs(v.vx) < abs(c.vx) - 1e-9 or abs(v.vtheta) < abs(c.vtheta) - 1e-9
+            return (
+                abs(v.vx) < abs(c.vx) - 1e-9
+                or abs(v.vy) < abs(c.vy) - 1e-9
+                or abs(v.vtheta) < abs(c.vtheta) - 1e-9
+            )
 
         veto = _veto(cmd)
         if _reduced(cmd, veto) and abs(pre_limit.vx) > 1e-6:
@@ -112,7 +125,7 @@ def run_final_gate(
                 cmd, veto = same_arc, arc_veto
                 nav._last_sent_cmd = cmd  # noqa: SLF001
         if _reduced(cmd, veto):
-            cmd = DriveCommand(veto.vx, cmd.vy, veto.vtheta, cmd.done)
+            cmd = DriveCommand(veto.vx, veto.vy, veto.vtheta, cmd.done)
             nav._last_sent_cmd = cmd  # noqa: SLF001
         tick.cmd = cmd
         if not cmd.done and not maneuvering:

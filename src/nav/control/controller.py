@@ -8,8 +8,14 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from ...config import DIFFERENTIAL, OMNI, SIDEWAYS_KINEMATICS
 from ...geom import conversions as conv
-from ..motion.base_envelope import CRAWL_FLOOR_MPS, LIN_EPS_MPS, SPIN_VX_FLOOR_MPS
+from ..motion.base_envelope import (
+    CRAWL_FLOOR_MPS,
+    LIN_EPS_MPS,
+    SPIN_VX_FLOOR_MPS,
+    fit_kinematics,
+)
 from ..motion.simple_motion import (
     DriveCommand,
     ObstacleConfig,
@@ -94,6 +100,20 @@ class FollowerConfig:
     max_angular_accel_rad_s2: float = 2.0
     motion: SimpleMotionConfig = field(default_factory=SimpleMotionConfig)
     obstacle: Optional[ObstacleConfig] = None
+    # How the base moves (``config.KINEMATICS``). A ``crab`` or ``omni`` base
+    # slides at up to ``max_vel_y`` through the last ``slide_max_m`` of a path
+    # (``slide_command``).
+    kinematics: str = DIFFERENTIAL
+    max_vel_y: float = 0.0
+    slide_max_m: float = 0.0
+
+    def slides(self) -> bool:
+        """Whether the end of a path is driven sideways (``slide_command``)."""
+        return (
+            self.kinematics in SIDEWAYS_KINEMATICS
+            and self.max_vel_y >= LIN_EPS_MPS
+            and self.slide_max_m > 0.0
+        )
 
     def effective_min_turn_radius_m(self) -> float:
         if self.min_turn_radius_m is not None:
@@ -328,15 +348,18 @@ def limit_twist_rate(
     Any command that asks translation to stop takes effect on the same tick —
     the reactive stop bubble, costmap hard stop, wait, and pre-replan stop must
     never be slewed. Only speeding up, changing speed between nonzero values,
-    and yaw changes are rate limited.
+    and yaw changes are rate limited. Sideways speed (a ``crab`` or ``omni``
+    base) ramps like forward speed, and the result is fitted to what the
+    base can drive (``fit_kinematics``).
     """
     if cmd.done:
         return cmd
     dt = max(1e-3, float(dt_s))
     target_vx = float(cmd.vx)
     target_w = float(cmd.vtheta)
+    vy = _ramp_sideways(cmd, prev, cfg=cfg, dt_s=dt)
     if abs(target_vx) < 1e-6 and abs(target_w) < 1e-6:
-        return cmd
+        return fit_kinematics(DriveCommand(0.0, vy, 0.0, False), cfg.kinematics)
     prev_vx = 0.0 if prev is None else float(prev.vx)
     prev_w = 0.0 if prev is None else float(prev.vtheta)
 
@@ -359,13 +382,38 @@ def limit_twist_rate(
     max_dw = dt * float(cfg.max_angular_accel_rad_s2)
     w = prev_w + max(-max_dw, min(max_dw, w - prev_w))
 
-    out = DriveCommand(vx, cmd.vy, w, False)
-    if vx > 0.0:
+    out = DriveCommand(vx, vy, w, False)
+    if vx > 0.0 and abs(vy) < 1e-9:
         # May raise vx to the slowest speed that still drives this arc; never
         # past what the caller asked for.
         out = keep_arc_drivable(out, cfg)
         out = DriveCommand(min(out.vx, target_vx), out.vy, out.vtheta, False)
-    return apply_velocity_floor(out, cfg.motion)
+    return fit_kinematics(apply_velocity_floor(out, cfg.motion), cfg.kinematics)
+
+
+def _ramp_sideways(
+    cmd: DriveCommand,
+    prev: Optional[DriveCommand],
+    *,
+    cfg: FollowerConfig,
+    dt_s: float,
+) -> float:
+    """Sideways speed after the same slew limits as forward speed.
+
+    A stop takes effect at once, as for ``vx``.
+    """
+    target = float(cmd.vy)
+    if abs(target) < 1e-6 or cfg.kinematics not in SIDEWAYS_KINEMATICS:
+        return 0.0
+    before = 0.0 if prev is None or prev.done else float(prev.vy)
+    speeding_up = abs(target) > abs(before) and target * before >= 0.0
+    max_dv = dt_s * float(
+        cfg.max_linear_accel_mps2 if speeding_up else cfg.max_linear_decel_mps2
+    )
+    vy = before + max(-max_dv, min(max_dv, target - before))
+    if 0.0 < abs(vy) < LIN_EPS_MPS <= abs(target):
+        vy = math.copysign(LIN_EPS_MPS, target)
+    return vy
 
 
 def _prev_curvature(prev_cmd: Optional[DriveCommand]) -> Optional[float]:
@@ -587,6 +635,107 @@ def compute_follow_command(
     return apply_velocity_floor(cmd, motion)
 
 
+# A sliding base heads for a point this far along the path, so it follows a
+# bend in the last metre instead of cutting across it; the goal at the end.
+_SLIDE_LOOKAHEAD_M = 0.3
+# A slide is taken only with at least this much room along it; with less, the
+# end of the path is driven as a differential base would (turn, drive, turn).
+_SLIDE_MIN_FREE_M = 0.08
+# Sideways offsets under this are ignored while the slide is mostly forward or
+# back. In simulation with 2 cm of pose noise, the sideways part of a straight
+# approach changed sign up to 14 times; on a four-wheel-steering base each one
+# swings the wheels. The goal itself is still reached to within the 3 cm
+# settle radius.
+_SLIDE_DEADBAND_M = 0.02
+
+
+def remaining_path_m(current: Pose2D, path: Path2D) -> float:
+    """Distance left to the end of ``path`` from the point on it nearest ``current``."""
+    if not path.points:
+        return 0.0
+    px, py, _seg, along = closest_point_on_path(current, path)
+    return max(0.0, _path_length(path) - along) + math.hypot(
+        current.x - px, current.y - py
+    )
+
+
+def slide_command(
+    current: Pose2D,
+    path: Path2D,
+    *,
+    cfg: FollowerConfig,
+    prev_cmd: Optional[DriveCommand] = None,
+) -> DriveCommand:
+    """Drive the end of ``path`` sideways or diagonally, then turn to the goal heading.
+
+    For a base that slides (``FollowerConfig.slides``). The body keeps its
+    heading and moves toward a point a short way along the path (the goal
+    itself at the end), slowing as it nears the goal; there it turns in place
+    to the goal heading. Nothing turns while it slides on a ``crab`` base; an
+    ``omni`` base turns toward the goal heading as it goes.
+
+    Once turning at the goal, it keeps turning while it stays inside the goal
+    tolerance: sliding back for a few centimetres of drift would swing a
+    four-wheel-steering base's wheels twice for nothing.
+    """
+    motion = cfg.motion
+    goal = Pose2D(path.points[-1][0], path.points[-1][1], path.goal_theta)
+    dist = distance_m(current, goal)
+    yaw_err = heading_error_rad(current.theta, path.goal_theta)
+    xy_tol, yaw_tol = motion.xy_tolerance_m, motion.yaw_tolerance_rad
+    if dist <= xy_tol and abs(yaw_err) <= yaw_tol:
+        return DriveCommand(0.0, 0.0, 0.0, True)
+    yaw_cap = min(0.40, motion.max_angular_rad_s)
+
+    def _turn() -> DriveCommand:
+        w = _clamp(yaw_err * 0.85, yaw_cap)
+        if abs(yaw_err) > yaw_tol and abs(w) < 0.10:
+            w = math.copysign(0.10, yaw_err)
+        return DriveCommand(0.0, 0.0, w, False)
+
+    turning = (
+        prev_cmd is not None
+        and not prev_cmd.done
+        and math.hypot(prev_cmd.vx, prev_cmd.vy) < 1e-3
+        and abs(prev_cmd.vtheta) > 0.05
+    )
+    if dist <= xy_settle_radius_m(xy_tol) or (
+        turning and dist <= xy_tol and abs(yaw_err) > yaw_tol
+    ):
+        return _turn()
+
+    target, _idx, _final = lookahead_pose(
+        current,
+        path,
+        lookahead_m=_SLIDE_LOOKAHEAD_M,
+        waypoint_tolerance_m=cfg.waypoint_tolerance_m,
+    )
+    dx, dy = target.x - current.x, target.y - current.y
+    c, s = math.cos(current.theta), math.sin(current.theta)
+    bx, by = c * dx + s * dy, -s * dx + c * dy
+    if abs(by) < _SLIDE_DEADBAND_M < abs(bx):
+        by = 0.0
+    d = math.hypot(bx, by)
+    if d < 1e-6:
+        return _turn()
+    # Slow down over the last stretch to the goal, as ``_close_xy`` does.
+    speed = max(LIN_EPS_MPS, min(motion.max_linear_mps, 0.8 * dist))
+    vx, vy = speed * bx / d, speed * by / d
+    # Each axis within its own cap: forward speed and sideways speed.
+    fit = 1.0
+    if abs(vx) > motion.max_linear_mps > 0.0:
+        fit = min(fit, motion.max_linear_mps / abs(vx))
+    if abs(vy) > cfg.max_vel_y > 0.0:
+        fit = min(fit, cfg.max_vel_y / abs(vy))
+    vx, vy = vx * fit, vy * fit
+    if math.hypot(vx, vy) < LIN_EPS_MPS:
+        # Under the base deadband the command is dropped and nothing moves.
+        grow = LIN_EPS_MPS / max(math.hypot(vx, vy), 1e-9)
+        vx, vy = vx * grow, vy * grow
+    w = _clamp(yaw_err * 0.85, yaw_cap) if cfg.kinematics == OMNI else 0.0
+    return DriveCommand(vx, vy, w, False)
+
+
 def compute_path_command(
     current: Pose2D,
     path: Path2D,
@@ -650,6 +799,22 @@ def compute_path_command(
     est_speed = cfg.motion.max_linear_mps * 0.5 if speed_mps is None else speed_mps
     goal_xy = Pose2D(path.points[-1][0], path.points[-1][1], 0.0)
     dist_goal = distance_m(current, goal_xy)
+    if guard is not None and cfg.slides():
+        slid = _slide_end_of_path(
+            current,
+            path,
+            cfg=cfg,
+            guard=guard,
+            pts=guard_pts,
+            scan=scan,
+            local_view=local_view,
+            dist_goal=dist_goal,
+            prev_cmd=prev_cmd,
+            allow_maneuver=allow_maneuver,
+            tight=tight,
+        )
+        if slid is not None:
+            return slid
     # Keep local planner off and use final-yaw pursuit for the whole approach.
     near_goal = dist_goal <= max(
         cfg.motion.xy_tolerance_m * 2.0,
@@ -1099,6 +1264,69 @@ def compute_path_command(
 _TIGHT_CLEARANCE_M = 0.20
 _TIGHT_LOOKAHEAD_M = 0.6
 
+
+def _slide_end_of_path(
+    current: Pose2D,
+    path: Path2D,
+    *,
+    cfg: FollowerConfig,
+    guard: FootprintGuard,
+    pts,
+    scan: Optional[conv.LaserScan2D],
+    local_view: Optional[LocalCostmapView],
+    dist_goal: float,
+    prev_cmd: Optional[DriveCommand],
+    allow_maneuver: bool,
+    tight: bool,
+) -> Optional[Tuple[DriveCommand, dict]]:
+    """``slide_command`` for the end of the path, or None to drive it normally.
+
+    None outside the last ``slide_max_m``, while a maneuver is under way (it
+    finishes first), and when the slide has no room: then this tick is driven
+    as a differential base would drive it.
+    """
+    maneuver = guard.maneuver
+    if maneuver.active or maneuver.searching or maneuver.holding:
+        return None
+    if remaining_path_m(current, path) > cfg.slide_max_m:
+        return None
+    cmd = slide_command(current, path, cfg=cfg, prev_cmd=prev_cmd)
+    if not cmd.done and math.hypot(cmd.vx, cmd.vy) > 1e-6:
+        horizon = max(
+            0.1, min(guard.cfg.horizon_m, dist_goal + guard.cfg.stop_gap_m + 0.05)
+        )
+        free = guard.free_distance(current, cmd.vx, cmd.vtheta, pts, horizon, vy=cmd.vy)
+        if free < min(_SLIDE_MIN_FREE_M, horizon):
+            return None
+    goal = Pose2D(path.points[-1][0], path.points[-1][1], path.goal_theta)
+    crosstrack, _path_yaw = signed_crosstrack_m(current, path)
+    return _guarded_command(
+        current,
+        path,
+        cmd,
+        guard=guard,
+        cfg=cfg,
+        scan=scan,
+        local_view=local_view,
+        target=goal,
+        dist_goal=dist_goal,
+        local_active=False,
+        prev_cmd=prev_cmd,
+        pts=pts,
+        allow_maneuver=allow_maneuver,
+        meta={
+            "tight": tight,
+            "waypoint_index": len(path.points) - 1,
+            "is_final": True,
+            "bearing_error_rad": heading_error_rad(current.theta, path.goal_theta),
+            "crosstrack_m": crosstrack,
+            "lookahead_m": _SLIDE_LOOKAHEAD_M,
+            "rotate_to_heading": False,
+            "slide": True,
+        },
+    )
+
+
 # Guard outcome → progress["obstacle"] (supervisor vocabulary).
 _GUARD_STATE = {
     "clear": "clear",
@@ -1154,12 +1382,13 @@ def _guarded_command(
             allow_steer=not in_tolerance,
             plan=True,
             maneuver_ok=allow_maneuver,
+            vy=cmd.vy,
         )
         spin_blocked = res.rotation_blocked
         state = _GUARD_STATE[res.state]
         if local_active and state in ("clear", "slow"):
             state = "local_planner"
-        cmd = DriveCommand(res.vx, cmd.vy, res.vtheta, cmd.done)
+        cmd = DriveCommand(res.vx, res.vy, res.vtheta, cmd.done)
     progress = {
         **meta,
         "local_planner": local_active,
