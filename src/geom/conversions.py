@@ -1781,6 +1781,18 @@ def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Optional[Pose2D]:
     return None
 
 
+def _is_base_frame(frame_id: str) -> bool:
+    """A scan already in the robot's base frame, such as a merged ``/scan``.
+
+    Nothing places it further: a lidar mount applied to it would offset it a
+    second time. The same rule as ``viam-labs:mir-base``'s ``is_base_frame``.
+    """
+    normalized = (frame_id or "").strip().lower()
+    return normalized in {"base_link", "base_footprint", "base"} or normalized.endswith(
+        ("/base_link", "/base_footprint")
+    )
+
+
 def _transform_xy(points_xy: np.ndarray, mount: Pose2D) -> np.ndarray:
     if points_xy.size == 0:
         return np.empty((0, 2))
@@ -1799,7 +1811,8 @@ def _laser_scan_dict_to_points(
     mount: Optional[Pose2D] = None,
 ) -> LidarPoints:
     """Convert a LaserScan dict into sensor- and base-frame points: a MiR250
-    laser's frame by its known mount, any other lidar's by ``mount``."""
+    laser's frame by its known mount, a scan already in the base frame as it
+    is, and any other lidar's by ``mount``."""
     ranges = scan.get("ranges") or []
     if not ranges:
         return LidarPoints(sensor=np.empty((0, 3)), base_link=np.empty((0, 3)))
@@ -1810,7 +1823,10 @@ def _laser_scan_dict_to_points(
     range_max = float(scan.get("range_max", 25.0))
     header = scan.get("header") or {}
     frame_id = str(header.get("frame_id") or "")
-    mount = _mir_mount_for_scan(frame_id, topic) or mount or Pose2D(0.0, 0.0, 0.0)
+    if _is_base_frame(frame_id):
+        mount = Pose2D(0.0, 0.0, 0.0)
+    else:
+        mount = _mir_mount_for_scan(frame_id, topic) or mount or Pose2D(0.0, 0.0, 0.0)
 
     sensor_xy: List[Tuple[float, float]] = []
     for index, raw_range in enumerate(ranges):
@@ -2029,8 +2045,10 @@ def points_from_mir_laser_scan_payload(
 
     ``mount`` is the lidar's configured (or framesystem) mount on the base. It
     places scans whose frame is not a MiR250 laser; those keep their known
-    mounts. A scan placed off the base origin offers no ``sensor_scan`` (its
-    angles are the sensor's, not the base's), so callers use ``base_link``.
+    mounts, and a scan already in the base frame (``base_link``,
+    ``base_footprint``, ``base``) is used as it is. A scan placed off the base
+    origin offers no ``sensor_scan`` (its angles are the sensor's, not the
+    base's), so callers use ``base_link``.
     """
     offset = mount is not None and bool(mount.x or mount.y or mount.theta)
     sensor_chunks: List[np.ndarray] = []
@@ -2048,7 +2066,11 @@ def points_from_mir_laser_scan_payload(
         if entry_age is not None:
             ages.append(entry_age)
         frame_id = str((msg.get("header") or {}).get("frame_id") or "")
-        native = not offset or _mir_mount_for_scan(frame_id, topic) is not None
+        native = (
+            not offset
+            or _is_base_frame(frame_id)
+            or _mir_mount_for_scan(frame_id, topic) is not None
+        )
         if sensor_scan is None and native:
             candidate = mir_laser_scan_message_to_scan2d(msg)
             if scan_has_returns(candidate):

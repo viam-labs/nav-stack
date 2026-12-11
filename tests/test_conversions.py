@@ -1165,6 +1165,22 @@ def test_laser_scan_payload_keeps_the_native_scan_at_an_identity_mount():
     assert pts.sensor_scan is not None
 
 
+@pytest.mark.parametrize(
+    "frame_id", ["base_link", "/base_link", "base_footprint", "robot/base_footprint"]
+)
+def test_laser_scan_payload_already_in_the_base_frame_is_not_mounted(frame_id):
+    # A merged scan (viam-labs:mir-base's /scan fallback) is already placed on
+    # the base; a lidar mount from config or the framesystem must not offset
+    # it a second time.
+    plain = conv.points_from_mir_laser_scan_payload(_plain_scan_payload(frame_id))
+    mounted = conv.points_from_mir_laser_scan_payload(
+        _plain_scan_payload(frame_id), mount=conv.Pose2D(0.25, 0.0, -math.pi / 2)
+    )
+    assert mounted.base_link == pytest.approx(plain.base_link)
+    assert mounted.base_link[:, :2] == pytest.approx(np.array([[1.0, 0.0]]))
+    assert mounted.sensor_scan is not None
+
+
 def test_laser_scan_payload_mir_frames_ignore_the_configured_mount():
     plain = conv.points_from_mir_laser_scan_payload(
         _plain_scan_payload("front_laser_link")
