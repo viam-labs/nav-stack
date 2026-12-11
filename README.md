@@ -78,7 +78,12 @@ Per-lidar options include mount pose, `scan_source` (`auto` / `get_laser_scan` /
 mapping). When `mount` is omitted, the module fills it from the Viam
 framesystem (component → `base`), converting Viam's Y-forward base axes into
 nav-stack's X-forward mounts so scans align with odom. Explicit `mount`
-still wins. Example depth camera for avoidance only:
+still wins. A failed frame-system read (for example "Connection lost" while a
+frame change rebuilds the base and SLAM together) is retried for about 15 s,
+with scans held, before SLAM falls back to the config mounts. SLAM `get_status`
+reports the outcome as `framesystem_mounts` (`state`: `resolving`, `retrying`, `resolved`,
+`fallback` or `not_needed`, with `attempts` and the last `error`). Example
+depth camera for avoidance only:
 
 ```json
 {

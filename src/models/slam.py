@@ -94,6 +94,10 @@ RELOCALIZE_YAW_VARIANCE_RAD2 = (math.pi / 4) ** 2
 # A goal can fail for no progress in ~8 s. Notice a stop well before that,
 # but ignore a single zero sample between commands.
 _NAV_STOPPED_BEFORE_CHECK_S = 2.0
+# Waits between frame-system reads for lidar/IMU mounts after the first one
+# fails (about 15 s in all, each read bounded by FRAME_SYSTEM_TIMEOUT_S).
+# Scans are held meanwhile, as they are while the first read is in flight.
+FRAMESYSTEM_RETRY_DELAYS_S: Sequence[float] = (0.5, 1.0, 2.0, 4.0, 8.0)
 _NAV_STOPPED_LIN_MPS = 0.05
 _NAV_STOPPED_YAW_RAD_S = 0.08
 
@@ -203,6 +207,9 @@ class SlamService(SLAM):
         self._robot_body: Optional[robot_body.BodyTracker] = None
         self._framesystem_gen = 0
         self._framesystem_raw_attrs: Optional[Mapping] = None
+        # How the last frame-system mount lookup went (get_status
+        # ``framesystem_mounts``): a fallback to config mounts is never silent.
+        self._framesystem_status: Dict[str, Any] = {"state": "not_started"}
         self._builtin_sensors: Optional[BuiltinSensors] = None
 
     # -- registration --------------------------------------------------------
@@ -486,6 +493,7 @@ class SlamService(SLAM):
         self._framesystem_gen += 1
 
     def _schedule_framesystem_mounts(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._framesystem_status = {"state": "not_needed"}
         cfg = self._cfg
         if cfg is None or cfg.uses_sim():
             self._set_mounts_ready(True)
@@ -503,33 +511,84 @@ class SlamService(SLAM):
             return
         self._framesystem_gen += 1
         gen = self._framesystem_gen
+        self._framesystem_status = {"state": "resolving", "attempts": 0}
         self._framesystem_task = loop.create_task(
             self._apply_framesystem_mounts(gen, raw)
         )
 
+    async def _fetch_framesystem_with_retry(self, gen: int) -> Optional[List[Any]]:
+        """Read the frame system, retrying while the parent robot settles.
+
+        A frame change on the base rebuilds the base and this service at the
+        same moment, and the first read can fail with "Connection lost".
+        Config mounts are then usually wrong (0° where a Viam base needs
+        -90°), and SLAM still matches with a healthy score at the wrong
+        heading, so retry with a backoff before giving up. Returns ``None``
+        when superseded by a newer reconfigure or when every attempt failed.
+        """
+        delays = (0.0,) + tuple(FRAMESYSTEM_RETRY_DELAYS_S)
+        # This read's own record: a newer reconfigure replaces the dict.
+        status = self._framesystem_status
+        last_exc: Optional[BaseException] = None
+        for attempt, delay_s in enumerate(delays, start=1):
+            if delay_s > 0.0:
+                await asyncio.sleep(delay_s)
+            if gen != self._framesystem_gen:
+                return None
+            robot = get_parent_robot()
+            status["attempts"] = attempt
+            if robot is None:
+                last_exc = RuntimeError("no parent robot")
+            else:
+                try:
+                    return await fetch_frame_system_config(robot)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - retried below
+                    last_exc = exc
+            status["error"] = str(last_exc)
+            if attempt < len(delays):
+                status["state"] = "retrying"
+                LOGGER.warning(
+                    "framesystem mount resolve failed (attempt %d of %d); "
+                    "retrying in %.1f s: %s",
+                    attempt,
+                    len(delays),
+                    delays[attempt],
+                    last_exc,
+                )
+        if gen == self._framesystem_gen:
+            status["state"] = "fallback"
+            LOGGER.error(
+                "framesystem mount resolve failed after %d attempts; using config "
+                "mounts, which may be rotated on a Viam base: %s",
+                len(delays),
+                last_exc,
+            )
+        return None
+
     async def _apply_framesystem_mounts(self, gen: int, raw_attrs: Mapping) -> None:
         if gen != self._framesystem_gen:
             return
-        robot = get_parent_robot()
         cfg = self._cfg
-        if robot is None or cfg is None:
+        if get_parent_robot() is None or cfg is None:
             self._set_mounts_ready(True)
             return
-        try:
-            fs = await fetch_frame_system_config(robot)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - keep JSON mounts on failure
-            LOGGER.warning(
-                "framesystem mount resolve failed; using config mounts: %s", exc
-            )
-            self._set_mounts_ready(True)
-            return
+        fs = await self._fetch_framesystem_with_retry(gen)
         if gen != self._framesystem_gen or self._cfg is not cfg:
+            return
+        if fs is None:
+            # Every attempt failed: keep the JSON mounts rather than hold scans
+            # forever. get_status ``framesystem_mounts`` reports the fallback.
+            self._set_mounts_ready(True)
             return
         try:
             apply_framesystem_to_slam_cfg(cfg, fs, raw_attrs=raw_attrs, logger=LOGGER)
+            self._framesystem_status["state"] = "resolved"
+            self._framesystem_status.pop("error", None)
         except Exception as exc:  # noqa: BLE001
+            self._framesystem_status["state"] = "fallback"
+            self._framesystem_status["error"] = str(exc)
             LOGGER.warning(
                 "framesystem mount apply failed; using config mounts: %s", exc
             )
@@ -1958,6 +2017,7 @@ class SlamService(SLAM):
                 }
                 for lidar in self._cfg.lidars
             ]
+        status["framesystem_mounts"] = dict(self._framesystem_status)
         status["localization_check"] = dict(self._last_relocalize_check)
         status["localization_state"] = self._loc_state.snapshot()
         if self._lost_filter is not None:
