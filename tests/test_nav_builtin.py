@@ -16,10 +16,12 @@ from src.nav.control.controller import (
 from src.nav.control.navigator import BuiltinNavigator
 from src.nav.control.supervisor import NavSupervisor, yaw_align_give_up
 from src.nav.planning.costmap import (
+    _FAR_CELLS,
     FREE,
     HARD_BUFFER,
     INSCRIBED,
     LETHAL,
+    _limited_cell_distance,
     build_costmap,
     footprint_traversable,
     is_hard,
@@ -256,26 +258,18 @@ def test_mark_path_ahead_keeps_robot_footprint_free():
     assert paths_meaningfully_differ(baseline.path, replanned.path)
 
 
-def test_mapping_costmap_matches_localizing_rings():
-    """Fast mapping inflation must not change the costs localization uses."""
-    occ = OccupancyGrid(
-        grid=np.zeros((41, 41), dtype=np.int16),
-        resolution=0.05,
-        origin_x=0.0,
-        origin_y=0.0,
-    )
-    occ.grid[20, 20] = 100
-    occ.grid[8, 30] = 100
-    kwargs = dict(
-        inflation_radius_m=0.40,
-        robot_radius_m=0.22,
-        body_radius_m=0.18,
-        cost_scaling_factor=4.0,
-        clearance_preference_m=0.35,
-    )
-    slow = build_costmap(occ, **kwargs, mapping=False)
-    fast = build_costmap(occ, **kwargs, mapping=True)
-    assert np.array_equal(slow, fast)
+def test_inflation_distance_is_the_exact_distance_to_the_nearest_wall():
+    """Centre-to-centre, in cells, up to the radius; farther cells read far."""
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        seed = rng.random((23, 31)) < 0.03
+        seed[11, 15] = True
+        r = int(rng.integers(1, 12))
+        got = _limited_cell_distance(seed, r)
+        walls = np.argwhere(seed)
+        for (y, x), d in np.ndenumerate(got):
+            nearest = math.sqrt(((walls - (y, x)) ** 2).sum(axis=1).min())
+            assert d == (nearest if nearest <= r else _FAR_CELLS)
 
 
 def test_build_costmap_inflates_obstacles():

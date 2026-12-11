@@ -665,7 +665,6 @@ class NavSupervisor:
                     body_radius_m=self._body_radius,
                     cost_scaling_factor=self._cost_scaling,
                     clearance_preference_m=self._clearance_preference_m,
-                    mapping=self._slam_is_mapping(),
                 )
                 with self._global_cache_lock:
                     self._global_occ_cache = occ
@@ -780,7 +779,6 @@ class NavSupervisor:
             return PlanResult(
                 feasible=False, error_code=6, error_msg="occupancy map unavailable"
             )
-        mapping = self._slam_is_mapping()
         masks = self._zone_masks(map_data)
         keepout = None if masks is None else masks.keepout
         result = plan_path(
@@ -801,7 +799,6 @@ class NavSupervisor:
             paint_corridor=paint_corridor,
             dynamic_obstacle_radius_m=max(0.05, min(self._robot_radius, 0.12)),
             max_goal_snap_m=self._max_goal_snap_m,
-            mapping=mapping,
             keepout_mask=keepout,
         )
         if result.feasible:
@@ -818,7 +815,6 @@ class NavSupervisor:
                 xy_tolerance_m=self._follower.motion.xy_tolerance_m,
                 scan=scan,
                 local_view=local_view,
-                mapping=mapping,
                 keepout_mask=keepout,
             )
         if result.feasible and self._smooth_path:
@@ -844,7 +840,6 @@ class NavSupervisor:
                     clearance_preference_m=self._clearance_preference_m,
                     enabled=True,
                     sample_spacing_m=self._smooth_spacing,
-                    mapping=mapping,
                     keepout_mask=keepout,
                 )
             result.path = smoothed

@@ -75,7 +75,6 @@ def run_periodic_replan(
                 robot_radius_m=nav._robot_radius,  # noqa: SLF001
                 from_pose=tick.pose,
                 ahead_m=ep.path_block_horizon_m,
-                mapping=nav._slam_is_mapping(),  # noqa: SLF001
                 keepout_mask=keepout,
             )
         if pose_jumped and not static_blocked:

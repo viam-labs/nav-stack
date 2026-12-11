@@ -204,7 +204,6 @@ def run_sense_tick(
                 global_occ=global_occ,
                 global_costs=global_costs,
                 extra_points=mem_pts,
-                mapping=nav._slam_is_mapping(),  # noqa: SLF001
             )
             nav._local_view_cache = local_view  # noqa: SLF001
             nav._local_view_at = now  # noqa: SLF001

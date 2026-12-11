@@ -33,6 +33,7 @@ odometry motion model and the likelihood-field sensor model; Fox, NeurIPS
 
 from __future__ import annotations
 
+import functools
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -71,6 +72,26 @@ class ParticleParams:
     bin_th: float = math.radians(10.0)
     # More occupied bins than this: still spread over the map, no estimate.
     max_cluster_bins: int = 400
+
+
+@functools.lru_cache(maxsize=8)
+def _kld_needs(
+    min_particles: int, max_particles: int, kld_err: float, kld_z: float
+) -> np.ndarray:
+    """KLD-sampling: ``[k]`` = particles needed once ``k`` bins are occupied.
+
+    Computed once per setting for every ``k`` a resample can reach (at most
+    one bin per particle drawn): a resample looks up thousands of them.
+    """
+    z = {0.99: 2.326, 0.95: 1.645}.get(kld_z, 2.326)
+    need = np.empty(max_particles + 1, dtype=np.int64)
+    need[:2] = min_particles
+    for k in range(2, max_particles + 1):
+        a = 2.0 / (9.0 * (k - 1))
+        n = (k - 1) / (2.0 * kld_err) * (1.0 - a + math.sqrt(a) * z) ** 3
+        need[k] = int(min(max_particles, max(min_particles, math.ceil(n))))
+    need.flags.writeable = False
+    return need
 
 
 def distance_field(
@@ -255,14 +276,6 @@ class ParticleFilter:
         bt = np.floor((th + math.pi) / self.p.bin_th).astype(np.int64)
         return (bx * 1_000_003 + by) * 1_000 + bt
 
-    def _kld_count(self, k: int) -> int:
-        if k <= 1:
-            return self.p.min_particles
-        a = 2.0 / (9.0 * (k - 1))
-        z = {0.99: 2.326, 0.95: 1.645}.get(self.p.kld_z, 2.326)
-        n = (k - 1) / (2.0 * self.p.kld_err) * (1.0 - a + math.sqrt(a) * z) ** 3
-        return int(min(self.p.max_particles, max(self.p.min_particles, math.ceil(n))))
-
     def _resample(self) -> None:
         cum = np.cumsum(self.w)
         cum[-1] = 1.0
@@ -274,7 +287,9 @@ class ParticleFilter:
         seen_by = np.zeros(picks.size, dtype=np.int64)
         seen_by[np.sort(first_seen)] = 1
         k_after = np.cumsum(seen_by)
-        need = np.array([self._kld_count(int(k)) for k in k_after])
+        need = _kld_needs(
+            self.p.min_particles, self.p.max_particles, self.p.kld_err, self.p.kld_z
+        )[k_after]
         enough = np.nonzero(np.arange(1, picks.size + 1) >= need)[0]
         n = int(enough[0] + 1) if enough.size else picks.size
         n = max(n, self.p.min_particles)

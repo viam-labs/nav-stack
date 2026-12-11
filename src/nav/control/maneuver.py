@@ -71,7 +71,9 @@ _HEURISTIC_WEIGHT = 1.0
 # (5 ms) to carry on. One position checked against all the points made
 # several such calls, so with SLAM busy in the same process a search that
 # takes 0.25 s alone took minutes (G2-Genie, 2026-12-09: 28 s inside one
-# control tick). The search keeps every array at or under this size.
+# control tick). The search keeps every NumPy array at or under this size.
+# The collision checks themselves are C that keeps the lock
+# (``src/native/footprint.c``), so they need no point-and-pose arrays.
 _NUMPY_KEEPS_LOCK = 500
 
 
@@ -109,9 +111,10 @@ def _moves_free(
     """Whether one step forward / back / left / right is allowed from a pose.
 
     Only points the body could reach in one step can block it. Those are
-    checked a few dozen at a time, so no array goes over
-    ``_NUMPY_KEEPS_LOCK``. Each point is judged on its own, so the answer is
-    the same as checking all the points together.
+    checked a few hundred at a time, so no NumPy array goes over
+    ``_NUMPY_KEEPS_LOCK`` (a point's floors are two values). Each point is
+    judged on its own, so the answer is the same as checking all the points
+    together.
     """
     from .footprint_guard import _arc_poses, _rot_poses
 
@@ -134,7 +137,7 @@ def _moves_free(
     pts = _within(pts, x, y, reach + 1e-6)
     nf, nl = len(fwd), len(left)
     ok_f = ok_b = ok_l = ok_r = True
-    group = max(1, _NUMPY_KEEPS_LOCK // max(len(lin_poses), len(rot_poses)))
+    group = _NUMPY_KEEPS_LOCK // 2
     for i in range(0, len(pts), group):
         part = pts[i : i + group]
         far, near, floor = guard._split(pose, part)  # noqa: SLF001

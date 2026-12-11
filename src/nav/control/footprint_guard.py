@@ -34,6 +34,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from ... import native
 from ...geom import conversions as conv
 from ..motion.base_envelope import (
     ANG_EPS_RAD_S as BASE_ANG_EPS_RAD_S,
@@ -255,57 +256,40 @@ def _rot_poses(pose: Pose2D, sign: float, angle: float, step: float) -> np.ndarr
     return np.stack([np.full(n, pose.x), np.full(n, pose.y), ths], axis=1)
 
 
+# The geometry is C (``src/native/footprint.c``); a pose array has rows
+# ``x, y, theta``. Its cosine and sine are NumPy's, as before.
+
+
+def _pose_args(poses: np.ndarray):
+    poses = np.asarray(poses, dtype=float).reshape(-1, 3)
+    return poses[:, 0], poses[:, 1], np.cos(poses[:, 2]), np.sin(poses[:, 2])
+
+
 def _inside(poses: np.ndarray, pts: np.ndarray, hl: float, hw: float) -> np.ndarray:
     """(K, N) bool: point n inside the rectangle at pose k."""
-    dx = pts[None, :, 0] - poses[:, 0:1]
-    dy = pts[None, :, 1] - poses[:, 1:2]
-    c = np.cos(poses[:, 2:3])
-    s = np.sin(poses[:, 2:3])
-    bx = c * dx + s * dy
-    by = -s * dx + c * dy
-    return (np.abs(bx) <= hl) & (np.abs(by) <= hw)
+    return native.fp_inside(*_pose_args(poses), pts, hl, hw)
 
 
 def _rect_dist(poses: np.ndarray, pts: np.ndarray, hl: float, hw: float) -> np.ndarray:
     """(K, N) distance from the rectangle at pose k to point n (0 inside)."""
-    dx = pts[None, :, 0] - poses[:, 0:1]
-    dy = pts[None, :, 1] - poses[:, 1:2]
-    c = np.cos(poses[:, 2:3])
-    s = np.sin(poses[:, 2:3])
-    ex = np.maximum(np.abs(c * dx + s * dy) - hl, 0.0)
-    ey = np.maximum(np.abs(-s * dx + c * dy) - hw, 0.0)
-    return np.hypot(ex, ey)
+    return native.fp_rect_dist(*_pose_args(poses), pts, hl, hw)
 
 
 def _to_body(poses: np.ndarray, pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """(K, N) body-frame x and y of point n with the robot at pose k."""
-    dx = pts[None, :, 0] - poses[:, 0:1]
-    dy = pts[None, :, 1] - poses[:, 1:2]
-    c = np.cos(poses[:, 2:3])
-    s = np.sin(poses[:, 2:3])
-    return c * dx + s * dy, -s * dx + c * dy
+    return native.fp_body(*_pose_args(poses), pts)
 
 
 def _parts_inside(
     bx: np.ndarray, by: np.ndarray, parts: np.ndarray, pad: float
 ) -> np.ndarray:
     """Inside any part (rows ``x0, x1, y0, y1`` in the body frame), grown by ``pad``."""
-    hit = np.zeros(bx.shape, dtype=bool)
-    for x0, x1, y0, y1 in parts:
-        hit |= (bx >= x0 - pad) & (bx <= x1 + pad) & (by >= y0 - pad) & (by <= y1 + pad)
-    return hit
+    return native.fp_parts_inside(bx, by, parts, pad)
 
 
 def _parts_signed_dist(bx: np.ndarray, by: np.ndarray, parts: np.ndarray) -> np.ndarray:
     """Signed distance to the nearest part: negative inside, by how deep."""
-    out = np.full(bx.shape, np.inf)
-    for x0, x1, y0, y1 in parts:
-        qx = np.abs(bx - (x0 + x1) / 2.0) - (x1 - x0) / 2.0
-        qy = np.abs(by - (y0 + y1) / 2.0) - (y1 - y0) / 2.0
-        outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
-        inside = np.minimum(np.maximum(qx, qy), 0.0)
-        out = np.minimum(out, outside + inside)
-    return out
+    return native.fp_parts_dist(bx, by, parts)
 
 
 def _floor(dist: np.ndarray, cfg: "GuardConfig") -> np.ndarray:
@@ -449,37 +433,24 @@ class FootprintGuard:
         floor: np.ndarray,
         padding: Optional[float] = None,
     ) -> np.ndarray:
-        hit = np.zeros(len(poses), dtype=bool)
+        """Whether each pose collides with the points (``_split`` gives them).
+
+        A far point collides inside the base or a part, each grown by the
+        padding. A near point collides when the base (or a part) comes closer
+        than its floor for that shape; with no floor for a shape (NaN), when
+        inside it grown by the padding. In C, stopping at a pose's first hit.
+        """
         p = self.cfg.padding_m if padding is None else padding
-        parts = self._refresh_parts()
-        if far.size:
-            hit |= _inside(poses, far, self._hl + p, self._hw + p).any(axis=1)
-            if len(parts):
-                bx, by = _to_body(poses, far)
-                hit |= _parts_inside(bx, by, parts, p).any(axis=1)
-        if near.size:
-            floor = np.asarray(floor, dtype=float).reshape(len(near), -1)
-            fb = floor[:, 0]
-            by_floor = ~np.isnan(fb)
-            if by_floor.any():
-                d = _rect_dist(poses, near[by_floor], self._hl, self._hw)
-                hit |= (d < fb[by_floor][None, :]).any(axis=1)
-            if (~by_floor).any():
-                hit |= _inside(poses, near[~by_floor], self._hl + p, self._hw + p).any(
-                    axis=1
-                )
-            if len(parts) and floor.shape[1] > 1:
-                fp = floor[:, 1]
-                part_floor = ~np.isnan(fp)
-                bx, by = _to_body(poses, near)
-                if part_floor.any():
-                    d = _parts_signed_dist(bx[:, part_floor], by[:, part_floor], parts)
-                    hit |= (d < fp[part_floor][None, :]).any(axis=1)
-                if (~part_floor).any():
-                    hit |= _parts_inside(
-                        bx[:, ~part_floor], by[:, ~part_floor], parts, p
-                    ).any(axis=1)
-        return hit
+        return native.fp_hits(
+            *_pose_args(poses),
+            far,
+            near,
+            floor,
+            self._refresh_parts(),
+            self._hl,
+            self._hw,
+            p,
+        )
 
     def _first_hit(
         self, poses: np.ndarray, far: np.ndarray, near: np.ndarray, floor: np.ndarray
@@ -549,17 +520,12 @@ class FootprintGuard:
         """(distance from the body, body-frame x, y) of the nearest point."""
         if pts.size == 0:
             return math.inf, math.nan, math.nan
-        dx = pts[:, 0] - pose.x
-        dy = pts[:, 1] - pose.y
-        c, s = math.cos(pose.theta), math.sin(pose.theta)
-        fx = c * dx + s * dy
-        fy = -s * dx + c * dy
-        bx = np.abs(fx) - self._hl
-        by = np.abs(fy) - self._hw
-        d = np.hypot(np.maximum(bx, 0.0), np.maximum(by, 0.0))
+        here = (pose.x, pose.y, math.cos(pose.theta), math.sin(pose.theta))
+        fx, fy = (a[0] for a in native.fp_body(*here, pts))
+        d = native.fp_rect_dist(*here, pts, self._hl, self._hw)[0]
         parts = self._refresh_parts()
         if len(parts):
-            sd = _parts_signed_dist(fx[None, :], fy[None, :], parts)[0]
+            sd = _parts_signed_dist(fx, fy, parts)
             d = np.minimum(d, np.maximum(sd, 0.0))
         i = int(np.argmin(d))
         return float(d[i]), float(fx[i]), float(fy[i])

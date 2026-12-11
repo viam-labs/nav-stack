@@ -32,6 +32,17 @@ odometry read since, worked out in the module, so it never waits on SLAM. If
 SLAM's process dies, the module starts it again on the same map. The
 simulator keeps SLAM in the module.
 
+nav-stack's hottest loops are written in C (`src/native/`) and called through
+ctypes. In SLAM: painting each lidar beam into the map, loop closure's
+correlative search, scan-match scoring, and map health's doubled-wall check.
+In navigation: the footprint guard's collision geometry. Each replaced NumPy
+or Python code and gives the same results to the last bit. Viam's cloud build
+compiles them into one library in each platform's package (`linux/amd64`,
+`linux/arm64`, `darwin/arm64`). The module does not start without it. From a
+checkout, run `src/native/build.sh` once, and again after changing the C; the
+tests and `scripts/run_local_sim.sh` build it themselves. Any compiler works,
+as long as it builds with `-ffp-contract=off`.
+
 ```mermaid
 flowchart LR
   lidar["Viam lidar(s)"] --> slam["builtin SLAM"]

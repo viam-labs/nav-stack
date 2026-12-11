@@ -39,8 +39,14 @@ jobs:
           args: format --check
 
   test:
-    name: Test
-    runs-on: ubuntu-24.04
+    # Both robot architectures: nav-stack's hottest loops are compiled C
+    # (src/native), and the tests hold them to what the NumPy code did.
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       # actions/checkout@v7.0.1
@@ -59,6 +65,10 @@ jobs:
       # Catches syntax errors in files no test imports, such as the entrypoint.
       - name: Compile
         run: python -m compileall -q .
+
+      # nav-stack's C routines, built as the module's build.sh builds them.
+      - name: Build the C routines
+        run: src/native/build.sh
 
       # An explicit timeout so a test blocked on hardware that isn't there
       # fails fast instead of holding the runner until the job timeout.

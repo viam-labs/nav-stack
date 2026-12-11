@@ -58,8 +58,9 @@
   "entrypoint": "run.sh",
   "first_run": "setup.sh",
   "build": {
+    "setup": "./scripts/build_setup.sh",
     "build": "./build.sh",
     "path": "module.tar.gz",
-    "arch": ["linux/amd64", "linux/arm64"]
+    "arch": ["linux/amd64", "linux/arm64", "darwin/arm64"]
   }
 }

@@ -8,6 +8,7 @@ from typing import List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from .. import native
 from ..geom import conversions as conv
 from ..nav.localize.global_localize import (
     OccupancyMap,
@@ -123,41 +124,38 @@ def _candidate_scores_with_coverage(
 
     The engine calls this at ~10 Hz from a background thread; a Python loop
     over thousands of candidates starved the module event loop (nav drive
-    RPCs were timing out), so all candidates are scored with numpy at once.
+    RPCs were timing out), so all candidates are counted at once, in C,
+    without holding Python's interpreter lock.
     """
     c = math.cos(yaw)
     s = math.sin(yaw)
     rx = c * scan_xy[:, 0] - s * scan_xy[:, 1]
     ry = s * scan_xy[:, 0] + c * scan_xy[:, 1]
 
-    # (n_candidates, n_points)
-    wx = cand_x[:, None] + rx[None, :]
-    wy = cand_y[:, None] + ry[None, :]
-
-    grid = occ_map.grid
-    height, width = grid.shape
-    res = occ_map.resolution
-    cols = np.floor((wx - occ_map.origin_x) / res).astype(np.int32)
-    rows = np.floor((wy - occ_map.origin_y) / res).astype(np.int32)
-    inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
-    rows_c = np.clip(rows, 0, height - 1)
-    cols_c = np.clip(cols, 0, width - 1)
-
-    cells = grid[rows_c, cols_c]
-    hits = occupied_lookup[rows_c, cols_c] & inside
-    # Any mapped cell that is not itself a wall counts against the beam that
-    # ends there, including the mid-probability band the map has only seen
-    # through once (leaving it out let a heading 30° wrong score 0.9 on the
-    # few beams that still crossed a wall) and the inflated ring around a
-    # wall (a beam there is near a wall, +1 - 0.7, which is the gradient
-    # that pulls the peak onto the wall cells themselves).
-    free = (cells >= 0) & (cells < 50) & inside
-    known = hits | free
+    # Per candidate, the endpoints at cell floor((cand + r - origin) / res)
+    # that land on a wall of the lookup (hits) and on a mapped cell under 50
+    # (free), in C (native/scan_score.c). Any mapped cell that is not itself
+    # a wall counts against the beam that ends there, including the
+    # mid-probability band the map has only seen through once (leaving it
+    # out let a heading 30° wrong score 0.9 on the few beams that still
+    # crossed a wall) and the inflated ring around a wall (a beam there is
+    # near a wall, +1 - 0.7, which is the gradient that pulls the peak onto
+    # the wall cells themselves). Endpoints off the grid count for neither.
+    hits, free, n_known = native.scan_counts(
+        occ_map.grid,
+        occupied_lookup,
+        occ_map.origin_x,
+        occ_map.origin_y,
+        occ_map.resolution,
+        rx,
+        ry,
+        cand_x,
+        cand_y,
+    )
 
     total = scan_xy.shape[0]
-    n_known = known.sum(axis=1)
     denom = np.maximum(n_known, 1)
-    scores = (hits.sum(axis=1) - 0.7 * free.sum(axis=1)) / denom
+    scores = (hits - 0.7 * free) / denom
     coverage = n_known / float(max(total, 1))
     min_points = max(min_known_points, int(total * min_known_ratio))
     scores[n_known < min_points] = float("-inf")
