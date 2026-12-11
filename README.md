@@ -238,7 +238,7 @@ were at the table's height.
 | `slam_params` | SLAM | Advanced map/scan tuning keys (merged into engine defaults) |
 | `max_linear_velocity` | Nav | Forward/backward speed cap in m/s (default `0.6`). This is along the base's forward axis whatever its frame convention — Viam `linear.y` on a standard Y-forward base. Every navigation command, including backups and the simple `go_to_*` commands, is clamped to it. Legacy name `max_vel_x` is still accepted; `max_linear_velocity` wins if both are set |
 | `robot_radius`, `max_vel_theta`, … | Nav | Top-level footprint / velocity limits. Without a rectangular footprint, `robot_radius` sizes the collision guard's body (a `2 × robot_radius` square), and the live "path blocked" check samples a 0.10 m band around the route |
-| `kinematics`, `max_vel_y`, `slide_max_m` | Nav | How the base moves: `differential` (default), `crab` or `omni`, with the sideways speed cap and how far from the goal a sideways base slides instead of turning. See [Bases that move sideways](#bases-that-move-sideways) |
+| `kinematics`, `max_vel_y`, `slide_max_m`, `min_turning_radius_m` | Nav | How the base moves: `differential` (default), `crab`, `omni` or `ackermann`, with the sideways speed cap, how far from the goal a sideways base slides instead of turning, and a car's tightest turn. See [Bases that move sideways](#bases-that-move-sideways) |
 | `clearance_m` | Nav | **Hard buffer past the body, on each side** (default `0.2` m). Same inscribed radius for the global planner costmap and the local costmap: half-width (or `robot_radius`) + `clearance_m`. Soft inflation, if any, starts outside this. Set `0` for a body-only hard disk |
 | `inflation_margin_m` | Nav | Optional soft-cost band **past the hard clearance** (additive). E.g. a 0.295 m half-width with `clearance_m: 0.2` and `inflation_margin_m: 0.05` is hard out to 0.495 m and soft out to 0.545 m |
 | `local_inflation_margin_m` | Nav | Extra soft band past the hard clearance for **live scan hits** in the rolling local costmap (additive). Unset means live hits are hard-clearance only |
@@ -351,6 +351,32 @@ locations, routes, zones, and motion.
 }
 ```
 
+#### Car-like (Ackermann) bases
+
+For bases that cannot turn in place, set `"kinematics": "ackermann"` and the
+tightest radius the base can drive (set it a little above the mechanical minimum):
+
+```json
+"kinematics": "ackermann",
+"min_turning_radius_m": 0.8
+```
+
+- **Driver contract:** nav-stack sends `SetVelocity(linear, angular)` and never sends
+  v≈0 with ω≠0, sideways velocity, or |ω/v| > 1/R. The base driver converts that to a
+  steering angle (δ = atan(L·ω/v)) and clamps at its own maximum.
+- **Motion:** navigation drives arcs. Turns it can't make on an arc (route behind,
+  tight spots, the goal heading) use multi-point turns found by a local search, and
+  stuck situations reverse instead of spinning. A hallway turnaround needs about
+  2.5 × R of corridor width. The global grid planner is unchanged, so it can route
+  into a dead end narrower than a multi-point turn; that goal then fails.
+- **Footprint guard:** required (on in normal config).
+- **Simple `go_to_*` DoCommands** are reactive (no planner): on a car they stop at the
+  position without aligning heading, and a goal inside the turning circle (e.g. closer
+  than R off to the side) can circle until the 120 s timeout. Use the navigation
+  service for those.
+- **Hardware check:** drive a full-lock circle and confirm its radius matches the
+  config; then try one hallway turnaround and one goal that needs a heading change.
+
 #### Navigation API
 
 Map-frame positions are `common.Pose` values in **millimeters** and **degrees**
@@ -395,6 +421,7 @@ wheels are:
 | `differential` (default) | forward/back and turn | skid-steer, two-wheel drive, MiR |
 | `crab` | that, or forward/back and sideways, but never sideways while turning | four-wheel steering with Ackermann and crab modes, such as an AgiBot G2 |
 | `omni` | any mix of forward, sideways and turn | mecanum, omni wheels, swerve |
+| `ackermann` | forward/back on arcs no tighter than `min_turning_radius_m`; never turns in place | car-like bases; see [Car-like (Ackermann) bases](#car-like-ackermann-bases) |
 
 A `crab` or `omni` base uses sideways motion in two places:
 
@@ -1163,8 +1190,9 @@ the current results.
 ## Scope / notes
 
 - 2D ground-robot navigation. One base per service.
-- Differential, crab (four-wheel steering) and omnidirectional kinematics
-  supported; car-like Ackermann-only bases are out of scope.
+- Differential, crab (four-wheel steering), omnidirectional and car-like
+  (Ackermann) kinematics; see "Bases that move sideways" and "Car-like
+  (Ackermann) bases" under Navigation service.
 - Multi-lidar merging for SLAM assumes roughly coplanar lidars with accurate mount
   transforms; all lidars still contribute to builtin obstacle avoidance
   regardless. Set ``"obstacles_only": true`` on a lidar (e.g. a short-range depth

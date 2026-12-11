@@ -52,11 +52,13 @@ def run_final_gate(
     # A base sliding to its goal moves sideways with no forward speed; the
     # corridor turn would read that as standing still and turn it instead.
     sliding = bool(progress.get("slide")) and abs(cmd.vy) > 1e-6
+    car = nav._guard is not None and nav._guard.cfg.min_turn_radius_m is not None  # noqa: SLF001
     if (
         corridor_yaw is not None
         and not tick.loc_hold_motion
         and not maneuvering
         and not sliding
+        and not car
     ):
         ep.escape_m.yaw_sign = math.copysign(1.0, corridor_yaw)
         if abs(corridor_yaw) >= CORRIDOR_ALIGN_RAD or cmd.vx < LIN_EPS_MPS:
