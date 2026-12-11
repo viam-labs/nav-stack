@@ -25,24 +25,7 @@ from ..geom import conversions as conv
 from ..sensors import lidar_feed
 from ..sensors.point_cloud_read import read_point_cloud
 from ..shm import imushm, pcshm
-
-
-def _sample_at(hist: list, t: float) -> tuple[float, Optional[conv.OdomReading]]:
-    """The reading at monotonic ``t``, between the two around it in ``hist``."""
-    after = next((k for k, (when, _r) in enumerate(hist) if when >= t), None)
-    if after is None:
-        return hist[-1]
-    if after == 0:
-        return hist[0]
-    (t0, r0), (t1, r1) = hist[after - 1], hist[after]
-    if r0.pose is None or r1.pose is None or t1 <= t0:
-        return t1, r1
-    a = (t - t0) / (t1 - t0)
-    step = conv.compose_poses(conv.invert_pose(r0.pose), r1.pose)
-    pose = conv.compose_poses(
-        r0.pose, conv.Pose2D(a * step.x, a * step.y, a * step.theta)
-    )
-    return t, replace(r1, pose=pose)
+from .odom_samples import sample_at as _sample_at
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -132,6 +115,7 @@ class BuiltinSensors:
         # Lidars whose gRPC read is still in flight. That is not a dropout.
         self._lidar_pending: set[str] = set()
         # Last per-sensor scans, including depth cameras left out of the match.
+        self._odom_taken_at: Optional[float] = None
         self._mapping_frames: list = []
         # One gRPC read of every lidar together, in flight between turns:
         # (future, when it was sent, lidar names). One at a time, so a dead
@@ -904,16 +888,28 @@ class BuiltinSensors:
             read[0].cancel()
         self._parse_pool.shutdown(wait=False, cancel_futures=True)
 
+    def odom_taken_at(self) -> Optional[float]:
+        """When the reading ``get_odom`` last returned was taken, if the sampler read it.
+
+        The sampler reads on its own clock, so a reading can be up to a
+        sampler period old when it is handed over.
+        """
+        return self._odom_taken_at
+
     def get_odom(self) -> Optional[conv.OdomReading]:
         # Prefer wheel/movement odometry when configured. IMU shm is a fallback
         # for IMU-only setups; it must not starve a velocity-only wheeled sensor
         # or skip the dedicated heading_sensor merge.
+        self._odom_taken_at = None
         if self._movement is not None:
             sample = (
                 self._take_sample()
                 if self._sample_hz > 0.0
                 else self._poll_odom_wheels()
             )
+            if sample is not None and self._sample_hz > 0.0:
+                taken = self._sample_taken
+                self._odom_taken_at = None if taken is None else taken[0]
             if sample is not None:
                 headed = (
                     sample

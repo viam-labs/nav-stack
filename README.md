@@ -17,9 +17,20 @@ This module (`viam-labs:nav-stack`) provides:
 
 ## How it works
 
-SLAM and navigation run in-process over Viam APIs (lidar point clouds / shm,
+SLAM and navigation run in the module over Viam APIs (lidar point clouds / shm,
 movement sensor, `Base.SetVelocity`). No external navigation stack install is
 required.
+
+SLAM's engine (matching, painting the map, loop closure, repairs) runs in a
+process of its own, started by the module. Its work is heavy and, in the
+module's process, held Python's interpreter lock against navigation's control
+loop and the Viam API: replaying a 3D-lidar load, navigation's control step,
+usually under 10 ms, took up to 0.37 s, and up to 0.08 s with SLAM in its own
+process (`tools/bench_nav_latency.py`). The module still reads the sensors and sends
+the scans and odometry over; navigation's pose is SLAM's last pose plus the
+odometry read since, worked out in the module, so it never waits on SLAM. If
+SLAM's process dies, the module starts it again on the same map. The
+simulator keeps SLAM in the module.
 
 ```mermaid
 flowchart LR
@@ -1121,6 +1132,20 @@ Tracking runs both as replayed and with a navigation goal in flight.
 
 The baselines are kept next to the dataset, not in this repo. A replay is
 deterministic on one machine, so a change in a number is a change in the code.
+
+How long navigation's control loop waits on SLAM is measured by replaying a
+run in real time, with SLAM's threads (or its process) running, beside a loop
+doing navigation's per-step work at 10 Hz. It reports the gaps between the
+loop's steps (on a robot, how long the base runs on its last command), the
+step's own time, how much SLAM got done, and the error of the poses navigation
+used. `--lidar3d` gives each scan point a column of heights so SLAM does its
+per-height work, as for a 3D lidar; `--no-slam` is the control run. Run it on
+two checkouts to compare them; real-time runs differ a little from run to run.
+
+```bash
+python tools/bench_nav_latency.py --sequence mapping --seconds 200 --speed 3 \
+    --lidar3d --heights 96 --keep 1.0 --out result.json
+```
 
 Off the robot, install the CPU runtime first with `pip install onnxruntime`;
 `requirements-vision.txt` lists only the OpenVINO build. The weights are
