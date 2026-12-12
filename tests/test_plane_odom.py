@@ -215,27 +215,58 @@ class _Scan:
         return self.cloud_xyz[:, :2]
 
 
-class _Robot:
-    """Sensors of a robot driving ``path`` whose wheels report ``scale`` of its motion."""
+_NOW = [1000.0]
+TICK_S = 0.1
 
-    def __init__(self, path, *, scale: float = 1.0, three_d: bool = True):
+
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch):
+    """A clock the robots below advance by ``TICK_S`` on every scan."""
+    _NOW[0] = 1000.0
+    monkeypatch.setattr(plane_odom.time, "monotonic", lambda: _NOW[0])
+
+
+class _Robot:
+    """Sensors of a robot driving ``path`` whose wheels report ``scale`` of its motion.
+
+    ``bias(i)`` is what the wheels add to step ``i`` on top (x, y, turn) and
+    ``lean`` the roll and pitch its orientation sensor reports.
+    """
+
+    def __init__(
+        self,
+        path,
+        *,
+        scale: float = 1.0,
+        three_d: bool = True,
+        bias=None,
+        lean=None,
+        poses: bool = True,
+        heading: Optional[str] = "wheels",
+    ):
         self.path, self.scale, self.three_d = path, scale, three_d
+        self.bias, self.lean, self.poses, self.heading = bias, lean, poses, heading
         self.i = 0
         self.rng = np.random.default_rng(0)
         self.wheel = conv.Pose2D(0.0, 0.0, 0.0)
         self.extra = "passed through"
+        self.last = None
 
     def advance(self):
         true = _motion(self.path[self.i], self.path[self.i + 1])
+        extra = self.bias(self.i) if self.bias else (0.0, 0.0, 0.0)
         self.wheel = conv.compose_poses(
             self.wheel,
             conv.Pose2D(
-                true.x * self.scale, true.y * self.scale, true.theta * self.scale
+                true.x * self.scale + extra[0],
+                true.y * self.scale + extra[1],
+                true.theta * self.scale + extra[2],
             ),
         )
         self.i += 1
 
     def get_scan(self, max_age_s: float = 2.0, *, fresh: bool = False):
+        _NOW[0] += TICK_S
         cloud = _room_cloud(
             self.path[self.i], self.rng, n=6000 if self.three_d else 800
         )
@@ -244,9 +275,23 @@ class _Robot:
         return _Scan(cloud)
 
     def get_odom(self):
-        return conv.OdomReading(
-            0.1, 0.0, 0.0, pose=self.wheel, heading_rad=1.0, yaw_integrated=5.0
+        # A heading sensor reads in its own frame: the wheels' heading, or the true one.
+        heading = {
+            "wheels": self.wheel.theta + 1.0,
+            "true": self.path[self.i].theta + 1.0,
+            None: None,
+        }[self.heading]
+        self.last = conv.OdomReading(
+            0.1,
+            0.0,
+            0.0,
+            pose=self.wheel if self.poses else None,
+            heading_rad=heading,
+            yaw_integrated=5.0,
+            roll=None if self.lean is None else self.lean[0],
+            pitch=None if self.lean is None else self.lean[1],
         )
+        return self.last
 
 
 def _drive(robot, sensors):
@@ -287,6 +332,23 @@ def test_slam_s_odometry_is_the_lidar_s_when_the_wheels_slip():
     assert odom.vx == 0.1 and odom.heading_rad is None and odom.yaw_integrated is None
 
 
+def test_velocities_alone_are_read_along_the_robot_s_forward_axis():
+    # No pose from the odometry, Viam's axes (Y forward, X right): 0.4 m/s ahead.
+    class Twists:
+        def get_scan(self, *a, **k):
+            _NOW[0] += TICK_S
+            return None
+
+        def get_odom(self):
+            return conv.OdomReading(0.0, 0.4, 0.0)
+
+    sensors = _wrapped(Twists())
+    for _ in range(11):
+        sensors.get_scan()
+        sensors.get_odom()
+    assert sensors._own == pytest.approx([0.4, 0.0, 0.0], abs=1e-9)  # noqa: SLF001
+
+
 def test_the_pose_does_not_jump_when_lidar_odometry_takes_over():
     path = _path()
     robot = _Robot(path)
@@ -298,16 +360,12 @@ def test_the_pose_does_not_jump_when_lidar_odometry_takes_over():
     )
 
 
-def test_a_2d_lidar_is_left_alone_unless_asked_for():
+def test_on_registers_a_2d_lidar_all_the_time():
     path = _path()
-    robot = _Robot(path, scale=0.7, three_d=False)
-    sensors = _wrapped(robot)
-    _pose, odom = _drive(robot, sensors)
-    assert odom.heading_rad == 1.0 and not sensors.status()["active"]
     robot = _Robot(path, scale=0.7, three_d=False)
     sensors = _wrapped(robot, mode="on")
     pose, _odom = _drive(robot, sensors)
-    assert sensors.status()["active"]
+    assert sensors.status()["active"] and not sensors.status()["watching"]
     assert math.hypot(pose.x - path[-2].x, pose.y - path[-2].y) < 0.06
 
 
@@ -339,6 +397,185 @@ def test_between_frames_the_robot_s_own_motion_carries_on():
     after = sensors.get_odom()
     moved = _motion(before.pose, after.pose)
     assert math.hypot(moved.x, moved.y) > 0.5 * math.hypot(true.x, true.y)
+
+
+# -- a 2D lidar under auto: the wheels lead, the lidar watches them -----------
+
+
+def _line(steps: int, step_m: float = 0.04):
+    """Straight along the room's middle, 0.4 m/s at ``TICK_S``."""
+    return [conv.Pose2D(1.5 + step_m * i, 3.5, 0.0) for i in range(steps + 1)]
+
+
+def _watch_drive(robot, sensors):
+    """Every reading handed on over the robot's path, and the status after each."""
+    out = []
+    for _ in range(len(robot.path) - 1):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        out.append((sensors.get_odom(), robot.last, dict(sensors.status())))
+        robot.advance()
+    return out
+
+
+def test_a_2d_lidar_with_good_wheels_only_watches():
+    robot = _Robot(_path(), three_d=False)
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    # Every reading is the robot's own, untouched.
+    assert all(handed is raw for handed, raw, _status in seen)
+    status = sensors.status()
+    assert status["watching"] and not status["active"] and status["slips"] == 0
+    # It looks at five scans a second, not all ten.
+    assert 0.4 * len(seen) < status["frames"] < 0.6 * len(seen)
+
+
+def test_wheels_a_little_short_or_long_are_not_slip():
+    # 8% too much travel and turning is ordinary wheel odometry.
+    robot = _Robot(_path(), scale=1.08, three_d=False)
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    assert sensors.status()["slips"] == 0
+    assert all(handed is raw for handed, raw, _status in seen)
+
+
+def test_wheels_that_report_turning_that_does_not_happen_hand_over_to_the_lidar():
+    # IILABS 3D's wheel-slip run: 6 degrees a second of turning the robot does not do.
+    spin = math.radians(6.0) * TICK_S
+    path = _line(100)
+    robot = _Robot(path, three_d=False, bias=lambda i: (0.0, 0.0, spin))
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    status = sensors.status()
+    assert status["slip"] and status["active"] and status["slips"] == 1
+    began = next(i for i, (_h, _r, st) in enumerate(seen) if st["slip"])
+    assert began * TICK_S < 2.0
+    # From then on the heading handed on stays put; the wheels' own turned on.
+    handed = [h.pose.theta for h, _r, _st in seen]
+    assert abs(conv.normalize_angle(handed[-1] - handed[began])) < math.radians(1.5)
+    assert abs(robot.last.pose.theta) > math.radians(50.0)
+    # Nothing jumped when the lidar took over.
+    steps = [
+        _motion(a.pose, b.pose) for (a, _r, _s), (b, _r2, _s2) in zip(seen, seen[1:])
+    ]
+    assert max(math.hypot(m.x, m.y) for m in steps) < 0.08
+    assert max(abs(m.theta) for m in steps) < math.radians(2.0)
+    assert seen[-1][0].heading_rad is None and seen[-1][0].vx == 0.1
+
+
+def test_wheels_spinning_in_place_hand_over_to_the_lidar():
+    # The robot stands still against something; its wheels report 0.3 m/s.
+    still = [conv.Pose2D(5.0, 3.5, 0.3)] * 81
+    robot = _Robot(still, three_d=False, bias=lambda i: (0.03, 0.0, 0.0))
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    assert sensors.status()["slip"]
+    first, last = seen[0][0].pose, seen[-1][0].pose
+    assert math.hypot(last.x - first.x, last.y - first.y) < 0.35
+    wheels = robot.last.pose
+    assert math.hypot(wheels.x, wheels.y) > 2.0
+
+
+def test_after_the_slip_the_robot_s_own_odometry_carries_on_from_there():
+    spin = math.radians(6.0) * TICK_S
+    path = _line(200, 0.03)
+    robot = _Robot(
+        path, three_d=False, bias=lambda i: (0.0, 0.0, spin if 40 <= i < 80 else 0.0)
+    )
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    status = sensors.status()
+    assert status["slips"] == 1 and not status["slip"] and not status["active"]
+    slipping = [st["slip"] for _h, _r, st in seen]
+    assert not any(slipping[:40]) and any(slipping[40:90]) and not any(slipping[-20:])
+    # Before the slip the readings are the robot's own; after it they move as
+    # the robot's own do, from where the lidar left the pose.
+    assert all(handed is raw for handed, raw, _st in seen[:40])
+    for (a, ra, _sa), (b, rb, _sb) in zip(seen[-20:], seen[-19:]):
+        got, own = _motion(a.pose, b.pose), _motion(ra.pose, rb.pose)
+        assert (got.x, got.y, got.theta) == pytest.approx(
+            (own.x, own.y, own.theta), abs=1e-9
+        )
+    # Of the 24 degrees the wheels invented, only what passed before the lidar took over is left.
+    assert abs(seen[-1][0].pose.theta) < math.radians(9.0)
+    assert abs(robot.last.pose.theta) > math.radians(20.0)
+    steps = [
+        _motion(a.pose, b.pose) for (a, _r, _s), (b, _r2, _s2) in zip(seen, seen[1:])
+    ]
+    assert max(abs(m.theta) for m in steps) < math.radians(2.0)
+
+
+def test_what_moves_around_a_parked_robot_is_not_slip():
+    # The wheels report nothing; the room slides past the lidar (an elevator's doors, a crowd).
+    drift = [conv.Pose2D(5.0 + 0.02 * i, 3.5, 0.0) for i in range(81)]
+    robot = _Robot(drift, scale=0.0, three_d=False)
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    assert sensors.status()["slips"] == 0
+    assert all(handed is raw for handed, raw, _st in seen)
+
+
+def test_one_wild_registration_is_not_slip():
+    # A slow robot; from one scan on the lidar's pose sits 15 cm aside (a
+    # registration gone wrong, or a knock): one frame's disagreement, however
+    # large, is not wheels slipping.
+    wheels = _line(100, 0.01)
+    path = [
+        conv.Pose2D(p.x, p.y + (0.15 if i >= 50 else 0.0), 0.0)
+        for i, p in enumerate(wheels)
+    ]
+    robot = _Robot(path, three_d=False)
+    robot.advance = lambda: _advance_by(robot, wheels)
+    sensors = _wrapped(robot)
+    _watch_drive(robot, sensors)
+    assert sensors.status()["slips"] == 0
+
+
+def _advance_by(robot, wheels):
+    """The wheels follow ``wheels`` while the scans come from ``robot.path``."""
+    robot.wheel = conv.compose_poses(
+        robot.wheel, _motion(wheels[robot.i], wheels[robot.i + 1])
+    )
+    robot.i += 1
+
+
+def test_a_heading_sensor_that_is_right_leads_and_there_is_no_slip():
+    # The wheels' own heading drifts, but SLAM turns by the heading sensor, which does not.
+    spin = math.radians(6.0) * TICK_S
+    robot = _Robot(
+        _line(100), three_d=False, bias=lambda i: (0.0, 0.0, spin), heading="true"
+    )
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    assert sensors.status()["slips"] == 0
+    assert all(handed is raw for handed, raw, _st in seen)
+
+
+def test_a_robot_whose_odometry_reports_no_pose_is_not_watched():
+    robot = _Robot(_path(), three_d=False, poses=False)
+    sensors = _wrapped(robot)
+    seen = _watch_drive(robot, sensors)
+    assert all(handed is raw for handed, raw, _st in seen)
+    assert not sensors.status()["watching"] and sensors.status()["frames"] == 0
+
+
+def test_on_a_slope_a_2d_lidar_s_scans_are_not_used():
+    # Pitched 10 degrees, a 2D lidar sees floor ahead: the wheels carry the pose.
+    path = _line(60)
+    robot = _Robot(path, three_d=False, lean=(0.0, math.radians(10.0)))
+    sensors = _wrapped(robot, mode="on")
+    pose, _odom = _drive(robot, sensors)
+    assert sensors.status()["frames"] == 0
+    assert math.hypot(pose.x - path[-2].x, pose.y - path[-2].y) < 1e-6
+    # Under auto the same robot is not judged to be slipping, whatever the scans say.
+    robot = _Robot(
+        path,
+        three_d=False,
+        lean=(0.0, math.radians(10.0)),
+        bias=lambda i: (0.03, 0.0, 0.0),
+    )
+    sensors = _wrapped(robot)
+    _watch_drive(robot, sensors)
+    assert sensors.status()["slips"] == 0
 
 
 # -- the robot's lean ---------------------------------------------------------

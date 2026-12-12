@@ -27,7 +27,7 @@ patches and only x, y and yaw are solved for:
 On those recordings, with no loop closure and no IMU, the pose stayed
 within 1.3-2.4 cm of ground truth (rms) on every run on level floor, with
 wheel odometry as the guess or with none; fed to SLAM as its odometry,
-mapping came out at 1-3 cm and localizing at 2-3.5 cm on the runs that had
+mapping came out at 2-4 cm and localizing at 2-3.5 cm on the runs that had
 failed. A 15 degree ramp needs the robot's tilt (``tilt``): 11 cm without,
 0.8 cm with the IMU's roll and pitch.
 
@@ -35,7 +35,14 @@ A 2D lidar is the one-layer case (``flat=True``): each cell keeps a wall
 segment, a line fitted to its points in the floor plane.
 
 :class:`OdometryFromLidar` wraps SLAM's sensors so the engine's odometry is
-this pose chain; the engine itself is unchanged.
+this pose chain; the engine itself is unchanged. For a 3D lidar it always
+is. For a 2D lidar it is only while the wheels slip (unless asked for all
+the time): one layer of points gives a noisier chain than good wheels do
+(LILocBench: 2.5-4.5 cm over a second against the wheels' 1.1-1.5), and
+SLAM localized 0.5-2 cm worse following it there. So the lidar odometry
+watches the wheels and takes over when the two disagree the way slipping
+wheels do; on the same dataset's 2D lidar the wheel-slip run then maps at
+2.3 cm where it ended 6.4 m off, and the office recordings are untouched.
 """
 
 from __future__ import annotations
@@ -47,6 +54,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from ..config import BASE_VELOCITY_Y_FORWARD
 from ..geom import conversions as conv
 
 VOXEL_M = 0.4
@@ -267,6 +275,12 @@ class PlaneOdometry:
         """Where the chain stands, before the first frame."""
         self.pose = np.array([pose.x, pose.y, pose.theta], dtype=float)
 
+    def carry(self, motion: np.ndarray) -> None:
+        """Move the chain by ``motion`` (body axes) without a frame: one that is not to be trusted."""
+        self.pose = _compose(self.pose, np.asarray(motion, dtype=float))
+        self.pose[2] = conv.normalize_angle(float(self.pose[2]))
+        self._last_motion = np.asarray(motion, dtype=float).copy()
+
     def step(
         self,
         points: np.ndarray,
@@ -382,6 +396,7 @@ def _level(points: np.ndarray, roll: float, pitch: float) -> np.ndarray:
 
 # Fewer points than this in a frame and it is not registered.
 _MIN_FRAME_POINTS = 200
+_MIN_FLAT_POINTS = 30
 # The most the robot's own odometry may report between two frames.
 _MAX_OWN_STEP_M = 1.0
 _MAX_OWN_STEP_RAD = math.radians(60.0)
@@ -396,6 +411,56 @@ _TILT_APPLY_RAD = math.radians(1.5)
 _TILT_LEVEL_TAU_S = 60.0
 # A cloud whose heights span less than this is a 2D lidar's.
 _PLANAR_SPAN_M = 0.05
+# A 2D lidar on a slope sees the floor ahead and walls at other heights (on
+# IILABS 3D's ramp its odometry was 7.5 cm a second off where the wheels were
+# 1.9): past this lean its scans are not registered and the robot's own
+# odometry carries the chain.
+_FLAT_MAX_LEAN_RAD = math.radians(2.0)
+
+# -- a 2D lidar under ``auto``: the wheels lead, the lidar watches them -----
+# On a robot with good wheels a 2D lidar's odometry is the noisier of the two
+# (LILocBench, over one second: 2.5-4.5 cm against the wheels' 1.1-1.5 cm),
+# and SLAM localized 0.5-2 cm worse following it. So SLAM keeps the robot's
+# own odometry, untouched, and the lidar odometry runs beside it at this
+# period, looking for slip.
+_WATCH_PERIOD_S = 0.2
+# Slip is the two disagreeing steadily and by a large share of what the wheels
+# report: leaky sums of the disagreement (lidar motion less own motion, frame
+# by frame) against leaky sums of the own motion's size.
+#   Heading, over ``_SLIP_TURN_TAU_S``: more than ``_SLIP_TURN_RAD`` and more
+#     than ``_SLIP_SHARE`` of the turning the wheels report. On IILABS 3D's
+#     wheel-slip run the wheels report 2 to 6 degrees a second of turning that
+#     does not happen, 240 degrees in 40 s.
+#   Travel, over ``_SLIP_TRAVEL_TAU_S``: more than ``_SLIP_TRAVEL_M`` and more
+#     than ``_SLIP_SHARE`` of the distance the wheels report: wheels spinning
+#     against something, or on a slick floor.
+# Across 22 recordings (LILocBench, OpenLORIS office, IILABS 3D's Hokuyo;
+# 2026-12-12) the heading rule holds on 87% of the wheel-slip run, on 0.1% of
+# one other mecanum run and on no office run; the travel rule on none but
+# 0.1% of the elevator ride. A lidar that lags the wheels by 0.1 s disagrees
+# with them by a few cm and degrees whenever the robot speeds up or turns,
+# but by a small share of the motion, and it passes.
+_SLIP_TURN_TAU_S = 3.0
+_SLIP_TURN_RAD = math.radians(4.0)
+_SLIP_TRAVEL_TAU_S = 1.0
+_SLIP_TRAVEL_M = 0.08
+_SLIP_SHARE = 0.5
+# Slip is wheels doing something the robot does not: it is only looked for
+# while the wheels report motion (these sums of it, a slow crawl), so a door
+# closing or people passing a parked robot cannot read as slip.
+_SLIP_MOVING_M = 0.03
+_SLIP_MOVING_RAD = math.radians(2.0)
+# One frame adds no more disagreement than the motion the wheels report in it
+# (or these rates, for a robot that turns or slides while its wheels report
+# less): a single wild registration, 12 cm in one frame on a ramp, then counts
+# for one frame's worth and passes.
+_SLIP_FLOOR_M_S = 0.05
+_SLIP_FLOOR_RAD_S = math.radians(2.0)
+# The rule must hold on this many frames in a row (one bad registration is
+# not slip). Slip is over once both sums have stayed under half their marks
+# for ``_SLIP_CALM_S``.
+_SLIP_FRAMES = 2
+_SLIP_CALM_S = 2.0
 
 
 def _pose_array(pose: conv.Pose2D) -> np.ndarray:
@@ -406,21 +471,38 @@ class OdometryFromLidar:
     """SLAM's sensors, with the odometry they report replaced by lidar odometry.
 
     The engine reads a scan, then the odometry, on every turn of its loop.
-    Each new scan from a 3D lidar is registered (:class:`PlaneOdometry`) from
-    the motion the robot's own odometry reports since the last one; the
-    odometry handed on is the registered pose with the robot's own motion
-    since that scan added, so between frames, and whenever there is no frame
-    to register, the robot's odometry carries on from the last registered
-    pose. The twist is the robot's own. Everything else is the wrapped
-    sensors'.
+    Each new scan is registered (:class:`PlaneOdometry`) from the motion the
+    robot's own odometry reports since the last one; the odometry handed on
+    is the registered pose with the robot's own motion since that scan added,
+    so between frames, and whenever there is no frame to register, the
+    robot's odometry carries on from the last registered pose. The twist is
+    the robot's own. Everything else is the wrapped sensors'.
 
-    ``mode``: ``auto`` registers 3D lidars only, ``on`` 2D lidars too.
+    ``mode``: under ``on`` every lidar is registered. Under ``auto`` a 3D lidar
+    is, and a 2D lidar only watches: the robot's own odometry is handed on
+    untouched until it and the lidar disagree the way slipping wheels do, the
+    lidar's motion is handed on while that lasts, and the robot's own motion
+    again after it (from where the lidar left the pose, so nothing jumps). A
+    robot whose odometry reports no pose (velocities only) is not watched.
+
+    ``y_forward``: the robot's velocities have Y forward and X right (Viam's
+    convention) rather than X forward and Y left.
     """
 
-    def __init__(self, inner, *, mode: str, z_min: float, z_max: float, log=None):
+    def __init__(
+        self,
+        inner,
+        *,
+        mode: str,
+        z_min: float,
+        z_max: float,
+        y_forward: bool = False,
+        log=None,
+    ):
         self._inner = inner
         self._mode = str(mode)
         self._z = (float(z_min), float(z_max))
+        self._y_forward = bool(y_forward)
         self._log = log
         self._odometry: Optional[PlaneOdometry] = None
         self._last_scan = None
@@ -430,10 +512,28 @@ class OdometryFromLidar:
         self._own = np.zeros(3)
         self._own_at: Optional[float] = None
         self._own_at_frame: Optional[np.ndarray] = None
+        self._frame_at: Optional[float] = None
         self._last_yaw_integrated: Optional[float] = None
+        # A heading sensor leads the chain's yaw from the first reading that has one.
+        self._heading_led = False
+        self._last_heading: Optional[float] = None
+        self._last_pose: Optional[np.ndarray] = None
         self._level: Optional[np.ndarray] = None
         self._level_at = 0.0
         self._active = False
+        # Watching for slip (a 2D lidar under ``auto``).
+        self._watch = False
+        self._slip = False
+        self._slips = 0
+        self._hot = 0
+        self._calm_at: Optional[float] = None
+        self._turn_off = 0.0
+        self._turn_own = 0.0
+        self._travel_off = np.zeros(2)
+        self._travel_own = 0.0
+        # The pose handed on at the last frame, once slip has been seen;
+        # until then the robot's own odometry goes through untouched.
+        self._out_at_frame: Optional[np.ndarray] = None
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -451,17 +551,23 @@ class OdometryFromLidar:
         scan, self._pending = self._pending, None
         if scan is not None:
             self._register(scan, raw)
-        if not self._active or self._odometry is None:
+        if self._odometry is None:
+            return raw
+        if self._watch:
+            base = self._out_at_frame
+        else:
+            base = self._odometry.pose if self._active else None
+        if base is None:
             return raw
         since = _compose(_inverse(self._own_at_frame), self._own)
-        pose = _compose(self._odometry.pose, since)
+        pose = _compose(base, since)
         out = conv.Pose2D(
             float(pose[0]), float(pose[1]), conv.normalize_angle(float(pose[2]))
         )
         if raw is None:
             return conv.OdomReading(0.0, 0.0, 0.0, pose=out)
         # The heading and gyro sums describe the robot's own odometry, which
-        # the pose no longer is.
+        # the pose no longer is (the chain's yaw already follows them).
         return dataclasses.replace(raw, pose=out, heading_rad=None, yaw_integrated=None)
 
     def status(self) -> dict:
@@ -469,6 +575,9 @@ class OdometryFromLidar:
         return {
             "mode": self._mode,
             "active": bool(self._active),
+            "watching": bool(self._watch),
+            "slip": bool(self._slip),
+            "slips": int(self._slips),
             "frames": 0 if odo is None else odo.frames,
             "held": 0 if odo is None else odo.held,
             "last_matched_points": 0 if odo is None else odo.last_matched,
@@ -477,23 +586,46 @@ class OdometryFromLidar:
         }
 
     def _follow_own(self, raw: Optional[conv.OdomReading]) -> None:
-        """Advance the robot's own odometry chain by ``raw``."""
+        """Advance the robot's own odometry chain by ``raw``, as the engine would read it."""
         now = time.monotonic()
         if raw is None:
             self._own_at = now
             return
+        heading = raw.heading_rad
+        # A heading sensor's change stands in for the odometry's own turn, as
+        # in the engine; a step no body makes is a compass snap and does not.
+        turn_by_heading = None
+        if heading is not None and self._last_heading is not None:
+            step = conv.normalize_angle(float(heading) - self._last_heading)
+            if abs(step) <= _MAX_OWN_STEP_RAD:
+                turn_by_heading = step
+        if heading is not None:
+            self._heading_led = True
         if raw.pose is not None:
-            self._own = _pose_array(raw.pose)
+            pose = _pose_array(raw.pose)
+            if not self._heading_led or self._last_pose is None:
+                self._own = pose
+            else:
+                d = _compose(_inverse(self._last_pose), pose)
+                if turn_by_heading is not None:
+                    d[2] = turn_by_heading
+                self._own = _compose(self._own, d)
+            self._last_pose = pose
         elif self._own_at is not None:
             dt = min(max(now - self._own_at, 0.0), 0.5)
             turn = float(raw.vtheta) * dt
             if raw.yaw_integrated is not None and self._last_yaw_integrated is not None:
                 turn = float(raw.yaw_integrated) - self._last_yaw_integrated
-            self._own = _compose(
-                self._own, np.array([float(raw.vx) * dt, float(raw.vy) * dt, turn])
-            )
+            if turn_by_heading is not None:
+                turn = turn_by_heading
+            if self._y_forward:
+                forward, left = float(raw.vy), -float(raw.vx)
+            else:
+                forward, left = float(raw.vx), float(raw.vy)
+            self._own = _compose(self._own, np.array([forward * dt, left * dt, turn]))
         if raw.yaw_integrated is not None:
             self._last_yaw_integrated = float(raw.yaw_integrated)
+        self._last_heading = None if heading is None else float(heading)
         self._own_at = now
 
     def _lean(self, raw: Optional[conv.OdomReading]) -> Optional[Tuple[float, float]]:
@@ -516,7 +648,7 @@ class OdometryFromLidar:
         return float(lean[0]), float(lean[1])
 
     def _frame_points(self, scan) -> Tuple[Optional[np.ndarray], bool]:
-        """``(points, flat)`` to register for ``scan``, or ``(None, _)`` to leave it."""
+        """``(points, flat)`` to register for ``scan``."""
         clouds = []
         frames_fn = getattr(self._inner, "mapping_frames", None)
         if callable(frames_fn):
@@ -537,14 +669,17 @@ class OdometryFromLidar:
             pts = clouds[0] if len(clouds) == 1 else np.vstack(clouds)
             if float(np.ptp(pts[:, 2])) > _PLANAR_SPAN_M:
                 return pts, False
-        if self._mode != "on":
-            return None, True
         return np.asarray(scan.to_points(), dtype=float), True
 
     def _register(self, scan, raw: Optional[conv.OdomReading]) -> None:
         pts, flat = self._frame_points(scan)
-        if pts is None or len(pts) < (30 if flat else _MIN_FRAME_POINTS):
+        if pts is None or len(pts) < (_MIN_FLAT_POINTS if flat else _MIN_FRAME_POINTS):
             return
+        watch = flat and self._mode != "on"
+        if watch and (raw is None or raw.pose is None):
+            # Slip is judged against wheels that report where they are.
+            return
+        now = time.monotonic()
         if self._odometry is None:
             self._odometry = PlaneOdometry(
                 z_min=self._z[0], z_max=self._z[1], flat=flat
@@ -553,25 +688,148 @@ class OdometryFromLidar:
             # pose handed on does not jump when it takes over.
             self._odometry.pose = self._own.copy()
             self._own_at_frame = self._own.copy()
+            self._watch = watch
             if self._log is not None:
                 self._log(
-                    "lidar odometry: registering "
-                    + ("2D scans" if flat else "3D frames")
-                    + " for SLAM's motion"
+                    "lidar odometry: "
+                    + (
+                        "watching 2D scans for wheel slip"
+                        if watch
+                        else "registering "
+                        + ("2D scans" if flat else "3D frames")
+                        + " for SLAM's motion"
+                    )
                 )
-        guess = None
-        if raw is not None:
-            d = _compose(_inverse(self._own_at_frame), self._own)
-            # A step the robot cannot have made between two frames is its
-            # odometry starting over, not motion.
-            if (
-                math.hypot(d[0], d[1]) <= _MAX_OWN_STEP_M
-                and abs(d[2]) <= _MAX_OWN_STEP_RAD
-            ):
-                guess = conv.Pose2D(float(d[0]), float(d[1]), float(d[2]))
-        self._odometry.step(pts, guess, tilt=self._lean(raw))
+        elif (
+            self._watch
+            and not self._slip
+            and self._frame_at is not None
+            and now - self._frame_at < _WATCH_PERIOD_S - 1e-6
+        ):
+            return
+        own = _compose(_inverse(self._own_at_frame), self._own)
+        own[2] = conv.normalize_angle(float(own[2]))
+        # A step the robot cannot have made between two frames is its
+        # odometry starting over, not motion.
+        sane = raw is not None and (
+            math.hypot(own[0], own[1]) <= _MAX_OWN_STEP_M
+            and abs(own[2]) <= _MAX_OWN_STEP_RAD
+        )
+        lean = self._lean(raw)
+        if (
+            flat
+            and lean is not None
+            and math.hypot(lean[0], lean[1]) > _FLAT_MAX_LEAN_RAD
+        ):
+            self._on_slope(own if sane else None)
+        else:
+            guess = (
+                conv.Pose2D(float(own[0]), float(own[1]), float(own[2]))
+                if sane
+                else None
+            )
+            step = self._odometry.step(pts, guess, tilt=lean)
+            if self._watch:
+                seen = np.array([step.motion.x, step.motion.y, step.motion.theta])
+                self._judge(own if sane else None, seen, now)
+            else:
+                self._active = True
         self._own_at_frame = self._own.copy()
+        self._frame_at = now
+
+    def _on_slope(self, own: Optional[np.ndarray]) -> None:
+        """A 2D scan taken on a slope: the robot's own motion carries the chain."""
+        if own is not None:
+            self._odometry.carry(own)
+            self._advance_out(own)
+        if self._slip:
+            self._end_slip("the robot is on a slope")
+        self._forget_sums()
+
+    def _advance_out(self, motion: np.ndarray) -> None:
+        if self._out_at_frame is not None:
+            self._out_at_frame = _compose(self._out_at_frame, motion)
+            self._out_at_frame[2] = conv.normalize_angle(float(self._out_at_frame[2]))
+
+    def _forget_sums(self) -> None:
+        self._turn_off = self._turn_own = self._travel_own = 0.0
+        self._travel_off = np.zeros(2)
+        self._hot = 0
+        self._calm_at = None
+
+    def _judge(self, own: Optional[np.ndarray], seen: np.ndarray, now: float) -> None:
+        """One watched frame: ``own`` and ``seen`` are the motion since the last one by the wheels and by the lidar."""
+        was_slipping = self._slip
+        if own is None:
+            # The robot's odometry started over: nothing to compare, and
+            # only the lidar knows what the robot did meanwhile.
+            self._forget_sums()
+            self._advance_out(seen)
+            return
+        dt = 0.0 if self._frame_at is None else min(max(now - self._frame_at, 0.0), 1.0)
+        fade_turn = math.exp(-dt / _SLIP_TURN_TAU_S)
+        fade_travel = math.exp(-dt / _SLIP_TRAVEL_TAU_S)
+        own_turn, own_travel = abs(float(own[2])), math.hypot(own[0], own[1])
+        most_turn = max(own_turn, _SLIP_FLOOR_RAD_S * dt)
+        off_turn = conv.normalize_angle(float(seen[2] - own[2]))
+        off_turn = min(max(off_turn, -most_turn), most_turn)
+        off_travel = seen[:2] - own[:2]
+        size = float(np.hypot(off_travel[0], off_travel[1]))
+        most_travel = max(own_travel, _SLIP_FLOOR_M_S * dt)
+        if size > most_travel:
+            off_travel = off_travel * (most_travel / size)
+        self._turn_off = fade_turn * self._turn_off + off_turn
+        self._turn_own = fade_turn * self._turn_own + own_turn
+        self._travel_off = fade_travel * self._travel_off + off_travel
+        self._travel_own = fade_travel * self._travel_own + own_travel
+        turn = abs(self._turn_off)
+        travel = float(np.hypot(self._travel_off[0], self._travel_off[1]))
+        if not self._slip:
+            moving = (
+                self._travel_own > _SLIP_MOVING_M or self._turn_own > _SLIP_MOVING_RAD
+            )
+            slipping = moving and (
+                (turn > _SLIP_TURN_RAD and turn > _SLIP_SHARE * self._turn_own)
+                or (travel > _SLIP_TRAVEL_M and travel > _SLIP_SHARE * self._travel_own)
+            )
+            self._hot = self._hot + 1 if slipping else 0
+            if self._hot >= _SLIP_FRAMES:
+                self._begin_slip(turn, travel)
+        elif turn < 0.5 * _SLIP_TURN_RAD and travel < 0.5 * _SLIP_TRAVEL_M:
+            if self._calm_at is None:
+                self._calm_at = now
+            elif now - self._calm_at >= _SLIP_CALM_S:
+                self._end_slip("the wheels and the lidar agree again")
+        else:
+            self._calm_at = None
+        if self._out_at_frame is None:
+            if self._slip:
+                # Slip seen for the first time: the pose handed on starts
+                # where the robot's own odometry stands, so nothing jumps.
+                self._out_at_frame = self._own.copy()
+        else:
+            self._advance_out(seen if was_slipping else own)
+
+    def _begin_slip(self, turn: float, travel: float) -> None:
+        self._slip = True
         self._active = True
+        self._slips += 1
+        self._hot = 0
+        self._calm_at = None
+        if self._log is not None:
+            self._log(
+                "lidar odometry: the wheels and the lidar disagree "
+                f"(heading {math.degrees(turn):.1f} deg, travel {100.0 * travel:.0f} cm): "
+                "SLAM follows the lidar's motion until they agree again"
+            )
+
+    def _end_slip(self, why: str) -> None:
+        self._slip = False
+        self._active = False
+        self._hot = 0
+        self._calm_at = None
+        if self._log is not None:
+            self._log(f"lidar odometry: {why}: SLAM follows the robot's own odometry")
 
 
 def wrap_sensors(sensors, cfg, *, log=None):
@@ -586,4 +844,9 @@ def wrap_sensors(sensors, cfg, *, log=None):
         lidars = []
     z_min = min([float(lidar.z_min) for lidar in lidars] or [-0.2])
     z_max = max([float(lidar.z_max) for lidar in lidars] or [2.0])
-    return OdometryFromLidar(sensors, mode=mode, z_min=z_min, z_max=z_max, log=log)
+    y_forward = (
+        getattr(cfg, "base_velocity_convention", "viam") in BASE_VELOCITY_Y_FORWARD
+    )
+    return OdometryFromLidar(
+        sensors, mode=mode, z_min=z_min, z_max=z_max, y_forward=y_forward, log=log
+    )
