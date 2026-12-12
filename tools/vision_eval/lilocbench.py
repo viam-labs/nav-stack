@@ -8,6 +8,7 @@ map frame shared by every sequence.
 from __future__ import annotations
 
 import bisect
+import dataclasses
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,16 @@ DEPTH_UNIT_M = 0.001
 # A frame is used only when ground truth brackets it this closely.
 MAX_GT_GAP_S = 0.25
 MAX_SCAN_GAP_S = 0.10
+
+# A run's 3D lidar (IILABS 3D) as ``lidars = (LIDAR3D,)``. Its clouds become
+# scans as SLAM makes them on a robot, with G2-Genie's settings for its Livox
+# lidars: points 0.15 to 2 m above the floor (``z_min``/``z_max``), outside
+# the robot's footprint (IILABS: 0.5 x 0.4 m), binned into 720 beams.
+LIDAR3D = "lidar3d"
+CLOUD_BAND_ABOVE_FLOOR_M = (0.15, 2.0)
+CLOUD_FOOTPRINT_M = (0.5, 0.4)
+CLOUD_RANGE_M = (0.05, 25.0)
+CLOUD_SCAN_BINS = 720
 
 
 def _quat_matrix(q: Dict[str, float]) -> np.ndarray:
@@ -148,6 +159,20 @@ class _Lidar:
     time_increment: float = 0.0
 
 
+@dataclass
+class _Cloud:
+    points: np.ndarray  # (N, 3) float32 in the lidar's frame, all frames
+    offsets: np.ndarray  # frame i is points[offsets[i]:offsets[i + 1]]
+    stamps: np.ndarray
+    x: float
+    y: float
+    z: float
+    theta: float
+    pitch: float
+    roll: float
+    floor_z: float  # the floor's height in base_link
+
+
 class LilocSequence:
     """Colour/depth frames, merged lidar scans and ground truth for one run."""
 
@@ -215,6 +240,7 @@ class LilocSequence:
         # return is moved into the robot's frame at the reference stamp.
         self.deskew: Optional[str] = None
         self._odom_cache: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._cloud: Optional[_Cloud] = None
 
     def __len__(self) -> int:
         return len(self.stamps)
@@ -290,6 +316,8 @@ class LilocSequence:
         ``which`` defaults to ``self.lidars``.
         """
         use = tuple(self.lidars if which is None else which)
+        if use == (LIDAR3D,):
+            return self._scan3d(stamp)
         if self.deskew is not None:
             return self._deskewed_scan(stamp, use)
         scans = []
@@ -379,18 +407,111 @@ class LilocSequence:
         twists = np.column_stack([raw[:, 44], raw[:, 45], raw[:, 49]])
         return raw[:, 0].copy(), poses, twists
 
+    def tilt(self, stamp: float) -> Optional[Tuple[float, float]]:
+        """The IMU's ``(roll, pitch)`` in radians at ``stamp``; ``None`` for a run without ``imu_tilt.txt``."""
+        rows = getattr(self, "_tilt_rows", None)
+        if rows is None:
+            path = self.dir / "imu_tilt.txt"
+            rows = np.loadtxt(path, ndmin=2) if path.is_file() else np.empty((0, 3))
+            self._tilt_rows = rows
+        if not len(rows):
+            return None
+        return (
+            float(np.interp(stamp, rows[:, 0], rows[:, 1])),
+            float(np.interp(stamp, rows[:, 0], rows[:, 2])),
+        )
+
     def scan_stamps(self) -> np.ndarray:
-        """Stamps of the front lidar (the replay's scan clock)."""
+        """Stamps of the front lidar, or of the 3D lidar (the replay's scan clock)."""
+        if self.lidars == (LIDAR3D,):
+            return self._load_cloud().stamps
         return self._load_lidars()[0].stamps
 
     def scan_before(self, stamp: float) -> Tuple[Optional[conv.LaserScan2D], float]:
         """Latest merged scan taken at or before ``stamp``, and when it was taken."""
-        lidars = self._load_lidars()
-        i = int(np.searchsorted(lidars[0].stamps, stamp, side="right")) - 1
+        stamps = self.scan_stamps()
+        i = int(np.searchsorted(stamps, stamp, side="right")) - 1
         if i < 0:
             return None, float("nan")
-        taken = float(lidars[0].stamps[i])
+        taken = float(stamps[i])
         return self.scan(taken), taken
+
+    # -- a 3D lidar (IILABS 3D: tools/fetch_iilabs3d.py) ---------------------
+
+    def has_cloud(self) -> bool:
+        return (self.dir / "lidar3d" / "points.npy").is_file()
+
+    def _load_cloud(self) -> "_Cloud":
+        if self._cloud is None:
+            folder = self.dir / "lidar3d"
+            spec = yaml.safe_load((folder / "spec.yaml").read_text())
+            mat = self._tf[("base_link", "lidar3d_link")]
+            # The stack's mount: yaw, then pitch, then roll (conversions.transform_lidar_to_base).
+            pitch = math.asin(max(-1.0, min(1.0, -float(mat[2, 0]))))
+            roll = math.atan2(float(mat[2, 1]), float(mat[2, 2]))
+            self._cloud = _Cloud(
+                points=np.load(folder / "points.npy", mmap_mode="r"),
+                offsets=np.load(folder / "offsets.npy"),
+                stamps=np.load(folder / "stamps.npy"),
+                x=float(mat[0, 3]),
+                y=float(mat[1, 3]),
+                z=float(mat[2, 3]),
+                theta=math.atan2(float(mat[1, 0]), float(mat[0, 0])),
+                pitch=pitch,
+                roll=roll,
+                floor_z=float(spec["floor_z_base_link_m"]),
+            )
+        return self._cloud
+
+    def _scan3d(self, stamp: float) -> Optional[conv.LaserScan2D]:
+        """The 3D cloud nearest ``stamp``, made into a scan as the stack does (io_sensors._pcd_to_scan).
+
+        Each cloud is made into a scan once (the replay asks for the latest
+        one on every tick); every call gets its own copy of the scan.
+        """
+        cloud = self._load_cloud()
+        i = int(np.argmin(np.abs(cloud.stamps - stamp)))
+        if abs(float(cloud.stamps[i]) - stamp) > MAX_SCAN_GAP_S:
+            return None
+        made = getattr(self, "_scan3d_made", None)
+        if made is None or made[0] != i:
+            made = (i, self._make_scan3d(cloud, i))
+            self._scan3d_made = made
+        return dataclasses.replace(made[1])
+
+    def _make_scan3d(self, cloud: "_Cloud", i: int) -> conv.LaserScan2D:
+        raw = np.asarray(
+            cloud.points[cloud.offsets[i] : cloud.offsets[i + 1]], dtype=float
+        )
+        band = CLOUD_BAND_ABOVE_FLOOR_M
+        z_min, z_max = cloud.floor_z + band[0], cloud.floor_z + band[1]
+        pts = conv.prepare_lidar_point_cloud(
+            raw,
+            x=cloud.x,
+            y=cloud.y,
+            z=cloud.z,
+            theta=cloud.theta,
+            pitch=cloud.pitch,
+            roll=cloud.roll,
+            z_min=z_min,
+            z_max=z_max,
+            footprint_length_m=CLOUD_FOOTPRINT_M[0],
+            footprint_width_m=CLOUD_FOOTPRINT_M[1],
+        )
+        scan = conv.points_to_scan(
+            pts,
+            angle_min=-math.pi,
+            angle_max=math.pi,
+            num_bins=CLOUD_SCAN_BINS,
+            range_min=CLOUD_RANGE_M[0],
+            range_max=CLOUD_RANGE_M[1],
+        )
+        if pts.shape[0]:
+            r = np.hypot(pts[:, 0], pts[:, 1])
+            kept = pts[(r >= CLOUD_RANGE_M[0]) & (r <= CLOUD_RANGE_M[1])]
+            scan.cloud_xy = np.ascontiguousarray(kept[:, :2], dtype=float)
+            scan.cloud_xyz = np.ascontiguousarray(kept[:, :3], dtype=float)
+        return scan
 
     def gt_pose(self, stamp: float) -> Optional[conv.Pose2D]:
         return interpolate_pose(self.gt_stamps, self.gt_poses, stamp)

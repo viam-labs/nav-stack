@@ -247,6 +247,7 @@ were at the table's height.
 | `scan_max_age_s` | SLAM | Safety cutoff for the `/scan` publish path: if the lidar reports a cache age (`get_laser_scan` `age_s`) above this, skip publishing that cycle rather than feed SLAM/builtin nav a stale, misregistered scan (default `2.0`) |
 | `scan_rate_hz` / `odom_rate_hz` | SLAM | Builtin SLAM tick rate is `max(scan_rate_hz, odom_rate_hz)` (default `10` each). Scan matching stays throttled (~3 Hz) separately. Each match searches ±0.2 m / ±8° around a pose that already fits the scan, and a coarse ±0.6 m / ±24° pass first when it does not (a skid or a spin). Idle, a drift-sized step (≤0.15 m / 8°) applies at once and a larger jump needs two agreeing frames with no rival peak. While a goal is active the same drift step applies when the pose fits (prior ≥ 0.25), the base is not turning hard, and no second wall scores within 0.08 of the winner; a larger slip is walked in at that step only from a strong lone peak (≥ 0.45). `slam_diagnostics.drive_applies` counts those |
 | `odom_sample_hz` | SLAM | Builtin SLAM reads the movement sensor in its own loop at this rate (default `20`, `0` = once per SLAM tick as before) and sums the gyro between real readings. The tick takes the newest reading, so a slow tick no longer stretches one turn-rate sample across the whole gap: on a robot whose SLAM ticked at 4.4 Hz, a turn reversed inside one 0.25–0.6 s gap had been refused as a 39° odometry jump. A step is still refused as a jump when the sampled gyro did not see that turn (an odometry pose reset, a magnetometer snap). A `heading_sensor` is read by the sampler too (unless fresh `imu_shm_name` data is used), so the tick never waits on it; read on the tick it had stalled SLAM 1.1–1.3 s at a time. `odom.sampler` in `get_status` shows the rate, whether it runs and reads the heading, heading read failures, and the longest gap between readings |
+| `plane_odometry` | SLAM | Lidar odometry: builtin SLAM takes the robot's motion from registering each lidar frame in 3D against a rolling map of small flat patches (walls, cabinet sides, pillars), solving x, y and heading; the movement sensor's motion is only the starting guess, and carries the pose between frames. `auto` (default): for 3D lidars (point clouds with height). `on`: for 2D lidars too. `off`: never. A robot whose wheels slip (mecanum wheels driving sideways, a skid) no longer drags the map with it: on IILABS 3D's recordings (Livox Mid-360, motion-capture ground truth) mapping went from 35 / 16 cm (live / final map) to 1.6 / 1.6 cm on the mecanum run and from 25 / 25 cm to 1.8 / 2.1 cm on the wheel-slip run, and localizing from 13 m lost to 3.5 cm on the wheel-slip run. Each point is compared at its own height, so `z_min`/`z_max` can stay as wide as obstacles need. Where the movement sensor reports its orientation, a frame taken on a ramp is leveled by the robot's lean first (a lean under 1.5° from where the sensor stood on level floor is left alone). About 3 ms a frame. `plane_odometry` in `get_status` shows whether it is active, frames registered, frames where the guess stood, and points matched |
 | `gyro_still_bias` | SLAM | With a movement sensor that reports wheel speed (default `true`): while the wheels report no speed and the gyro shows no real turn (under 2°/s for 0.5 s), hold the heading and learn the gyro's zero, then take that zero off every reading. Without it a parked robot's heading creeps with the gyro's bias: on a robot whose gyro read +0.068°/s at rest, SLAM's heading turned about 2° a minute and the walls drawn meanwhile came out thick and swirled. The learned zero is capped at 1°/s. Sensors without wheel speed are unchanged. `odom.gyro` in `get_status` shows `bias_deg_s`, `still` and `held_deg` (gyro turn left out while held) |
 | `control_rate_hz` | Nav | Builtin nav control rate (default `10`). Local costmap refreshes separately (`builtin.local_costmap_rate_hz`, default `10`) so follower ticks stay cheap |
 | `cmd_vel_timeout` | Nav | Seconds the control loop may go without sending a command while the robot moves before nav stops the base itself (default `1.0`, `0` = off). A Viam base keeps its last command, so a control tick that stalls otherwise leaves the robot moving: on one robot a 28 s tick kept it turning in place throughout. A lower value catches a stall sooner, but stops a robot whose loop is merely slow: with SLAM busy in the same process, one robot's loop went up to 0.67 s between commands in ordinary driving. Each stop is logged and counted in `drive.watchdog_stops` in `get_status`. A maneuver search for a turn the body cannot make where it stands (`maneuver: turn blocked ...` in the log) also runs at most 0.1 s per tick, with the robot standing still until it finishes, and gives up after 5 s |
@@ -1124,6 +1125,22 @@ run's shift against the map and corrects shifts past 0.25 s, a clock fault
 rather than a lidar's delay (`--no-restamp` keeps them as recorded,
 `--no-convert` rechecks runs already converted).
 
+For a 3D lidar and wheels that slip there is
+[IILABS 3D](https://jorgedfr.github.io/3d_lidar_slam_benchmark_at_iilab/)
+(Ribeiro et al., IEEE Access 2025): a mecanum-wheeled robot with a Livox
+Mid-360, a Hokuyo 2D lidar, an IMU and wheel odometry, with motion-capture
+ground truth in one room. Its runs include driving sideways, deliberate wheel
+slip, a 15° ramp, an elevator, and laps that leave the room.
+`tools/fetch_iilabs3d.py` lays the Livox runs out as LILocBench lays one out,
+with every 3D cloud and the IMU's roll and pitch beside them, and draws two
+maps from `nav_a_diff` (see its docstring for the download). Then
+`mapping --data ~/datasets/iilabs3d/livox_mid_360 --runs nav_a_omni --map-lidars lidar3d`
+maps a run from its 3D lidar (`--map-lidars front`: from the Hokuyo), and
+`tracking --data ~/datasets/iilabs3d/livox_mid_360_lidar3d_map --lidars lidar3d`
+localizes in the map drawn from the 3D lidar. Outside the motion-capture room
+its ground-truth driver repeats the last pose it tracked; those rows are
+dropped, so the stretches out of the room are not scored.
+
 Before a SLAM change, run the regression check. It maps `mapping`,
 `static_0` and `dynamics_0` (people walking) from scratch, and runs
 `tracking` and `challenge` (with the lost filter; the challenge with the
@@ -1162,9 +1179,9 @@ Off the robot, install the CPU runtime first with `pip install onnxruntime`;
 `requirements-vision.txt` lists only the OpenVINO build. The weights are
 fetched by hand here because setup installs nothing for vision (a robot
 fetches them itself when vision is enabled). LILocBench is licensed
-CC BY-NC-SA 4.0 (non-commercial) and OpenLORIS-Scene CC BY-ND 4.0 (no
-derived datasets may be distributed); neither is part of this repo, nor is
-anything drawn from them. See
+CC BY-NC-SA 4.0 (non-commercial), OpenLORIS-Scene CC BY-ND 4.0 (no
+derived datasets may be distributed) and IILABS 3D CC BY-SA 4.0; none is part
+of this repo, nor is anything drawn from them. See
 `python tools/eval_vision.py --help` for options, and "Measuring vision
 offline" in `src/semantic/models/README.md` for what each mode measures and
 the current results.

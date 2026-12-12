@@ -58,7 +58,7 @@ DEFAULT_QUERIES = ("dynamics_0", "lt_changes_0")
 # Every run with public ground truth after the mapping run: static, people,
 # moved furniture, both.
 TRACKING_QUERIES = ("static_0", "dynamics_0", "lt_changes_0", "lt_changes_dynamics_0")
-LIDAR_SETS = {"both": ("front", "rear"), "front": ("front",)}
+LIDAR_SETS = {"both": ("front", "rear"), "front": ("front",), "lidar3d": ("lidar3d",)}
 LOCALIZERS = {
     "engine": "the SLAM engine alone (like for like with the paper's localizers)",
     "service": "the SLAM service around it, as on a robot: startup localize and "
@@ -302,10 +302,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--lidars",
         nargs="+",
-        default=list(LIDAR_SETS),
+        default=["both", "front"],
         choices=list(LIDAR_SETS),
         help="tracking only: both lidars as the stack runs, or the front one "
-        "the dataset's map was drawn from",
+        "the dataset's map was drawn from, or a 3D lidar (IILABS 3D)",
+    )
+    ap.add_argument(
+        "--map-lidars",
+        choices=list(LIDAR_SETS),
+        default=None,
+        help="mapping only: which lidars feed SLAM (default: the run's 2D lidars, "
+        "merged as the stack runs them); results are labelled with it",
     )
     ap.add_argument(
         "--deskew",
@@ -414,11 +421,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         t0 = time.monotonic()
         for name in args.runs:
             seq = LilocSequence(args.data, name, camera=args.camera)
+            key = name
+            if args.map_lidars is not None:
+                seq.lidars = LIDAR_SETS[args.map_lidars]
+                key = f"{name} [{args.map_lidars}]"
             needs_vision = any(v.startswith("vision") for v in args.variants)
             feats = ensure_features(seq, cache) if needs_vision else None
-            report[name] = _run_mapping(seq, feats, cache, args.variants)
-            _print_mapping(name, report[name])
-        out = cache / "results_mapping.json"
+            report[key] = _run_mapping(seq, feats, cache, args.variants)
+            _print_mapping(key, report[key])
+        suffix = "" if args.map_lidars is None else f"_{args.map_lidars}"
+        out = cache / f"results_mapping{suffix}.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, indent=2))
         print(f"\n{time.monotonic() - t0:.0f} s; results written to {out}")
