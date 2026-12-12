@@ -1000,6 +1000,8 @@ class BuiltinSensors:
                 heading_rad=sample.heading_rad,
                 ax=sample.ax,
                 ay=sample.ay,
+                roll=sample.roll,
+                pitch=sample.pitch,
             )
         sample = conv.merge_odom_heading(sample, heading)
         sync = getattr(self._odom_reader, "sync_heading", None)

@@ -248,6 +248,10 @@ class OdomReading:
     # turn between two samples is the change in this, integrated at the
     # sampler's rate, not vtheta times however long the SLAM tick took.
     yaw_integrated: Optional[float] = None
+    # The body's roll and pitch (rad) where the sensor reports its orientation:
+    # how far the robot leans, on a ramp. Lidar odometry levels its frames by it.
+    roll: Optional[float] = None
+    pitch: Optional[float] = None
 
 
 def _angle_to_rad(value: float) -> float:
@@ -674,6 +678,11 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
     pose = reading.pose
     if pose is not None:
         pose = Pose2D(pose.x, pose.y, normalize_angle(pose.theta - mount_yaw_rad))
+    # A lean is a small turn about an axis in the floor plane: it rotates
+    # with the mount like any other vector.
+    roll, pitch = reading.roll, reading.pitch
+    if roll is not None and pitch is not None:
+        roll, pitch = c * roll - s * pitch, s * roll + c * pitch
     return OdomReading(
         vx,
         vy,
@@ -682,6 +691,8 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
         heading_rad=heading,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 
@@ -696,6 +707,11 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
     ax = ay = None
     if body_xy is not None:
         ax, ay = body_xy
+    # A yaw-only orientation reads as exactly level: no lean is known then.
+    rpy = _parse_euler_rpy_rad(readings)
+    roll = pitch = None
+    if rpy is not None and (rpy[0] != 0.0 or rpy[1] != 0.0):
+        roll, pitch = float(rpy[0]), float(rpy[1])
     return OdomReading(
         vx,
         vy,
@@ -704,6 +720,8 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
         heading_rad=heading_rad,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 

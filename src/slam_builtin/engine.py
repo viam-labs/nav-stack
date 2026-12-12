@@ -34,6 +34,7 @@ from . import (
     loop_closure,
     map_health,
     persistence,
+    plane_odom,
     repair,
     scan_change,
     scan_match,
@@ -159,7 +160,9 @@ class BuiltinSlamEngine:
         match_period_s: float = 0.3,
     ):
         self._cfg = cfg
-        self._sensors = sensors
+        # A 3D lidar's frames, registered one against the next, stand in for
+        # the robot's odometry (``plane_odom``); other sensors pass through.
+        self._sensors = plane_odom.wrap_sensors(sensors, cfg, log=logger)
         self._map_store = map_store
         self._logger = logger
         self._period = 1.0 / max(rate_hz, 1.0)
@@ -3457,6 +3460,7 @@ class BuiltinSlamEngine:
                 },
                 "sensor_calibration": self._calibration_status(),
                 "fine_kalman": self._fk_status(),
+                "plane_odometry": self._plane_odometry_status(),
                 "lidar_odometry": {
                     "enabled": self._lidar_odom_enabled(),
                     "accepts": self._lo_accepts,
@@ -3807,6 +3811,12 @@ class BuiltinSlamEngine:
     # One ~100 ms Livox frame taken while turning is smeared by rate * 0.1 s;
     # above this the scan still tracks the pose but is not drawn.
     _LO_MAX_INSERT_YAW_RATE = math.radians(15.0)
+
+    def _plane_odometry_status(self) -> dict:
+        fn = getattr(self._sensors, "status", None)
+        if isinstance(self._sensors, plane_odom.OdometryFromLidar) and callable(fn):
+            return fn()
+        return {"mode": "off", "active": False}
 
     def _lidar_odom_enabled(self) -> bool:
         return bool(getattr(self._cfg, "lidar_odometry", False))

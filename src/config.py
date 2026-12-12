@@ -48,6 +48,19 @@ CLOUD_FRAME_CAMERA_OPTICAL = "camera_optical"
 CLOUD_FRAMES = {CLOUD_FRAME_SENSOR, CLOUD_FRAME_CAMERA_OPTICAL}
 
 
+PLANE_ODOMETRY_MODES = ("auto", "on", "off")
+
+
+def _plane_odometry_mode(value) -> str:
+    """``plane_odometry`` as one of ``PLANE_ODOMETRY_MODES`` (true/false read as on/off)."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    mode = str(value).strip().lower()
+    if mode not in PLANE_ODOMETRY_MODES:
+        raise ValueError(f"plane_odometry must be one of {list(PLANE_ODOMETRY_MODES)}")
+    return mode
+
+
 def default_lidar_shm_name(component_name: str) -> str:
     """Match ``viam-labs:nav-stack:rplidar`` default writer name."""
     import re
@@ -898,6 +911,11 @@ class SlamConfig:
     # scans, and only paint scans that matched. Defaults on with
     # ``accel_only`` (no wheel speed); a sample with wheel speed never uses it.
     lidar_odometry: bool = False
+    # Builtin SLAM: take the robot's motion from registering each lidar frame
+    # against a rolling map of planes (``slam_builtin/plane_odom.py``), with
+    # the robot's own odometry as the starting guess. ``auto``: for 3D lidars
+    # (point clouds with height); ``on``: for 2D lidars too; ``off``: never.
+    plane_odometry: str = "auto"
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1543,6 +1561,7 @@ class SlamConfig:
             "lidar_odometry": bool(
                 d.get("lidar_odometry", imu_odom_mode == IMU_ODOM_ACCEL_ONLY)
             ),
+            "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,
