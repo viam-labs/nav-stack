@@ -527,7 +527,7 @@ def render_grid(
     are for a render of every keyframe in order (``nodes`` unset) and give
     cell for cell what the full render gives.
     """
-    from .height_bands import compress_bands, cover_bands
+    from .height_bands import compress_bands, take_bands
 
     poses = snap.poses if poses is None else poses
     pending = sorted(clears, key=lambda item: item[0])
@@ -605,7 +605,7 @@ def render_grid(
         bands_out.clear()
     if len(bands) == 1:
         return bands[0]
-    aligned = cover_bands(bands)
+    aligned = take_bands(bands)
     if bands_out is not None:
         bands_out.update(aligned)
     return compress_bands(aligned)

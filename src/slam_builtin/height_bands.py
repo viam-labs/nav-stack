@@ -9,7 +9,7 @@ grid is occupied wherever any band is occupied.
 from __future__ import annotations
 
 import math
-from typing import Dict, Iterable, Mapping, Optional
+from typing import Dict, Iterable, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -84,10 +84,8 @@ def rebase(
     )
 
 
-def cover_bands(bands: Mapping[int, LogOddsGrid]) -> Dict[int, LogOddsGrid]:
-    """Give every band the same origin and shape."""
-    if not bands:
-        return {}
+def _canvas(bands: Mapping[int, LogOddsGrid]) -> Tuple[float, float, float, int, int]:
+    """Resolution, origin and shape ``(res, x, y, height, width)`` of the canvas that holds every band."""
     res = float(next(iter(bands.values())).resolution)
     min_x = min(g.origin_x for g in bands.values())
     min_y = min(g.origin_y for g in bands.values())
@@ -95,31 +93,83 @@ def cover_bands(bands: Mapping[int, LogOddsGrid]) -> Dict[int, LogOddsGrid]:
     max_y = max(g.origin_y + g.height * g.resolution for g in bands.values())
     width = max(1, int(round((max_x - min_x) / res)))
     height = max(1, int(round((max_y - min_y) / res)))
+    return res, min_x, min_y, height, width
+
+
+def cover_bands(bands: Mapping[int, LogOddsGrid]) -> Dict[int, LogOddsGrid]:
+    """Give every band the same origin and shape."""
+    if not bands:
+        return {}
+    _res, min_x, min_y, height, width = _canvas(bands)
     return {
         band: rebase(grid, min_x, min_y, height, width) for band, grid in bands.items()
     }
 
 
+def take_bands(bands: Dict[int, LogOddsGrid]) -> Dict[int, LogOddsGrid]:
+    """:func:`cover_bands`, emptying ``bands`` as it goes.
+
+    For a caller that is done with ``bands``: each one is let go as its copy
+    is made, so the two sets never stand in memory together (eight bands of
+    a 64 m map are 52 MB a set).
+    """
+    if not bands:
+        return {}
+    _res, min_x, min_y, height, width = _canvas(bands)
+    out: Dict[int, LogOddsGrid] = {}
+    for band in list(bands):
+        out[band] = rebase(bands.pop(band), min_x, min_y, height, width)
+    return out
+
+
+def _cells_on(
+    grid: LogOddsGrid, origin_x: float, origin_y: float, height: int, width: int
+) -> np.ndarray:
+    """``grid``'s cells on that canvas: its own array when it already lies there, a copy otherwise."""
+    res = float(grid.resolution)
+    if (
+        grid.height == height
+        and grid.width == width
+        and int(round((grid.origin_x - origin_x) / res)) == 0
+        and int(round((grid.origin_y - origin_y) / res)) == 0
+    ):
+        return np.asarray(grid.log_odds, dtype=np.float32)
+    return rebase(grid, origin_x, origin_y, height, width).log_odds
+
+
 def compress_bands(bands: Mapping[int, LogOddsGrid]) -> LogOddsGrid:
-    """Occupied if any band is occupied; otherwise free if any band is free."""
-    aligned = cover_bands(bands)
-    first = next(iter(aligned.values()))
-    if len(aligned) == 1:
-        return first
-    stack = np.stack([g.log_odds for g in aligned.values()])
-    occupied = stack >= _OCC
-    free = stack <= _FREE
-    any_occ = occupied.any(axis=0)
-    any_free = free.any(axis=0)
-    out = np.zeros(first.log_odds.shape, dtype=np.float32)
-    out[any_occ] = stack.max(axis=0)[any_occ]
+    """Occupied if any band is occupied; otherwise free if any band is free.
+
+    The bands are folded in one at a time. Stacking them first (a copy of
+    every band on the shared canvas, the stack of those, and two masks as
+    large) took 150 MB for eight bands of a 64 m map, at every painted scan:
+    it was the peak of SLAM's memory when mapping with a 3D lidar.
+    """
+    if len(bands) == 1:
+        return next(iter(cover_bands(bands).values()))
+    res, min_x, min_y, height, width = _canvas(bands)
+    any_occ = np.zeros((height, width), dtype=bool)
+    any_free = np.zeros((height, width), dtype=bool)
+    top: Optional[np.ndarray] = None
+    low: Optional[np.ndarray] = None
+    for grid in bands.values():
+        cells = _cells_on(grid, min_x, min_y, height, width)
+        if top is None or low is None:
+            top, low = cells.copy(), cells.copy()
+        else:
+            np.maximum(top, cells, out=top)
+            np.minimum(low, cells, out=low)
+        any_occ |= cells >= _OCC
+        any_free |= cells <= _FREE
+    out = np.zeros((height, width), dtype=np.float32)
+    out[any_occ] = top[any_occ]
     rest = ~any_occ & any_free
-    out[rest] = stack.min(axis=0)[rest]
+    out[rest] = low[rest]
     return LogOddsGrid(
         log_odds=out,
-        resolution=first.resolution,
-        origin_x=first.origin_x,
-        origin_y=first.origin_y,
+        resolution=res,
+        origin_x=float(min_x),
+        origin_y=float(min_y),
     )
 
 
