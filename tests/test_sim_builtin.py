@@ -35,6 +35,12 @@ def test_viam_velocity_roundtrip_viam_convention():
     assert vx == pytest.approx(0.4, abs=1e-9)
     assert vy == pytest.approx(0.0, abs=1e-9)
     assert vtheta == pytest.approx(0.5, abs=1e-9)
+    # Sideways too: body left is Viam linear.x negative, and comes back as left.
+    lx, ly, ang = body_twist_to_viam_set_velocity(0.0, 0.05, 0.0, "viam")
+    assert (lx, ly) == pytest.approx((-50.0, 0.0))
+    assert viam_set_velocity_to_body_twist(lx, ly, ang, "viam") == pytest.approx(
+        (0.0, 0.05, 0.0)
+    )
 
 
 def test_sim_world_raycast_hits_walls():

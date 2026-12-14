@@ -48,7 +48,9 @@ def run_stall_watch(
             stall_scale = max(stall_scale, 4.0)
     stall_limit_s = nav._follower.motion.stall_timeout_s * stall_scale  # noqa: SLF001
     bearing_err = abs(float(progress.get("bearing_error_rad", 0.0)))
-    spinning = abs(float(cmd.vtheta)) >= 0.08 and abs(float(cmd.vx)) < translating_floor
+    # Forward and sideways speed together: a base sliding sideways translates.
+    linear = math.hypot(float(cmd.vx), float(cmd.vy))
+    spinning = abs(float(cmd.vtheta)) >= 0.08 and linear < translating_floor
 
     def _mark_progress() -> None:
         ep.last_progress_pose = pose
@@ -73,7 +75,7 @@ def run_stall_watch(
 
     moved = distance_m(pose, ep.last_progress_pose)
     closing = dist_goal < ep.last_progress_dist - 0.01
-    translating = abs(float(cmd.vx)) >= translating_floor
+    translating = linear >= translating_floor
     bearing_improved = bearing_err < ep.last_progress_bearing - math.radians(3.0)
     turned = abs(conv.normalize_angle(pose.theta - ep.last_progress_pose.theta))
     if closing or (

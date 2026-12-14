@@ -51,6 +51,7 @@ from viam.utils import ValueTypes
 
 from ..config import NavConfig, body_twist_to_viam_set_velocity
 from ..geom import conversions as conv
+from ..nav.motion.base_envelope import limit_to_turn_radius
 from ..nav.motion.motion_summary import summarize_nav_motion
 from ..nav.motion.simple_motion import (
     ObstacleConfig,
@@ -76,17 +77,6 @@ _TERMINAL_PLAN_STATES = frozenset(
         PlanState.PLAN_STATE_STOPPED,
     }
 )
-
-
-def _world_is_mapping(world) -> bool:
-    """True only while the in-process SLAM service is building the map."""
-    fn = getattr(world, "slam_mode", None)
-    if not callable(fn):
-        return False
-    try:
-        return str(fn() or "") == "mapping"
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _nav_status_to_plan_state(status: Mapping) -> PlanState:
@@ -1245,8 +1235,7 @@ class NavServiceBase(NavigationApi, Navigation):
                             zone_rev = int(rev_fn())
                         except Exception:  # noqa: BLE001
                             zone_rev = 0
-                    mapping = _world_is_mapping(world)
-                    key = (generation, zone_rev, mapping)
+                    key = (generation, zone_rev)
                     if (
                         cached is not None
                         and generation is not None
@@ -1291,7 +1280,6 @@ class NavServiceBase(NavigationApi, Navigation):
                         robot_radius_m=cfg.hard_clearance_radius_m(),
                         body_radius_m=cfg.inscribed_radius_m(),
                         cost_scaling_factor=float(cfg.builtin.cost_scaling_factor),
-                        mapping=mapping,
                     )
                     cm = costmap_viz_dict(occ, costs)
                     self._builtin_costmap_cache = cm
@@ -1442,7 +1430,6 @@ class NavServiceBase(NavigationApi, Navigation):
                         robot_radius_m=cfg.hard_clearance_radius_m(),
                         body_radius_m=cfg.inscribed_radius_m(),
                         cost_scaling_factor=float(bcfg.cost_scaling_factor),
-                        mapping=_world_is_mapping(world),
                     )
                     self._idle_global_occ = global_occ
                     self._idle_global_costs = global_costs
@@ -1457,7 +1444,6 @@ class NavServiceBase(NavigationApi, Navigation):
                 scan,
                 global_occ=global_occ,
                 global_costs=global_costs,
-                mapping=_world_is_mapping(world),
             )
             cm = local_view_viz_dict(local_view)
         except Exception:  # noqa: BLE001
@@ -2237,6 +2223,8 @@ class NavServiceBase(NavigationApi, Navigation):
         ):
             vtheta = math.radians(float(command["angular_z_deg_s"]))
         duration_s = max(0.1, min(float(command.get("duration_s", 1.5)), 5.0))
+        radius = self._cfg.min_turning_radius_m if self._cfg is not None else None
+        vx, vy, vtheta = limit_to_turn_radius(vx, vy, vtheta, min_turn_radius_m=radius)
 
         lx, ly, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, runtime.slam_cfg.base_velocity_convention
@@ -2331,6 +2319,7 @@ class NavServiceBase(NavigationApi, Navigation):
             yaw_tolerance_rad=cfg.builtin.yaw_goal_tolerance,
             min_linear_mps=cfg.min_cmd_vel_x,
             min_angular_rad_s=cfg.min_cmd_vel_theta,
+            final_heading=cfg.min_turning_radius_m is None,
         )
         cancel_event = asyncio.Event()
         self._simple_nav_cancel = cancel_event
@@ -2343,6 +2332,9 @@ class NavServiceBase(NavigationApi, Navigation):
         convention = runtime.slam_cfg.base_velocity_convention
 
         async def _set_velocity(vx: float, vy: float, vtheta: float) -> None:
+            vx, vy, vtheta = limit_to_turn_radius(
+                vx, vy, vtheta, min_turn_radius_m=cfg.min_turning_radius_m
+            )
             node = getattr(runtime.manager, "node", None)
             if node is not None:
                 node.record_cmd_vel(vx, vy, vtheta, source="simple")

@@ -42,6 +42,9 @@ if [ ! -d "${ROOT}/.venv" ]; then
   "${ROOT}/setup.sh"
 fi
 
+# nav-stack's hottest loops are C; build them from this checkout's source.
+"${ROOT}/src/native/build.sh"
+
 BIND_ADDRESS="${BIND:-:8081}"
 MAPS_DIR="${MAPS_DIR:-${ROOT}/.local/sim-maps}"
 OUT_CFG="${OUT_CFG:-${ROOT}/sample_configs/.local_sim.generated.json}"

@@ -32,6 +32,17 @@ odometry read since, worked out in the module, so it never waits on SLAM. If
 SLAM's process dies, the module starts it again on the same map. The
 simulator keeps SLAM in the module.
 
+nav-stack's hottest loops are written in C (`src/native/`) and called through
+ctypes. In SLAM: painting each lidar beam into the map, loop closure's
+correlative search, scan-match scoring, and map health's doubled-wall check.
+In navigation: the footprint guard's collision geometry. Each replaced NumPy
+or Python code and gives the same results to the last bit. Viam's cloud build
+compiles them into one library in each platform's package (`linux/amd64`,
+`linux/arm64`, `darwin/arm64`). The module does not start without it. From a
+checkout, run `src/native/build.sh` once, and again after changing the C; the
+tests and `scripts/run_local_sim.sh` build it themselves. Any compiler works,
+as long as it builds with `-ffp-contract=off`.
+
 ```mermaid
 flowchart LR
   lidar["Viam lidar(s)"] --> slam["builtin SLAM"]
@@ -236,6 +247,7 @@ were at the table's height.
 | `scan_max_age_s` | SLAM | Safety cutoff for the `/scan` publish path: if the lidar reports a cache age (`get_laser_scan` `age_s`) above this, skip publishing that cycle rather than feed SLAM/builtin nav a stale, misregistered scan (default `2.0`) |
 | `scan_rate_hz` / `odom_rate_hz` | SLAM | Builtin SLAM tick rate is `max(scan_rate_hz, odom_rate_hz)` (default `10` each). Scan matching stays throttled (~3 Hz) separately. Each match searches ±0.2 m / ±8° around a pose that already fits the scan, and a coarse ±0.6 m / ±24° pass first when it does not (a skid or a spin). Idle, a drift-sized step (≤0.15 m / 8°) applies at once and a larger jump needs two agreeing frames with no rival peak. While a goal is active the same drift step applies when the pose fits (prior ≥ 0.25), the base is not turning hard, and no second wall scores within 0.08 of the winner; a larger slip is walked in at that step only from a strong lone peak (≥ 0.45). `slam_diagnostics.drive_applies` counts those |
 | `odom_sample_hz` | SLAM | Builtin SLAM reads the movement sensor in its own loop at this rate (default `20`, `0` = once per SLAM tick as before) and sums the gyro between real readings. The tick takes the newest reading, so a slow tick no longer stretches one turn-rate sample across the whole gap: on a robot whose SLAM ticked at 4.4 Hz, a turn reversed inside one 0.25–0.6 s gap had been refused as a 39° odometry jump. A step is still refused as a jump when the sampled gyro did not see that turn (an odometry pose reset, a magnetometer snap). A `heading_sensor` is read by the sampler too (unless fresh `imu_shm_name` data is used), so the tick never waits on it; read on the tick it had stalled SLAM 1.1–1.3 s at a time. `odom.sampler` in `get_status` shows the rate, whether it runs and reads the heading, heading read failures, and the longest gap between readings |
+| `plane_odometry` | SLAM | Lidar odometry: builtin SLAM takes the robot's motion from registering lidar frames against a rolling map of small flat patches (walls, cabinet sides, pillars), solving x, y and heading; the movement sensor's motion is only the starting guess, and carries the pose between frames. `auto` (default): always for 3D lidars (point clouds with height), and for 2D lidars only while the wheels slip (below). `on`: always, for 2D lidars too. `off`: never. A robot whose wheels slip (mecanum wheels driving sideways, a skid) no longer drags the map with it: on IILABS 3D's recordings (Livox Mid-360, motion-capture ground truth) mapping went from 35 / 16 cm (live / final map) to 3.6 / 2.3 cm on the mecanum run and from 24 / 25 cm to 1.8 / 2.1 cm on the wheel-slip run (each the mean of three replays; one run's live figure moves by a centimeter or so with replay timing), and localizing from 13 m lost to 3.5 cm on the wheel-slip run. Each point is compared at its own height, so `z_min`/`z_max` can stay as wide as obstacles need. Where the movement sensor reports its orientation, a 3D frame taken on a ramp is leveled by the robot's lean first (a lean under 1.5° from where the sensor stood on level floor is left alone), and a 2D scan taken leaning more than 2° is not used (it sees the floor ahead): the wheels carry the pose there. **2D lidars under `auto`:** with good wheels a 2D lidar's odometry is the noisier of the two (on LILocBench, localizing came out 0.5 to 2 cm worse with `on`), so SLAM keeps the robot's own odometry, untouched, and the lidar odometry only watches it, five scans a second. The wheels are slipping when the two disagree steadily and by more than half of what the wheels report: by more than 4° of heading over about 3 s, or by more than 8 cm of travel over about 1 s, while the wheels report motion. SLAM then follows the lidar until the two agree again for 2 s, and the robot's own odometry carries on from there. On the same dataset's 2D lidar, the wheel-slip run (the wheels report up to 6° a second of turning that does not happen) maps at 2.3 / 2.2 cm where it ended 6.4 m off, and localizes at 2.9 cm where it ended 8.9 m off; on LILocBench and OpenLORIS it never takes over and every result is unchanged. It needs odometry that reports a pose: a robot with velocities only is not watched. `on` suits a 2D-lidar robot whose wheel odometry is poor all the time (mecanum wheels). About 3 ms a 3D frame and 1 ms a 2D scan. `plane_odometry` in `get_status` shows whether SLAM is following the lidar now (`active`), whether a 2D lidar is being watched (`watching`), `slip` and how many times it has been seen (`slips`), frames registered, frames where the guess stood, and points matched. If registering a frame ever fails, lidar odometry stops, says why once in the log and in `error`, and SLAM carries on from that pose with the robot's own odometry |
 | `gyro_still_bias` | SLAM | With a movement sensor that reports wheel speed (default `true`): while the wheels report no speed and the gyro shows no real turn (under 2°/s for 0.5 s), hold the heading and learn the gyro's zero, then take that zero off every reading. Without it a parked robot's heading creeps with the gyro's bias: on a robot whose gyro read +0.068°/s at rest, SLAM's heading turned about 2° a minute and the walls drawn meanwhile came out thick and swirled. The learned zero is capped at 1°/s. Sensors without wheel speed are unchanged. `odom.gyro` in `get_status` shows `bias_deg_s`, `still` and `held_deg` (gyro turn left out while held) |
 | `control_rate_hz` | Nav | Builtin nav control rate (default `10`). Local costmap refreshes separately (`builtin.local_costmap_rate_hz`, default `10`) so follower ticks stay cheap |
 | `cmd_vel_timeout` | Nav | Seconds the control loop may go without sending a command while the robot moves before nav stops the base itself (default `1.0`, `0` = off). A Viam base keeps its last command, so a control tick that stalls otherwise leaves the robot moving: on one robot a 28 s tick kept it turning in place throughout. A lower value catches a stall sooner, but stops a robot whose loop is merely slow: with SLAM busy in the same process, one robot's loop went up to 0.67 s between commands in ordinary driving. Each stop is logged and counted in `drive.watchdog_stops` in `get_status`. A maneuver search for a turn the body cannot make where it stands (`maneuver: turn blocked ...` in the log) also runs at most 0.1 s per tick, with the robot standing still until it finishes, and gives up after 5 s |
@@ -249,6 +261,7 @@ were at the table's height.
 | `slam_params` | SLAM | Advanced map/scan tuning keys (merged into engine defaults) |
 | `max_linear_velocity` | Nav | Forward/backward speed cap in m/s (default `0.6`). This is along the base's forward axis whatever its frame convention — Viam `linear.y` on a standard Y-forward base. Every navigation command, including backups and the simple `go_to_*` commands, is clamped to it. Legacy name `max_vel_x` is still accepted; `max_linear_velocity` wins if both are set |
 | `robot_radius`, `max_vel_theta`, … | Nav | Top-level footprint / velocity limits. Without a rectangular footprint, `robot_radius` sizes the collision guard's body (a `2 × robot_radius` square), and the live "path blocked" check samples a 0.10 m band around the route |
+| `kinematics`, `max_vel_y`, `slide_max_m`, `min_turning_radius_m` | Nav | How the base moves: `differential` (default), `crab`, `omni` or `ackermann`, with the sideways speed cap, how far from the goal a sideways base slides instead of turning, and a car's tightest turn. See [Bases that move sideways](#bases-that-move-sideways) |
 | `clearance_m` | Nav | **Hard buffer past the body, on each side** (default `0.2` m). Same inscribed radius for the global planner costmap and the local costmap: half-width (or `robot_radius`) + `clearance_m`. Soft inflation, if any, starts outside this. Set `0` for a body-only hard disk |
 | `inflation_margin_m` | Nav | Optional soft-cost band **past the hard clearance** (additive). E.g. a 0.295 m half-width with `clearance_m: 0.2` and `inflation_margin_m: 0.05` is hard out to 0.495 m and soft out to 0.545 m |
 | `local_inflation_margin_m` | Nav | Extra soft band past the hard clearance for **live scan hits** in the rolling local costmap (additive). Unset means live hits are hard-clearance only |
@@ -324,7 +337,7 @@ For a **bare IMU** movement sensor (Wit, etc. with accel + gyro, no wheel pose),
 
 For **Viam wheeled bases** (`rdk:builtin:wheeled`) and **MiR250** (`viam-labs:mir-base`), keep the default `"base_velocity_convention": "viam"` so forward builtin nav commands map to Viam `linear.y` (Viam wheeled / MiR expect forward on Y, not X). Use `"x_forward"` only for bases that drive on `linear.x`. Legacy `"mir"` is accepted and normalized to `"viam"`. Odometry from `viam-labs:mir-base:movement` is already X-forward and does not need swapping. Nav-stack stops builtin nav motion with `set_velocity(0)` (not `Base.stop()`), so MiR Manualcontrol and `go_to_location` keep working after a navigation cancel or goal completion.
 
-The MiR250 is **differential drive** — use `"kinematics": "differential"` (the default). Configuring `omni` makes builtin nav command lateral velocities the robot cannot execute. Tune lookahead / tolerances under the `builtin` attribute block.
+The MiR250 is **differential drive** — use `"kinematics": "differential"` (the default). Configuring `crab` or `omni` makes builtin nav command sideways velocities the robot cannot execute. Tune lookahead / tolerances under the `builtin` attribute block.
 
 For **MiR** movement sensors (`viam-labs:mir-base:movement`), the bridge reads a single `get_readings()` per odom tick. It uses **`odom_position_x_m` / `odom_position_y_m` / `odom_yaw_deg`** when present (true `/odom` frame from mir-base ≥ the odom-fields update). Map-frame `position_x_m`/`position_y_m` and fused `yaw_deg` are **not** used for `/odom` — builtin SLAM needs a smooth odom frame. Until mir-base exposes the odom fields, orientation falls back to velocity integration; upgrade mir-base or patch it to publish `odom_*` keys from the parsed `/odom` message. Raise mir-base's bridge timeout (≥5 s, on the `viam-labs:mir-base` component, not this module) and `scan_rate_hz` / `odom_rate_hz` (e.g. `15`–`20`) if updates lag.
 
@@ -361,6 +374,32 @@ locations, routes, zones, and motion.
 }
 ```
 
+#### Car-like (Ackermann) bases
+
+For bases that cannot turn in place, set `"kinematics": "ackermann"` and the
+tightest radius the base can drive (set it a little above the mechanical minimum):
+
+```json
+"kinematics": "ackermann",
+"min_turning_radius_m": 0.8
+```
+
+- **Driver contract:** nav-stack sends `SetVelocity(linear, angular)` and never sends
+  v≈0 with ω≠0, sideways velocity, or |ω/v| > 1/R. The base driver converts that to a
+  steering angle (δ = atan(L·ω/v)) and clamps at its own maximum.
+- **Motion:** navigation drives arcs. Turns it can't make on an arc (route behind,
+  tight spots, the goal heading) use multi-point turns found by a local search, and
+  stuck situations reverse instead of spinning. A hallway turnaround needs about
+  2.5 × R of corridor width. The global grid planner is unchanged, so it can route
+  into a dead end narrower than a multi-point turn; that goal then fails.
+- **Footprint guard:** required (on in normal config).
+- **Simple `go_to_*` DoCommands** are reactive (no planner): on a car they stop at the
+  position without aligning heading, and a goal inside the turning circle (e.g. closer
+  than R off to the side) can circle until the 120 s timeout. Use the navigation
+  service for those.
+- **Hardware check:** drive a full-lock circle and confirm its radius matches the
+  config; then try one hallway turnaround and one goal that needs a heading change.
+
 #### Navigation API
 
 Map-frame positions are `common.Pose` values in **millimeters** and **degrees**
@@ -395,7 +434,34 @@ path ahead bears more than `builtin.rotate_in_place_rad` off the heading
 lower both, for example to 0.26 and 0.09, and it turns, drives straight and
 turns again.
 
-Set `"kinematics": "omni"` and a non-zero `max_vel_y` for omnidirectional bases.
+#### Bases that move sideways
+
+`kinematics` says which velocity commands the base accepts, not what its
+wheels are:
+
+| `kinematics` | Commands nav sends | Examples |
+|---|---|---|
+| `differential` (default) | forward/back and turn | skid-steer, two-wheel drive, MiR |
+| `crab` | that, or forward/back and sideways, but never sideways while turning | four-wheel steering with Ackermann and crab modes, such as an AgiBot G2 |
+| `omni` | any mix of forward, sideways and turn | mecanum, omni wheels, swerve |
+| `ackermann` | forward/back on arcs no tighter than `min_turning_radius_m`; never turns in place | car-like bases; see [Car-like (Ackermann) bases](#car-like-ackermann-bases) |
+
+A `crab` or `omni` base uses sideways motion in two places:
+
+- **The end of a path.** Over the last `slide_max_m` (default 1.0 m; 0 turns
+  it off) it slides toward the goal, holding its heading, and turns to the
+  goal heading once there. A goal beside or just behind the robot is reached
+  without turning twice. An `omni` base turns toward the goal heading as it
+  slides. If the slide has no room, that stretch is driven like a
+  `differential` base.
+- **Tight spots.** When a turn does not fit where the robot stands, the
+  maneuver search can also slide left or right, such as stepping off a wall
+  to make room to turn.
+
+`max_vel_y` caps sideways speed (m/s; default half of `max_linear_velocity`).
+The collision guard checks every slide against the full footprint, including
+arms and other parts that reach past the base. Nav sends sideways velocity as
+Viam `linear.x`, positive to the robot's right.
 
 ### Navigation with an external SLAM service
 
@@ -1113,6 +1179,22 @@ run's shift against the map and corrects shifts past 0.25 s, a clock fault
 rather than a lidar's delay (`--no-restamp` keeps them as recorded,
 `--no-convert` rechecks runs already converted).
 
+For a 3D lidar and wheels that slip there is
+[IILABS 3D](https://jorgedfr.github.io/3d_lidar_slam_benchmark_at_iilab/)
+(Ribeiro et al., IEEE Access 2025): a mecanum-wheeled robot with a Livox
+Mid-360, a Hokuyo 2D lidar, an IMU and wheel odometry, with motion-capture
+ground truth in one room. Its runs include driving sideways, deliberate wheel
+slip, a 15° ramp, an elevator, and laps that leave the room.
+`tools/fetch_iilabs3d.py` lays the Livox runs out as LILocBench lays one out,
+with every 3D cloud and the IMU's roll and pitch beside them, and draws two
+maps from `nav_a_diff` (see its docstring for the download). Then
+`mapping --data ~/datasets/iilabs3d/livox_mid_360 --runs nav_a_omni --map-lidars lidar3d`
+maps a run from its 3D lidar (`--map-lidars front`: from the Hokuyo), and
+`tracking --data ~/datasets/iilabs3d/livox_mid_360_lidar3d_map --lidars lidar3d`
+localizes in the map drawn from the 3D lidar. Outside the motion-capture room
+its ground-truth driver repeats the last pose it tracked; those rows are
+dropped, so the stretches out of the room are not scored.
+
 Before a SLAM change, run the regression check. It maps `mapping`,
 `static_0` and `dynamics_0` (people walking) from scratch, and runs
 `tracking` and `challenge` (with the lost filter; the challenge with the
@@ -1151,9 +1233,9 @@ Off the robot, install the CPU runtime first with `pip install onnxruntime`;
 `requirements-vision.txt` lists only the OpenVINO build. The weights are
 fetched by hand here because setup installs nothing for vision (a robot
 fetches them itself when vision is enabled). LILocBench is licensed
-CC BY-NC-SA 4.0 (non-commercial) and OpenLORIS-Scene CC BY-ND 4.0 (no
-derived datasets may be distributed); neither is part of this repo, nor is
-anything drawn from them. See
+CC BY-NC-SA 4.0 (non-commercial), OpenLORIS-Scene CC BY-ND 4.0 (no
+derived datasets may be distributed) and IILABS 3D CC BY-SA 4.0; none is part
+of this repo, nor is anything drawn from them. See
 `python tools/eval_vision.py --help` for options, and "Measuring vision
 offline" in `src/semantic/models/README.md` for what each mode measures and
 the current results.
@@ -1161,7 +1243,9 @@ the current results.
 ## Scope / notes
 
 - 2D ground-robot navigation. One base per service.
-- Differential and omnidirectional kinematics supported; Ackermann is out of scope.
+- Differential, crab (four-wheel steering), omnidirectional and car-like
+  (Ackermann) kinematics; see "Bases that move sideways" and "Car-like
+  (Ackermann) bases" under Navigation service.
 - Multi-lidar merging for SLAM assumes roughly coplanar lidars with accurate mount
   transforms; all lidars still contribute to builtin obstacle avoidance
   regardless. Set ``"obstacles_only": true`` on a lidar (e.g. a short-range depth

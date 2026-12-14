@@ -30,7 +30,7 @@ from src.semantic.types import Detection, PatchToken
 from src.slam_builtin.engine import BuiltinSlamEngine
 
 from .features import FrameFeatures
-from .lilocbench import LilocSequence
+from .lilocbench import LIDAR3D, LilocSequence
 
 # The loop-closure worker wakes at least this often.
 LOOP_WORKER_PERIOD_S = 1.0
@@ -80,6 +80,13 @@ class ReplaySensors:
             self._scan, self._scan_taken = scan, taken
         return self._scan
 
+    def mapping_frames(self) -> list:
+        """The 3D lidar's scan, for the engine's per-height maps; none for 2D lidars."""
+        scan = self._scan
+        if scan is None or getattr(scan, "cloud_xyz", None) is None:
+            return []
+        return [(LIDAR3D, scan)]
+
     def scan_captured_at(self) -> float:
         return self._clock.of(self._scan_taken)
 
@@ -93,11 +100,16 @@ class ReplaySensors:
         self.odom_taken = float(self._odom_t[i])
         x, y, yaw = self._odom_pose[i]
         vx, vy, wz = self._odom_twist[i]
+        # The robot's lean, where the run has its IMU's (IILABS 3D).
+        tilt_fn = getattr(self._seq, "tilt", None)
+        tilt = tilt_fn(self.odom_taken) if callable(tilt_fn) else None
         return conv.OdomReading(
             float(vx),
             float(vy),
             float(wz),
             pose=conv.Pose2D(float(x), float(y), float(yaw)),
+            roll=None if tilt is None else tilt[0],
+            pitch=None if tilt is None else tilt[1],
         )
 
 

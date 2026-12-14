@@ -38,9 +38,15 @@ jobs:
           version: ${{ env.RUFF_VERSION }}
           args: format --check
 
-  test:
-    name: Test
-    runs-on: ubuntu-24.04
+  tests:
+    # Both robot architectures: nav-stack's hottest loops are compiled C
+    # (src/native), and the tests hold them to what the NumPy code did.
+    name: Test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       # actions/checkout@v7.0.1
@@ -60,8 +66,24 @@ jobs:
       - name: Compile
         run: python -m compileall -q .
 
+      # nav-stack's C routines, built as the module's build.sh builds them.
+      - name: Build the C routines
+        run: src/native/build.sh
+
       # An explicit timeout so a test blocked on hardware that isn't there
       # fails fast instead of holding the runner until the job timeout.
       # -n auto parallelizes across runner cores (posix SHM names in tests are unique).
       - name: Test
         run: python -m pytest -q --timeout 300 -n auto
+
+  # The check main's ruleset requires is named "Test": it passes when the
+  # tests passed on every runner above.
+  test:
+    name: Test
+    needs: tests
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every runner passed
+        run: test "${{ needs.tests.result }}" = success

@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
-# Packages the module into a module.tar.gz archive for upload to the Viam registry.
+# Compiles nav-stack's C routines (src/native) for this machine and packages
+# the module into module.tar.gz for upload to the Viam registry.
+#
+# Viam's cloud build runs this once per platform in meta.json's build.arch,
+# on a machine of that platform, so each package carries its own platform's
+# compiled library.
 set -euo pipefail
 
 cd "$(dirname "$0")"
+
+if ! command -v "${CC:-cc}" >/dev/null 2>&1; then
+    echo "no C compiler (${CC:-cc}): nav-stack's C routines need one to build" >&2
+    exit 1
+fi
+src/native/build.sh
 
 # Exclude large ONNX weights from the module archive. The module downloads
 # them (tools/fetch_*_onnx.py, GitHub release assets) the first time vision

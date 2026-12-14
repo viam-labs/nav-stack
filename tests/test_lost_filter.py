@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from typing import List, Optional, Tuple
 
@@ -15,6 +16,7 @@ from src.slam_builtin.lost_filter import (
     FINDING,
     WATCHING,
     LostFilter,
+    _kld_needs,
     distance_field,
 )
 
@@ -331,3 +333,22 @@ def test_a_check_moves_a_tracker_whose_own_fits_fail():
     got, here = _check_settles(filt, health=0.0)
     assert got is not None
     assert math.hypot(got.pose.x - here.x, got.pose.y - here.y) < 0.3
+
+
+def test_kld_sampling_needs_are_what_the_per_bin_formula_gave():
+    # sha256 of [particles needed with k bins occupied] for every k, from the
+    # per-call formula this table replaced (nav-stack 1.7.0): a resample used
+    # to evaluate it once per particle drawn.
+    want = {
+        (1000, 20000, 0.05, 0.99): (
+            "6669417616da45f14b9c8b072d581ebd41d71f6bfbd63df00252fe4dc35f497f"
+        ),
+        (200, 3000, 0.1, 0.95): (
+            "bbb6a3704d2365543908f32eb6a6edd1b48bce270b6e6618473825989442e547"
+        ),
+    }
+    for settings, digest in want.items():
+        need = _kld_needs(*settings)
+        assert hashlib.sha256(need.tobytes()).hexdigest() == digest
+        assert need[0] == need[1] == settings[0]
+        assert (np.diff(need) >= 0).all() and need[-1] <= settings[1]

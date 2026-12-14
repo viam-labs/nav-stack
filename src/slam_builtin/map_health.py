@@ -13,6 +13,8 @@ from typing import List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from .. import native
+
 # Ghost = two occupied ridges with a thin free gap between them (0.20–0.55 m).
 # Min 0.20 m avoids thick single walls / adjacent furniture faces.
 _GHOST_SEP_MIN_M = 0.20
@@ -268,42 +270,16 @@ def _status(ghost_frac: float, angle_std: float) -> str:
 
 
 def _ghost_mask(occ: np.ndarray, free: np.ndarray, res: float) -> np.ndarray:
-    """Occupied cells that face another occupied ridge across a thin free gap."""
+    """Occupied cells that face another occupied ridge across a thin free gap.
+
+    Along each row and then each column, an occupied cell is paired with the
+    first occupied cell after it that is between ``sep_min`` and ``sep_max``
+    cells away with at least two cells between them more than 60% free; both
+    are marked. In C (``native/ghost.c``).
+    """
     sep_min = max(2, int(round(_GHOST_SEP_MIN_M / res)))
     sep_max = max(sep_min + 1, int(round(_GHOST_SEP_MAX_M / res)))
-    out = np.zeros_like(occ, dtype=bool)
-    h, w = occ.shape
-    for r in range(h):
-        cols = np.flatnonzero(occ[r])
-        fr = free[r]
-        for i, c in enumerate(cols):
-            for c2 in cols[i + 1 :]:
-                gap = int(c2 - c)
-                if gap < sep_min:
-                    continue
-                if gap > sep_max:
-                    break
-                mid = fr[c + 1 : c2]
-                if mid.size >= 2 and float(mid.mean()) > 0.6:
-                    out[r, c] = True
-                    out[r, c2] = True
-                    break
-    for c in range(w):
-        rows = np.flatnonzero(occ[:, c])
-        fr = free[:, c]
-        for i, r in enumerate(rows):
-            for r2 in rows[i + 1 :]:
-                gap = int(r2 - r)
-                if gap < sep_min:
-                    continue
-                if gap > sep_max:
-                    break
-                mid = fr[r + 1 : r2]
-                if mid.size >= 2 and float(mid.mean()) > 0.6:
-                    out[r, c] = True
-                    out[r2, c] = True
-                    break
-    return out
+    return native.ghost_mask(occ, free, sep_min, sep_max)
 
 
 def align_grid(

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from ...geom import conversions as conv
+from ..motion.base_envelope import fit_kinematics
 from ..motion.simple_motion import DriveCommand
 from .loc_hold_tick import overlay_loc_hold_progress
 from .sense_tick import PHASE_MS_KEYS
@@ -71,6 +72,7 @@ def finish_tick_output(
                 "y": round(tick.pose.y, 3),
                 "th": round(tick.pose.theta, 4),
                 "vx": round(tick.cmd.vx, 3),
+                "vy": round(tick.cmd.vy, 3),
                 "w": round(tick.cmd.vtheta, 3),
                 "obs": tick.progress.get("obstacle"),
                 "near_m": (
@@ -94,6 +96,7 @@ def finish_tick_output(
     tick.progress = {
         **tick.progress,
         "cmd_vx_mps": tick.cmd.vx,
+        "cmd_vy_mps": tick.cmd.vy,
         "cmd_vtheta_rad_s": tick.cmd.vtheta,
         **{k: tick.phase_ms[k] for k in PHASE_MS_KEYS if k in tick.phase_ms},
     }
@@ -138,12 +141,15 @@ def send_tick_velocity(
     """Publish cmd_vel. True ⇒ caller should continue the outer loop."""
     from .controller import update_speed_estimate
 
-    cmd = tick.cmd
     if nav._cancel.is_set():  # noqa: SLF001
         # Canceled while this tick was computing: the cancel already stopped
         # the base, and the loop's next pass reports it. Sending this tick's
         # command would start the robot again for a moment.
         return True
+    # Last word on what the base can drive: never sideways on a differential
+    # base, never sideways while turning on a crab one.
+    cmd = fit_kinematics(tick.cmd, nav._follower.kinematics)  # noqa: SLF001
+    tick.cmd = cmd
     try:
         nav._world.set_velocity(cmd.vx, cmd.vy, cmd.vtheta)  # noqa: SLF001
         nav._io_timeout_streak = 0  # noqa: SLF001

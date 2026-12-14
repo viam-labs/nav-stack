@@ -303,7 +303,16 @@ class TypedMovementSensorOdom:
         )
 
         return conv.OdomReading(
-            vx, vy, vtheta, pose=pose, heading_rad=heading_rad, ax=ax, ay=ay
+            vx,
+            vy,
+            vtheta,
+            pose=pose,
+            heading_rad=heading_rad,
+            ax=ax,
+            ay=ay,
+            # The lean, wherever the orientation was read.
+            roll=None if rpy is None else float(rpy[0]),
+            pitch=None if rpy is None else float(rpy[1]),
         )
 
     def sync_heading(self, heading_rad: float) -> None:

@@ -15,14 +15,18 @@ from src.nav.control.footprint_guard import (
     _arc_poses,
     _rect_dist,
     _rot_poses,
+    _twist_poses,
 )
 from src.nav.control.maneuver import (
     BACK,
     FORWARD,
     LEFT,
     RIGHT,
+    SLIDE_LEFT,
+    SLIDE_RIGHT,
     ManeuverRunner,
     ManeuverSearch,
+    describe,
     plan_maneuver,
 )
 from src.nav.types import Pose2D
@@ -33,6 +37,19 @@ START = Pose2D(0.0, 0.0, 0.0)
 
 def _guard():
     return FootprintGuard(GuardConfig(length_m=2 * HL, width_m=2 * HW, padding_m=0.04))
+
+
+def _sliding_guard():
+    """A base that slides sideways (``crab`` / ``omni``) at up to 0.15 m/s."""
+    return FootprintGuard(
+        GuardConfig(
+            length_m=2 * HL,
+            width_m=2 * HW,
+            padding_m=0.04,
+            sideways=True,
+            max_vel_y=0.15,
+        )
+    )
 
 
 def _target(bearing_deg, dist=1.0):
@@ -65,12 +82,12 @@ def _pocket(width=0.85):
     )
 
 
-def _run(pts, bearing, ticks=1600, dt=0.05):
+def _run(pts, bearing, ticks=1600, dt=0.05, guard=None):
     """Follow the guard's answers to a blocked turn with ideal kinematics.
 
     Returns (final pose, closest approach of the body to any point, seconds).
     """
-    g = _guard()
+    g = guard if guard is not None else _guard()
     target = _target(bearing)
     pose = START
     closest = math.inf
@@ -88,8 +105,11 @@ def _run(pts, bearing, ticks=1600, dt=0.05):
             plan=True,
         )
         th = pose.theta + res.vtheta * dt
+        c, s = math.cos(th), math.sin(th)
         pose = Pose2D(
-            pose.x + res.vx * math.cos(th) * dt, pose.y + res.vx * math.sin(th) * dt, th
+            pose.x + (res.vx * c - res.vy * s) * dt,
+            pose.y + (res.vx * s + res.vy * c) * dt,
+            th,
         )
         here = np.array([[pose.x, pose.y, pose.theta]])
         closest = min(closest, float(_rect_dist(here, pts, HL, HW).min()))
@@ -305,8 +325,13 @@ def _all_points_at_once(guard, x, y, th, pts):
     back = _arc_poses(pose, -1.0, 0.0, step, cfg.step_m)
     left = _rot_poses(pose, 1.0, turn, cfg.rot_step_rad)
     right = _rot_poses(pose, -1.0, turn, cfg.rot_step_rad)
+    slides = maneuver._slide_speed(guard) > 0.0
+    lin_poses = [fwd, back]
+    if slides:
+        lin_poses.append(_twist_poses(pose, 0.0, 1.0, 0.0, step, cfg.step_m))
+        lin_poses.append(_twist_poses(pose, 0.0, -1.0, 0.0, step, cfg.step_m))
     far, near, floor = guard._split(pose, pts)
-    lin = guard._hits(np.concatenate([fwd, back]), far, near, floor)
+    lin = guard._hits(np.concatenate(lin_poses), far, near, floor)
     p_rot = min(cfg.rot_padding_m, cfg.padding_m)
     if abs(p_rot - cfg.padding_m) > 1e-9:
         far, near, floor = guard._split(pose, pts, p_rot)
@@ -314,20 +339,36 @@ def _all_points_at_once(guard, x, y, th, pts):
     nf, nl = len(fwd), len(left)
     return (
         not lin[:nf].any(),
-        not lin[nf:].any(),
+        not lin[nf : 2 * nf].any(),
         not rot[:nl].any(),
         not rot[nl:].any(),
+        slides and not lin[2 * nf : 3 * nf].any(),
+        slides and not lin[3 * nf :].any(),
     )
 
 
 @pytest.mark.parametrize(
-    "arms,rot_padding", [(False, 0.04), (True, 0.04), (True, 0.02)]
+    "arms,rot_padding,sideways",
+    [
+        (False, 0.04, False),
+        (True, 0.04, False),
+        (True, 0.02, False),
+        (False, 0.04, True),
+        (True, 0.02, True),
+    ],
 )
-def test_moves_checked_a_few_points_at_a_time_match_all_at_once(arms, rot_padding):
+def test_moves_checked_a_few_points_at_a_time_match_all_at_once(
+    arms, rot_padding, sideways
+):
     rng = np.random.default_rng(11)
     g = FootprintGuard(
         GuardConfig(
-            length_m=2 * HL, width_m=2 * HW, padding_m=0.04, rot_padding_m=rot_padding
+            length_m=2 * HL,
+            width_m=2 * HW,
+            padding_m=0.04,
+            rot_padding_m=rot_padding,
+            sideways=sideways,
+            max_vel_y=0.15 if sideways else 0.0,
         ),
         body=_Arms() if arms else None,
     )
@@ -447,9 +488,9 @@ def test_a_search_starts_again_from_a_new_place(monkeypatch):
     monkeypatch.setattr(ManeuverRunner, "SEARCH_TICK_S", 0.0)
     pts, target = _boxed_like_tracer2a(), _target(94)
     runner, g = ManeuverRunner(), _guard()
-    assert runner.start(g, START, pts, target) == (0.0, 0.0)
+    assert runner.start(g, START, pts, target) == (0.0, 0.0, 0.0)
     first = runner._search
-    assert runner.start(g, START, pts, target) == (0.0, 0.0)
+    assert runner.start(g, START, pts, target) == (0.0, 0.0, 0.0)
     assert runner._search is first and first.expansions == 2
     runner.start(g, Pose2D(-0.06, 0.0, 0.0), pts, target)
     assert runner._search is not first
@@ -469,3 +510,47 @@ def test_a_search_is_dropped_when_it_is_no_longer_needed(monkeypatch):
     assert g.maneuver.searching
     g.guard(START, 0.2, 0.0, np.empty((0, 2)), target=target, plan=True)
     assert not g.maneuver.searching
+
+
+def _wall_along_left_flank(gap=0.03):
+    """A wall the whole length of the body, ``gap`` off its left side."""
+    return np.array(_line(-1.2, HW + gap, 1.2, HW + gap))
+
+
+def test_a_base_that_slides_steps_off_a_wall_to_turn():
+    # Both turns swing a corner into the wall and driving along it never
+    # leaves it: a differential base has no way to face the route.
+    wall = _wall_along_left_flank()
+    assert plan_maneuver(_guard(), START, wall, _target(-90)) is None
+    plan = plan_maneuver(_sliding_guard(), START, wall, _target(-90))
+    assert plan is not None
+    assert plan[0].kind == SLIDE_RIGHT and plan[-1].kind == RIGHT
+    assert SLIDE_LEFT not in {s.kind for s in plan}
+
+
+def test_slides_are_only_planned_for_a_base_that_slides():
+    for pts, bearing in (
+        (np.array([[0.05, -HW - 0.08]]), 130),
+        (np.array(_line(HL + 0.015, -0.6, HL + 0.015, 0.6)), -84),
+        (_boxed_like_tracer2a(), 94),
+    ):
+        plan = plan_maneuver(_guard(), START, pts, _target(bearing))
+        assert plan is not None
+        assert not {SLIDE_LEFT, SLIDE_RIGHT} & {s.kind for s in plan}
+
+
+def test_a_planned_slide_is_driven_without_touching_the_wall():
+    wall = _wall_along_left_flank()
+    pose, closest, seconds = _run(wall, -90, guard=_sliding_guard())
+    assert abs(conv_bearing(pose, _target(-90))) <= math.radians(20.0)
+    assert closest > 0.0 and seconds < 40.0
+    # It moved off the wall rather than scraping along it.
+    assert pose.y < -0.05
+
+
+def test_describe_names_slides():
+    plan = [
+        maneuver.Segment(SLIDE_RIGHT, 0.15),
+        maneuver.Segment(RIGHT, math.radians(90.0)),
+    ]
+    assert describe(plan) == "slide right 15 cm, right 90 deg"

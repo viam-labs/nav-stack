@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from .. import native
 from ..geom import conversions as conv
 from ..nav.localize.global_localize import _inflate_occupied
 from . import occupancy as occ
@@ -235,18 +236,16 @@ def _lattice_sum(
 ) -> np.ndarray:
     """``[j, i]`` = sum of ``table`` under ``pts`` at ``(x0 + offs[i]·res, y0 + offs[j]·res, yaw)``.
 
-    Offsets are whole cells, so each point's cell is computed once per yaw and
-    the lattice is a single integer gather.
+    Offsets are whole cells, so each point's cell is computed once per yaw;
+    the integer sums over the lattice run in C (``native/lattice.c``). A
+    shifted cell past the table's one-cell zero border is clamped onto it.
     """
     c, s = math.cos(yaw), math.sin(yaw)
     rx = c * pts[:, 0] - s * pts[:, 1]
     ry = s * pts[:, 0] + c * pts[:, 1]
     col = np.floor((x0 + rx - mg.origin_x) / mg.resolution).astype(np.int64)
     row = np.floor((y0 + ry - mg.origin_y) / mg.resolution).astype(np.int64)
-    cols = np.clip(col[:, None] + offs[None, :] + 1, 0, mg.width + 1)
-    rows = np.clip(row[:, None] + offs[None, :] + 1, 0, mg.height + 1)
-    flat = rows[:, :, None] * (mg.width + 2) + cols[:, None, :]
-    return table.take(flat).sum(axis=0, dtype=np.int64)
+    return native.lattice_sum(table, mg.height, mg.width, row, col, offs)
 
 
 def match_against(

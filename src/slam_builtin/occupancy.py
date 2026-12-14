@@ -9,6 +9,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from .. import native
 from .types import LogOddsGrid
 
 # Inverse sensor model (typical values for lidar occupancy grids).
@@ -326,7 +327,6 @@ def mark_disk(
 
 # Unobserved band used by ``to_occupancy_int16`` and extend-only paint.
 _UNKNOWN_ABS_LO = 0.05
-_CLEARED_F32 = np.float32(CLEARED_LOG_ODDS)
 
 
 def insert_scan(
@@ -428,19 +428,7 @@ def insert_scan(
     return grid
 
 
-def _protected(
-    protect_lo: np.ndarray, offset: Tuple[int, int], rows: np.ndarray, cols: np.ndarray
-) -> np.ndarray:
-    """Cells observed in ``protect_lo``; a cleared cell counts as unobserved."""
-    pr = rows + int(offset[0])
-    pc = cols + int(offset[1])
-    ph, pw = protect_lo.shape
-    inside = (pr >= 0) & (pr < ph) & (pc >= 0) & (pc < pw)
-    known = np.zeros(rows.shape, dtype=bool)
-    if np.any(inside):
-        vals = protect_lo[pr[inside], pc[inside]]
-        known[inside] = (np.abs(vals) > _UNKNOWN_ABS_LO) & (vals != _CLEARED_F32)
-    return known
+_PAINT_CONSTS = (L_FREE, L_OCC, L_MIN, L_MAX, CLEARED_LOG_ODDS, _UNKNOWN_ABS_LO)
 
 
 def _paint_rays(
@@ -454,72 +442,28 @@ def _paint_rays(
     protect_lo: Optional[np.ndarray] = None,
     protect_offset: Tuple[int, int] = (0, 0),
 ) -> None:
-    """Mark Bresenham-like rays free, and their endpoints occupied.
+    """Mark each ray's cells free and its endpoint occupied, in C (``native/paint.c``).
 
-    All beams are rasterized together so the work runs in numpy (the GIL is
-    released) instead of a Python loop over every cell.
+    A ray runs from the sensor's cell ``(row0, col0)`` to its endpoint,
+    sampled at ``rint(row0 + dr * t / steps)`` for ``t = 0 .. steps``. Repeated
+    samples, cells outside the grid and the endpoint itself are not free.
+    All free cells are updated first, then all endpoints inside the grid; in
+    each batch a cleared cell restarts from unknown, and the extend-only test
+    reads every cell before the batch's updates land. Afterwards the box the
+    rays cover is clamped to ``[L_MIN, L_MAX]``.
+
+    ``extend_only`` writes only cells within ``_UNKNOWN_ABS_LO`` of zero;
+    with ``protect_lo`` (offset by ``protect_offset`` cells), also the cells
+    that grid has not observed or that were cleared there.
     """
-    n = int(rows1.shape[0])
-    if n == 0:
-        return
-    dr = rows1.astype(np.int32) - int(row0)
-    dc = cols1.astype(np.int32) - int(col0)
-    steps = np.maximum(np.abs(dr), np.abs(dc))
-    max_steps = int(steps.max())
-    h, w = lo.shape
-
-    def _add(rows: np.ndarray, cols: np.ndarray, delta: float) -> None:
-        if rows.size == 0:
-            return
-        # A cleared cell has not been seen: its first ray starts it from
-        # unknown, so one hit draws a wall as it would on a fresh map.
-        cleared = lo[rows, cols] == _CLEARED_F32
-        if cleared.any():
-            lo[rows[cleared], cols[cleared]] = 0.0
-        if extend_only:
-            keep = np.abs(lo[rows, cols]) <= _UNKNOWN_ABS_LO
-            if protect_lo is not None:
-                keep |= ~_protected(protect_lo, protect_offset, rows, cols)
-            rows, cols = rows[keep], cols[keep]
-            if rows.size == 0:
-                return
-        np.add.at(lo, (rows, cols), np.float32(delta))
-
-    def _clamp() -> None:
-        # Only cells between the sensor and its endpoints can have changed.
-        # Clamping the whole grid after every scan was more than half the
-        # cost of a map rebuild: three million cells, three thousand times.
-        r0 = max(0, min(int(row0), int(rows1.min())))
-        r1 = min(h - 1, max(int(row0), int(rows1.max())))
-        c0 = max(0, min(int(col0), int(cols1.min())))
-        c1 = min(w - 1, max(int(col0), int(cols1.max())))
-        if r0 <= r1 and c0 <= c1:
-            box = lo[r0 : r1 + 1, c0 : c1 + 1]
-            np.clip(box, L_MIN, L_MAX, out=box)
-
-    if max_steps <= 0:
-        inside = (rows1 >= 0) & (rows1 < h) & (cols1 >= 0) & (cols1 < w)
-        if np.any(inside):
-            _add(rows1[inside], cols1[inside], L_OCC)
-            _clamp()
-        return
-
-    t = np.arange(max_steps + 1, dtype=np.float64)
-    denom = np.maximum(steps, 1).astype(np.float64)
-    alpha = np.minimum(t[None, :] / denom[:, None], 1.0)
-    rr = np.rint(int(row0) + dr.astype(np.float64)[:, None] * alpha).astype(np.int32)
-    cc = np.rint(int(col0) + dc.astype(np.float64)[:, None] * alpha).astype(np.int32)
-    valid = t[None, :] <= steps.astype(np.float64)[:, None]
-    dup = (rr[:, 1:] == rr[:, :-1]) & (cc[:, 1:] == cc[:, :-1])
-    valid[:, 1:] &= ~dup
-    inside = (rr >= 0) & (rr < h) & (cc >= 0) & (cc < w)
-    valid &= inside
-    # Endpoint is occupied, not free — even when the last sample repeats it.
-    is_hit = (rr == rows1[:, None]) & (cc == cols1[:, None])
-    free = valid & ~is_hit
-    if np.any(free):
-        _add(rr[free], cc[free], L_FREE)
-    hit = (rows1 >= 0) & (rows1 < h) & (cols1 >= 0) & (cols1 < w)
-    if np.any(hit):
-        _add(rows1[hit], cols1[hit], L_OCC)
-    _clamp()
+    native.paint_rays(
+        lo,
+        row0,
+        col0,
+        rows1,
+        cols1,
+        extend_only=extend_only,
+        protect_lo=protect_lo,
+        protect_offset=protect_offset,
+        consts=_PAINT_CONSTS,
+    )

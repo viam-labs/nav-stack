@@ -248,6 +248,10 @@ class OdomReading:
     # turn between two samples is the change in this, integrated at the
     # sampler's rate, not vtheta times however long the SLAM tick took.
     yaw_integrated: Optional[float] = None
+    # The body's roll and pitch (rad) where the sensor reports its orientation:
+    # how far the robot leans, on a ramp. Lidar odometry levels its frames by it.
+    roll: Optional[float] = None
+    pitch: Optional[float] = None
 
 
 def _angle_to_rad(value: float) -> float:
@@ -674,6 +678,11 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
     pose = reading.pose
     if pose is not None:
         pose = Pose2D(pose.x, pose.y, normalize_angle(pose.theta - mount_yaw_rad))
+    # A lean is a small turn about an axis in the floor plane: it rotates
+    # with the mount like any other vector.
+    roll, pitch = reading.roll, reading.pitch
+    if roll is not None and pitch is not None:
+        roll, pitch = c * roll - s * pitch, s * roll + c * pitch
     return OdomReading(
         vx,
         vy,
@@ -682,6 +691,8 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
         heading_rad=heading,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 
@@ -696,6 +707,11 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
     ax = ay = None
     if body_xy is not None:
         ax, ay = body_xy
+    # A yaw-only orientation reads as exactly level: no lean is known then.
+    rpy = _parse_euler_rpy_rad(readings)
+    roll = pitch = None
+    if rpy is not None and (rpy[0] != 0.0 or rpy[1] != 0.0):
+        roll, pitch = float(rpy[0]), float(rpy[1])
     return OdomReading(
         vx,
         vy,
@@ -704,6 +720,8 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
         heading_rad=heading_rad,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 
@@ -1766,7 +1784,8 @@ _MIR250_FRONT_MOUNT = Pose2D(0.315 - 0.004485, 0.205, 0.25 * math.pi)
 _MIR250_BACK_MOUNT = Pose2D(-0.315 - 0.004485, -0.205, -0.75 * math.pi)
 
 
-def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
+def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Optional[Pose2D]:
+    """The MiR250 laser's mount for this frame or topic; None for any other lidar."""
     normalized = (frame_id or "").strip().lower()
     if "front" in normalized and "laser" in normalized:
         return _MIR250_FRONT_MOUNT
@@ -1777,7 +1796,19 @@ def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
         return _MIR250_FRONT_MOUNT
     if key in {"b_raw_scan", "b_scan"}:
         return _MIR250_BACK_MOUNT
-    return Pose2D(0.0, 0.0, 0.0)
+    return None
+
+
+def _is_base_frame(frame_id: str) -> bool:
+    """A scan already in the robot's base frame, such as a merged ``/scan``.
+
+    Nothing places it further: a lidar mount applied to it would offset it a
+    second time. The same rule as ``viam-labs:mir-base``'s ``is_base_frame``.
+    """
+    normalized = (frame_id or "").strip().lower()
+    return normalized in {"base_link", "base_footprint", "base"} or normalized.endswith(
+        ("/base_link", "/base_footprint")
+    )
 
 
 def _transform_xy(points_xy: np.ndarray, mount: Pose2D) -> np.ndarray:
@@ -1795,8 +1826,11 @@ def _laser_scan_dict_to_points(
     scan: Mapping,
     *,
     topic: str = "",
+    mount: Optional[Pose2D] = None,
 ) -> LidarPoints:
-    """Convert a MiR LaserScan dict into sensor- and base-frame points."""
+    """Convert a LaserScan dict into sensor- and base-frame points: a MiR250
+    laser's frame by its known mount, a scan already in the base frame as it
+    is, and any other lidar's by ``mount``."""
     ranges = scan.get("ranges") or []
     if not ranges:
         return LidarPoints(sensor=np.empty((0, 3)), base_link=np.empty((0, 3)))
@@ -1807,7 +1841,10 @@ def _laser_scan_dict_to_points(
     range_max = float(scan.get("range_max", 25.0))
     header = scan.get("header") or {}
     frame_id = str(header.get("frame_id") or "")
-    mount = _mir_mount_for_scan(frame_id, topic)
+    if _is_base_frame(frame_id):
+        mount = Pose2D(0.0, 0.0, 0.0)
+    else:
+        mount = _mir_mount_for_scan(frame_id, topic) or mount or Pose2D(0.0, 0.0, 0.0)
 
     sensor_xy: List[Tuple[float, float]] = []
     for index, raw_range in enumerate(ranges):
@@ -2018,8 +2055,20 @@ def base_link_cloud_to_lidar_scan(
     return points_to_scan(xy, **scan_kwargs)
 
 
-def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
-    """Parse ``viam-labs:mir-base:lidar`` ``get_laser_scan`` output into points."""
+def points_from_mir_laser_scan_payload(
+    payload: Mapping, *, mount: Optional[Pose2D] = None
+) -> LidarPoints:
+    """Parse ``get_laser_scan`` output (``viam-labs:mir-base:lidar``, or any
+    lidar serving its shape) into points.
+
+    ``mount`` is the lidar's configured (or framesystem) mount on the base. It
+    places scans whose frame is not a MiR250 laser; those keep their known
+    mounts, and a scan already in the base frame (``base_link``,
+    ``base_footprint``, ``base``) is used as it is. A scan placed off the base
+    origin offers no ``sensor_scan`` (its angles are the sensor's, not the
+    base's), so callers use ``base_link``.
+    """
+    offset = mount is not None and bool(mount.x or mount.y or mount.theta)
     sensor_chunks: List[np.ndarray] = []
     base_chunks: List[np.ndarray] = []
     sensor_scan: Optional[LaserScan2D] = None
@@ -2034,11 +2083,17 @@ def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
         entry_age = _coerce_optional_float(entry.get("age_s"))
         if entry_age is not None:
             ages.append(entry_age)
-        if sensor_scan is None:
+        frame_id = str((msg.get("header") or {}).get("frame_id") or "")
+        native = (
+            not offset
+            or _is_base_frame(frame_id)
+            or _mir_mount_for_scan(frame_id, topic) is not None
+        )
+        if sensor_scan is None and native:
             candidate = mir_laser_scan_message_to_scan2d(msg)
             if scan_has_returns(candidate):
                 sensor_scan = candidate
-        chunk = _laser_scan_dict_to_points(msg, topic=topic)
+        chunk = _laser_scan_dict_to_points(msg, topic=topic, mount=mount)
         if chunk.sensor.size:
             sensor_chunks.append(chunk.sensor)
         if chunk.base_link.size:

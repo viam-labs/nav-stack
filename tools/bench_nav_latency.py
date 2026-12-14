@@ -311,7 +311,6 @@ class NavLikeLoop:
             scan,
             global_occ=self._global_occ,
             global_costs=self._global_costs,
-            mapping=True,
         )
         pts = scan_to_world_points(pose, scan)
         guard = self._guard
