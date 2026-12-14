@@ -534,6 +534,8 @@ class OdometryFromLidar:
         # The pose handed on at the last frame, once slip has been seen;
         # until then the robot's own odometry goes through untouched.
         self._out_at_frame: Optional[np.ndarray] = None
+        # Set when registering a frame raised: no frame is registered after it.
+        self._error: Optional[str] = None
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -549,8 +551,12 @@ class OdometryFromLidar:
         raw = self._inner.get_odom()
         self._follow_own(raw)
         scan, self._pending = self._pending, None
-        if scan is not None:
-            self._register(scan, raw)
+        if scan is not None and self._error is None:
+            held = None if self._odometry is None else self._odometry.pose.copy()
+            try:
+                self._register(scan, raw)
+            except Exception as exc:  # noqa: BLE001 - SLAM must keep its odometry
+                self._stop_after(exc, held)
         if self._odometry is None:
             return raw
         if self._watch:
@@ -578,12 +584,30 @@ class OdometryFromLidar:
             "watching": bool(self._watch),
             "slip": bool(self._slip),
             "slips": int(self._slips),
+            "error": self._error,
             "frames": 0 if odo is None else odo.frames,
             "held": 0 if odo is None else odo.held,
             "last_matched_points": 0 if odo is None else odo.last_matched,
             "last_ms": 0.0 if odo is None else round(odo.last_ms, 1),
             "planes": 0 if odo is None else odo.planes(),
         }
+
+    def _stop_after(self, exc: Exception, held: Optional[np.ndarray]) -> None:
+        """Registering a frame raised: register no more, and let the robot's own odometry carry on.
+
+        The pose handed on stays where the last registered frame left it,
+        with the robot's own motion since that frame added, so nothing jumps;
+        a failure on the first frame leaves the robot's odometry untouched.
+        """
+        self._error = f"{type(exc).__name__}: {exc}"
+        if self._odometry is not None and held is not None:
+            self._odometry.pose = held
+        self._slip = False
+        if self._log is not None:
+            self._log(
+                f"lidar odometry: stopped after an error ({self._error}): "
+                "SLAM follows the robot's own odometry"
+            )
 
     def _follow_own(self, raw: Optional[conv.OdomReading]) -> None:
         """Advance the robot's own odometry chain by ``raw``, as the engine would read it."""

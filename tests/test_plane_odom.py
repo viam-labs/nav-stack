@@ -399,6 +399,63 @@ def test_between_frames_the_robot_s_own_motion_carries_on():
     assert math.hypot(moved.x, moved.y) > 0.5 * math.hypot(true.x, true.y)
 
 
+def test_a_frame_that_cannot_be_registered_leaves_slam_its_odometry(monkeypatch):
+    path = _path()
+    robot = _Robot(path)
+    said = []
+    cfg = SlamConfig.from_dict(
+        {"base": "b", "lidars": [{"name": "l", "z_min": 0.0, "z_max": 2.4}]}
+    )
+    sensors = plane_odom.wrap_sensors(robot, cfg, log=said.append)
+    for _ in range(20):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        before = sensors.get_odom()
+        robot.advance()
+    assert sensors.status()["active"] and sensors.status()["error"] is None
+    calls = []
+
+    def broken(self, *args, **kwargs):
+        calls.append(1)
+        self.pose = self.pose + 5.0  # half done when it fails
+        raise FloatingPointError("no solution")
+
+    monkeypatch.setattr(plane_odom.PlaneOdometry, "step", broken)
+    poses = [before.pose]
+    for _ in range(10):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        poses.append(sensors.get_odom().pose)
+        robot.advance()
+    # One failure ends it: no frame is tried again, and it says why once.
+    assert len(calls) == 1
+    assert sensors.status()["error"] == "FloatingPointError: no solution"
+    assert sum("stopped after an error" in line for line in said) == 1
+    # Nothing jumps: from the last registered pose on, each step handed on is
+    # the wheels' own (these wheels are true), the failed frame's included.
+    for i, (a, b) in enumerate(zip(poses, poses[1:])):
+        moved, wheels = _motion(a, b), _motion(path[19 + i], path[20 + i])
+        assert (moved.x, moved.y, moved.theta) == pytest.approx(
+            (wheels.x, wheels.y, wheels.theta), abs=1e-6
+        )
+
+
+def test_a_first_frame_that_cannot_be_registered_changes_nothing(monkeypatch):
+    def broken(self, *args, **kwargs):
+        raise ValueError("bad frame")
+
+    monkeypatch.setattr(plane_odom.PlaneOdometry, "step", broken)
+    for three_d in (True, False):
+        robot = _Robot(_path(), three_d=three_d)
+        sensors = _wrapped(robot)
+        for _ in range(5):
+            sensors.get_scan(max_age_s=0.75, fresh=True)
+            handed = sensors.get_odom()
+            assert handed is robot.last
+            robot.advance()
+        status = sensors.status()
+        assert status["error"] == "ValueError: bad frame"
+        assert not status["active"] and not status["slip"]
+
+
 # -- a 2D lidar under auto: the wheels lead, the lidar watches them -----------
 
 
