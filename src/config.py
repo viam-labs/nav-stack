@@ -157,6 +157,21 @@ def sensor_twist_to_body(
     return float(vx), float(vy)
 
 
+def twist_between_conventions(
+    vx: float, vy: float, source: str, target: str
+) -> tuple[float, float]:
+    """Re-express a linear twist given in ``source`` axes in ``target`` axes.
+
+    For a movement sensor whose axes differ from the base's: an AgiBot X2's leg
+    odometry reports +x forward while its base drives on Viam ``linear.y``.
+    """
+    fwd, left = sensor_twist_to_body(vx, vy, source)
+    if target in BASE_VELOCITY_Y_FORWARD:
+        # +y forward, +x right.
+        return -left + 0.0, fwd
+    return fwd, left
+
+
 def viam_set_velocity_to_body_twist(
     linear_x_mm_s: float,
     linear_y_mm_s: float,
@@ -1084,6 +1099,10 @@ class SlamConfig:
     scan_max_age_s: float = 2.0
     # How body twist (vx forward, vy lateral) maps to the Viam base SetVelocity axes.
     base_velocity_convention: str = BASE_VELOCITY_VIAM
+    # Axes of the movement sensor's GetLinearVelocity when they differ from the
+    # base's (an AgiBot X2's leg odometry reports +x forward; its base drives on
+    # linear.y). Empty: the same as ``base_velocity_convention``.
+    movement_sensor_velocity_convention: str = ""
     map: MapSettings = field(default_factory=MapSettings)
     slam_params: Mapping = field(default_factory=dict)
     # Automatically run global_localize shortly after starting in localizing mode.
@@ -1393,6 +1412,14 @@ class SlamConfig:
         # Normalize legacy ``mir`` to the canonical Y-forward name.
         if convention == BASE_VELOCITY_MIR:
             convention = BASE_VELOCITY_VIAM
+        sensor_convention = str(d.get("movement_sensor_velocity_convention") or "")
+        if sensor_convention and sensor_convention not in BASE_VELOCITY_CONVENTIONS:
+            raise ValueError(
+                "movement_sensor_velocity_convention must be one of "
+                f"{sorted(BASE_VELOCITY_CONVENTIONS)}"
+            )
+        if sensor_convention == BASE_VELOCITY_MIR:
+            sensor_convention = BASE_VELOCITY_VIAM
         # Prefer slam-level convention for the sim world when not overridden in sim{}.
         if "base_velocity_convention" not in (d.get("sim") or {}):
             sim = SimConfig(
@@ -1597,6 +1624,7 @@ class SlamConfig:
             "map_health_auto_heal": map_health_auto_heal,
             "map_health_auto_clear": map_health_auto_clear,
             "base_velocity_convention": convention,
+            "movement_sensor_velocity_convention": sensor_convention,
             "map": MapSettings.from_dict(stb_raw),
             "slam_params": slam_params_raw,
             # Sim seeds SLAM pose from sim.seed_*; startup global_localize is

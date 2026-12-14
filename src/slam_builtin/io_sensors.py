@@ -173,6 +173,7 @@ class BuiltinSensors:
         self._sample_hist: deque = deque(maxlen=128)
         # Whether the robot leans enough to level 3D clouds by (``lean_now``).
         self._leveling = False
+        self._lean_asked = False
         self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
@@ -372,10 +373,23 @@ class BuiltinSensors:
             return None
         return float(reading.roll), float(reading.pitch)
 
+    def _ask_for_lean(self) -> None:
+        """Have the odometry reader fetch the orientation, which a wheel or leg
+        odometry reader skips otherwise. Once, at the first 3D cloud."""
+        if self._lean_asked or not getattr(self._cfg, "level_3d_clouds", True):
+            return
+        self._lean_asked = True
+        want = getattr(self._odom_reader, "want_lean", None)
+        if callable(want):
+            want()
+
     def _pcd_to_scan(self, raw: bytes, lidar: LidarConfig) -> conv.LaserScan2D:
         pts = conv.parse_pcd(raw)
         max_pts = 4000 if lidar.obstacles_only else 0
-        level = None if conv.cloud_is_planar(pts) else self.lean_now()
+        level = None
+        if not conv.cloud_is_planar(pts):
+            self._ask_for_lean()
+            level = self.lean_now()
         pts = conv.prepare_lidar_point_cloud(
             pts,
             cloud_frame=lidar.cloud_frame,

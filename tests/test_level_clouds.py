@@ -134,7 +134,7 @@ def _pcd(points: np.ndarray) -> bytes:
 def sensors():
     from src.slam_builtin.io_sensors import BuiltinSensors
 
-    def make(**extra):
+    def make(odom_reader=None, **extra):
         cfg = SlamConfig.from_dict(
             {
                 "base": "b",
@@ -154,6 +154,7 @@ def sensors():
             heading_sensor=None,
             shm_lidar=None,
             loop=loop,
+            odom_reader=odom_reader,
         )
         return s, cfg.lidars[0]
 
@@ -179,6 +180,35 @@ def test_slam_levels_a_3d_cloud_by_the_newest_lean(sensors):
     scan = s._pcd_to_scan(raw, lidar)  # noqa: SLF001
     assert scan.leveled
     assert int(np.sum(scan.cloud_xyz[:, 0] < 4.8)) == 0
+
+
+class _Reader:
+    def __init__(self):
+        self.asked = 0
+
+    def want_lean(self):
+        self.asked += 1
+
+
+def test_the_first_3d_cloud_has_the_odometry_reader_fetch_the_lean(sensors):
+    # A wheel or leg odometry reader reads no orientation unless asked; without
+    # it a real robot would have no lean to level by.
+    reader = _Reader()
+    s, lidar = sensors(odom_reader=reader)
+    ring = np.column_stack(
+        [5 * np.cos(np.linspace(0, 6.2, 400)), 5 * np.sin(np.linspace(0, 6.2, 400))]
+    )
+    s._pcd_to_scan(_pcd(np.column_stack([ring, np.zeros(400)])), lidar)  # noqa: SLF001
+    assert reader.asked == 0  # a 2D lidar costs nothing
+    raw = _pcd(_seen_from_leaning_robot(_room()))
+    s._pcd_to_scan(raw, lidar)  # noqa: SLF001
+    s._pcd_to_scan(raw, lidar)  # noqa: SLF001
+    assert reader.asked == 1
+
+    off = _Reader()
+    s, lidar = sensors(odom_reader=off, level_3d_clouds=False)
+    s._pcd_to_scan(raw, lidar)  # noqa: SLF001
+    assert off.asked == 0
 
 
 @pytest.mark.parametrize(

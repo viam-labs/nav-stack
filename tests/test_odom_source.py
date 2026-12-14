@@ -364,3 +364,82 @@ def test_sync_heading_aligns_twist_integrator():
     assert second.pose is not None
     assert second.pose.x == pytest.approx(0.0, abs=1e-9)
     assert second.pose.y == pytest.approx(0.1)
+
+
+# -- a movement sensor whose axes differ from the base's -------------------------
+
+
+def test_x_forward_leg_odometry_on_a_y_forward_base_reads_forward_on_vy():
+    # AgiBot X2: leg odometry reports +x forward, +y left; the base drives on
+    # Viam linear.y. Readings come out in the base's axes, so every consumer
+    # that converts with base_velocity_convention gets forward right.
+    s = FakeMovementSensor(
+        angular_velocity=True, linear_velocity=True, lv=(0.5, 0.1, 0.0)
+    )
+    times = iter([100.0, 100.2])
+    reader = TypedMovementSensorOdom(
+        s,
+        TypedOdomConfig(
+            velocity_convention="viam", sensor_velocity_convention="x_forward"
+        ),
+        clock=lambda: next(times),
+    )
+    first = asyncio.run(reader.read())
+    second = asyncio.run(reader.read())
+    # Viam axes: +y forward, +x right; 0.1 m/s left is -0.1 on x.
+    assert first.vy == pytest.approx(0.5)
+    assert first.vx == pytest.approx(-0.1)
+    # Dead reckoning: forward is world +X, left is world +Y.
+    assert second.pose.x == pytest.approx(0.1)
+    assert second.pose.y == pytest.approx(0.02)
+    dbg = reader.debug_dict()
+    assert dbg["remapped"] is True
+    assert (dbg["raw_lv_x"], dbg["raw_lv_y"]) == (
+        pytest.approx(0.5),
+        pytest.approx(0.1),
+    )
+
+
+@pytest.mark.parametrize(
+    "base, sensor, lv, expected",
+    [
+        ("viam", "", (0.1, 0.5), (0.1, 0.5)),
+        ("viam", "viam", (0.1, 0.5), (0.1, 0.5)),
+        ("viam", "mir", (0.1, 0.5), (0.1, 0.5)),
+        ("x_forward", "x_forward", (0.5, 0.1), (0.5, 0.1)),
+        # A Y-forward sensor on an X-forward base: forward 0.5, right 0.1.
+        ("x_forward", "viam", (0.1, 0.5), (0.5, -0.1)),
+    ],
+)
+def test_sensor_axes_convert_only_when_they_differ(base, sensor, lv, expected):
+    s = FakeMovementSensor(linear_velocity=True, lv=(*lv, 0.0))
+    reading, reader = _read(
+        s,
+        TypedOdomConfig(velocity_convention=base, sensor_velocity_convention=sensor),
+    )
+    assert (reading.vx, reading.vy) == (
+        pytest.approx(expected[0]),
+        pytest.approx(expected[1]),
+    )
+    assert reader.debug_dict()["remapped"] is (lv != expected)
+
+
+def test_wheel_odometry_reads_the_lean_only_once_asked():
+    # Wheel/leg odometry needs no orientation for its twist, so the reader
+    # skips it; leveling 3D clouds needs the lean.
+    s = FakeMovementSensor(
+        angular_velocity=True, linear_velocity=True, orientation=True
+    )
+    reader = TypedMovementSensorOdom(s, TypedOdomConfig())
+    plain = asyncio.run(reader.read())
+    assert plain.roll is None and plain.pitch is None
+    assert "get_orientation" not in s.calls
+    reader.want_lean()
+    leaning = asyncio.run(reader.read())
+    assert leaning.roll == pytest.approx(0.0) and leaning.pitch == pytest.approx(0.0)
+    assert s.calls["get_orientation"] == 1
+    # Without orientation support, asking changes nothing.
+    bare = FakeMovementSensor(angular_velocity=True, linear_velocity=True)
+    bare_reader = TypedMovementSensorOdom(bare, TypedOdomConfig(read_lean=True))
+    assert asyncio.run(bare_reader.read()).pitch is None
+    assert "get_orientation" not in bare.calls

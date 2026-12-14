@@ -28,6 +28,11 @@ integrating acceleration (drifts quadratically), which is unusable as odometry.
   apply the body X/Y swap.
 * ``x_forward``: keep X-forward (``vx`` = forward, ``vy`` = left).
 
+A sensor whose own axes differ (``sensor_velocity_convention``, e.g. an AgiBot
+X2's +x-forward leg odometry on a base that drives on ``linear.y``) has its
+twist turned into ``velocity_convention`` axes here, so nothing downstream
+needs to know.
+
 When linear velocity is available but ``trust_pose`` is off, this reader
 dead-reckons an odom ``pose`` from twist (so ``has_pose`` is true for
 velocity-only wheeled sensors). Integration uses a world frame where
@@ -44,7 +49,11 @@ from typing import Any, Dict, Mapping, Optional
 
 from viam.components.movement_sensor import MovementSensor
 
-from ..config import BASE_VELOCITY_VIAM, BASE_VELOCITY_Y_FORWARD
+from ..config import (
+    BASE_VELOCITY_VIAM,
+    BASE_VELOCITY_Y_FORWARD,
+    twist_between_conventions,
+)
 from ..geom import conversions as conv
 from .still_gyro import StillGyro
 
@@ -74,9 +83,16 @@ class TypedOdomConfig:
     # How GetLinearVelocity is framed. ``viam`` / ``mir``: +y is forward (Tracer,
     # rdk:builtin:wheeled). ``x_forward``: +x is forward.
     velocity_convention: str = BASE_VELOCITY_VIAM
+    # How the sensor itself frames GetLinearVelocity, when that differs from
+    # ``velocity_convention``; readings are turned into ``velocity_convention``.
+    # Empty: the same.
+    sensor_velocity_convention: str = ""
     # With wheel speed: hold the heading and learn the gyro's zero while the
     # wheels say the robot is still (still_gyro.py).
     still_gyro: bool = True
+    # Read the orientation for the robot's lean (roll, pitch) even when nothing
+    # else needs it. ``TypedMovementSensorOdom.want_lean`` turns it on later.
+    read_lean: bool = False
 
 
 @dataclass
@@ -129,6 +145,23 @@ class TypedMovementSensorOdom:
         self.still_gyro: Optional[StillGyro] = (
             StillGyro() if self._cfg.still_gyro else None
         )
+        self._read_lean = bool(self._cfg.read_lean)
+        sensor_axes = self._cfg.sensor_velocity_convention
+        self._remap_from = (
+            sensor_axes
+            if sensor_axes
+            and (sensor_axes in BASE_VELOCITY_Y_FORWARD)
+            != (self._cfg.velocity_convention in BASE_VELOCITY_Y_FORWARD)
+            else None
+        )
+
+    def want_lean(self) -> None:
+        """Read the orientation from now on, for the robot's lean.
+
+        SLAM calls this when it first sees a 3D cloud it may level, so a robot
+        with only 2D lidars makes no extra call.
+        """
+        self._read_lean = True
 
     # Beyond this gap the held velocity is no longer trusted (robot may have
     # been stopped by a command that landed after our last sample).
@@ -206,10 +239,13 @@ class TypedMovementSensorOdom:
             and p.linear_acceleration_supported
             and not use_lv  # never double-integrate accel on top of wheel twist
         )
-        # Orientation is needed to remove gravity from accel, to snap heading, or
-        # to orient a trusted pose.
+        # Orientation is needed to remove gravity from accel, to snap heading, to
+        # orient a trusted pose, or for the lean that levels 3D clouds.
         need_orientation = p.orientation_supported and (
-            use_accel or cfg.snap_heading or (cfg.trust_pose and p.position_supported)
+            use_accel
+            or cfg.snap_heading
+            or (cfg.trust_pose and p.position_supported)
+            or self._read_lean
         )
 
         # Fire every needed typed getter concurrently (one round-trip).
@@ -250,10 +286,15 @@ class TypedMovementSensorOdom:
             ly = float(getattr(lv, "y", 0.0) or 0.0)
             lz = float(getattr(lv, "z", 0.0) or 0.0)
             raw_lv = (lx, ly, lz)
-            # Keep sensor-native axes. Body-frame conversion belongs at the
-            # drive/publish boundary, not here (builtin probe expects viam
-            # forward on vy).
+            # Keep the base's axes (``velocity_convention``). Body-frame
+            # conversion belongs at the drive/publish boundary, not here
+            # (builtin probe expects viam forward on vy).
             vx, vy = lx, ly
+            if self._remap_from is not None:
+                vx, vy = twist_between_conventions(
+                    lx, ly, self._remap_from, cfg.velocity_convention
+                )
+                remapped = True
 
         # One timestamp per reading, for the gyro zero and the integration.
         now = self._clock() if use_lv else None
