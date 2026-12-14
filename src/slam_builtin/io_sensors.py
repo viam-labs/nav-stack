@@ -82,11 +82,18 @@ class BuiltinSensors:
         skip_get_laser_scan: Optional[set] = None,
         scan_max_age_s: float = 2.0,
         odom_reader=None,
+        lean_sensor=None,
     ):
         self._cfg = cfg
         self._cameras = dict(cameras or {})
         self._movement = movement_sensor
         self._heading = heading_sensor
+        # ``lean_sensor``: an IMU whose gravity gives the lean to level by.
+        self._lean_sensor = lean_sensor
+        self._tilt = None
+        self._lean_reads = 0
+        self._lean_failures = 0
+        self._lean_last: Optional[tuple] = None
         self._shm = shm_lidar
         self._loop = loop
         self._logger = logger
@@ -437,10 +444,68 @@ class BuiltinSensors:
             }
         return out
 
+    async def _read_lean_safely(self) -> Optional[Tuple[float, float]]:
+        """The lean sensor's ``(roll, pitch)`` of base_link, or None (counted)."""
+        from ..odom.tilt import GravityTilt
+
+        sensor = self._lean_sensor
+        try:
+            accel, gyro = await asyncio.gather(
+                sensor.get_linear_acceleration(), sensor.get_angular_velocity()
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - counted; no lean this sample
+            self._lean_failures += 1
+            return None
+        mount = getattr(self._cfg, "lean_sensor_mount", None) or (0.0, 0.0, 0.0)
+        rotation = conv._mount_rotation(*mount)  # noqa: SLF001
+        if self._tilt is None:
+            self._tilt = GravityTilt(rotation)
+        else:
+            self._tilt.set_rotation(rotation)
+        # Viam's angular velocity is degrees per second.
+        rates = [math.radians(float(getattr(gyro, k, 0.0) or 0.0)) for k in "xyz"]
+        lean = self._tilt.update(
+            [float(getattr(accel, k, 0.0) or 0.0) for k in "xyz"],
+            rates,
+            time.monotonic(),
+        )
+        self._lean_reads += 1
+        self._lean_last = None if lean is None else (time.monotonic(), lean)
+        return lean
+
+    def lean_debug(self) -> dict:
+        """Where the lean comes from, what it is, and whether clouds are leveled by it."""
+        name = getattr(self._cfg, "lean_sensor", None)
+        out = {
+            "source": name or (getattr(self._cfg, "movement_sensor", None) or "none"),
+            "leveling": bool(self._leveling),
+        }
+        with self._sample_lock:
+            newest = self._sample_hist[-1][1] if self._sample_hist else None
+        if newest is not None and newest.roll is not None and newest.pitch is not None:
+            out["roll_deg"] = round(math.degrees(float(newest.roll)), 2)
+            out["pitch_deg"] = round(math.degrees(float(newest.pitch)), 2)
+        if name:
+            out["reads"] = self._lean_reads
+            out["failures"] = self._lean_failures
+            mount = getattr(self._cfg, "lean_sensor_mount", None)
+            if mount is not None:
+                out["mount_deg"] = {
+                    k: round(math.degrees(v), 2)
+                    for k, v in zip(("theta", "pitch", "roll"), mount)
+                }
+        return out
+
     def _ask_for_lean(self) -> None:
         """Have the odometry reader fetch the orientation, which a wheel or leg
         odometry reader skips otherwise. Once, at the first 3D cloud."""
         if self._lean_asked or not getattr(self._cfg, "level_3d_clouds", True):
+            return
+        if self._lean_sensor is not None:
+            # The lean comes from the lean sensor; the odometry's is not used.
+            self._lean_asked = True
             return
         self._lean_asked = True
         want = getattr(self._odom_reader, "want_lean", None)
@@ -938,20 +1003,23 @@ class BuiltinSensors:
             with self._sample_lock:
                 self._sample_read_at = time.monotonic()
             heading = None
+            lean = None
             try:
+                # Odometry, heading and lean at the same time: one round trip,
+                # and each is from the moment of the odometry.
+                reads = [self._read_odom_wheels()]
                 if self._sampler_reads_heading():
-                    # Odometry and heading at the same time: one round trip,
-                    # and the heading is from the moment of the odometry.
-                    sample, heading = await asyncio.wait_for(
-                        asyncio.gather(
-                            self._read_odom_wheels(), self._read_heading_safely()
-                        ),
-                        timeout=self._ODOM_STUCK_S,
-                    )
-                else:
-                    sample = await asyncio.wait_for(
-                        self._read_odom_wheels(), timeout=self._ODOM_STUCK_S
-                    )
+                    reads.append(self._read_heading_safely())
+                if self._lean_sensor is not None:
+                    reads.append(self._read_lean_safely())
+                got = await asyncio.wait_for(
+                    asyncio.gather(*reads), timeout=self._ODOM_STUCK_S
+                )
+                sample = got[0]
+                if self._sampler_reads_heading():
+                    heading = got[1]
+                if self._lean_sensor is not None:
+                    lean = got[-1]
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
@@ -962,6 +1030,14 @@ class BuiltinSensors:
                 sample = None
             if sample is not None and heading is not None:
                 sample = self._merge_heading(sample, heading)
+            if sample is not None and self._lean_sensor is not None:
+                # The lean sensor's lean, or none: never the odometry's,
+                # which is another body's when a lean sensor is set.
+                sample = replace(
+                    sample,
+                    roll=None if lean is None else lean[0],
+                    pitch=None if lean is None else lean[1],
+                )
             if sample is not None:
                 self._record_sample(sample, time.monotonic())
             else:

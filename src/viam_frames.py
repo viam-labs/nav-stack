@@ -385,10 +385,77 @@ def apply_framesystem_to_slam_cfg(
     _apply_movement_sensor_yaw(
         cfg, configs, raw, notes, y_forward_base=bool(y_forward_base)
     )
+    _apply_lean_sensor_mount(
+        cfg, configs, raw, notes, y_forward_base=bool(y_forward_base)
+    )
     _apply_footprint_crop(cfg, configs, raw, notes)
     for line in notes:
         log.info("framesystem: %s", line)
     return cfg, notes
+
+
+def _apply_lean_sensor_mount(
+    cfg,
+    configs: Sequence[Any],
+    raw: Mapping,
+    notes: List[str],
+    *,
+    y_forward_base: bool,
+) -> None:
+    """Set ``lean_sensor_mount`` (its axes in base_link) from the framesystem.
+
+    A lean sensor framed on one of SLAM's lidars (an X2's ``imu-lidar`` on
+    ``lidar``) is placed through that lidar's mount as SLAM uses it, which
+    may be set in config: the frame system's own walk to ``base`` misses a
+    lidar hung from a joint chain such as a humanoid's waist.
+    """
+    from .geom import conversions as conv
+
+    name = str(getattr(cfg, "lean_sensor", "") or "")
+    if not name:
+        return
+    if "lean_sensor_mount" in raw:
+        notes.append(f"lean sensor {name}: mount from config (override)")
+        return
+    frames = _frame_entries(configs)
+    lidars = {lidar.name: lidar for lidar in getattr(cfg, "lidars", [])}
+    carrier = None
+    cur, seen = name, set()
+    while cur in frames and cur not in seen:
+        seen.add(cur)
+        parent = str(
+            getattr(frames[cur].pose_in_observer_frame, "reference_frame", "") or ""
+        )
+        if parent in lidars:
+            carrier = parent
+            break
+        cur = parent
+    if carrier is not None:
+        rel = pose_of_frame_in_destination(configs, name, carrier)
+        lidar = lidars[carrier]
+        T = np.eye(4, dtype=float)
+        T[:3, :3] = conv._mount_rotation(  # noqa: SLF001
+            lidar.theta, lidar.pitch, lidar.roll
+        ) @ conv._mount_rotation(rel.theta, rel.pitch, rel.roll)  # noqa: SLF001
+        mount = _matrix_to_mount(T)
+        where = f"on lidar {carrier}"
+    else:
+        base_name = str(getattr(cfg, "base", "") or "base")
+        mount = pose_of_frame_in_destination(
+            configs, name, base_name, y_forward_base=y_forward_base
+        )
+        where = f"in {base_name}"
+    if mount is None:
+        notes.append(
+            f"lean sensor {name}: no framesystem frame; its axes are taken as base_link's"
+        )
+        return
+    cfg.lean_sensor_mount = (mount.theta, mount.pitch, mount.roll)
+    notes.append(
+        f"lean sensor {name}: mount from framesystem {where} "
+        f"θ={math.degrees(mount.theta):.1f}° pitch={math.degrees(mount.pitch):.1f}° "
+        f"roll={math.degrees(mount.roll):.1f}°"
+    )
 
 
 def _apply_movement_sensor_yaw(

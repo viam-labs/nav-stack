@@ -159,6 +159,7 @@ class SlamService(SLAM):
         self._cameras: dict = {}
         self._movement_sensor: Optional[MovementSensor] = None
         self._heading_sensor: Optional[MovementSensor] = None
+        self._lean_sensor: Optional[MovementSensor] = None
         self._map_display_hold = False
         self._visible_map_generation = 0
         self._startup_global_localize_task: Optional[asyncio.Task] = None
@@ -269,6 +270,7 @@ class SlamService(SLAM):
             self._cameras = {}
             self._movement_sensor = None
             self._heading_sensor = None
+            self._lean_sensor = None
         else:
             self._cameras = {
                 lidar.name: cast(
@@ -290,6 +292,14 @@ class SlamService(SLAM):
                     dependencies[MovementSensor.get_resource_name(cfg.heading_sensor)],
                 )
                 if cfg.heading_sensor
+                else None
+            )
+            self._lean_sensor = (
+                cast(
+                    MovementSensor,
+                    dependencies[MovementSensor.get_resource_name(cfg.lean_sensor)],
+                )
+                if cfg.lean_sensor
                 else None
             )
 
@@ -328,6 +338,7 @@ class SlamService(SLAM):
                 skip_get_laser_scan=self._skip_get_laser_scan,
                 scan_max_age_s=float(cfg.scan_max_age_s or 2.0),
                 odom_reader=odom_reader,
+                lean_sensor=self._lean_sensor,
             )
             self._builtin_sensors = sensors
             if self._lidars_need_framesystem(attrs) and get_parent_robot() is not None:
@@ -435,6 +446,8 @@ class SlamService(SLAM):
         if cfg.movement_sensor and "movement_sensor_yaw_deg" not in raw_attrs:
             return True
         if cfg.heading_sensor and "heading_sensor_yaw_deg" not in raw_attrs:
+            return True
+        if cfg.lean_sensor and "lean_sensor_mount" not in raw_attrs:
             return True
         return False
 
@@ -1943,6 +1956,12 @@ class SlamService(SLAM):
             status["movement_sensor_yaw_deg"] = self._cfg.movement_sensor_yaw_deg
             status["map_when_still"] = self._cfg.map_when_still
             status["heading_sensor"] = self._cfg.heading_sensor
+            lean_debug = getattr(self._builtin_sensors, "lean_debug", None)
+            if callable(lean_debug):
+                try:
+                    status["lean"] = lean_debug()
+                except Exception:  # noqa: BLE001
+                    pass
             stamps = {}
             stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
             if callable(stamp_debug):

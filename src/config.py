@@ -72,6 +72,21 @@ def _plane_odometry_mode(value) -> str:
     return mode
 
 
+def _lean_sensor_mount(value) -> Optional[Tuple[float, float, float]]:
+    """``lean_sensor_mount`` ``{"theta", "pitch", "roll"}`` (radians) as a tuple, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            'lean_sensor_mount must be an object such as {"theta": 0, "pitch": 0, "roll": 0}'
+        )
+    return (
+        float(value.get("theta", 0.0)),
+        float(value.get("pitch", 0.0)),
+        float(value.get("roll", 0.0)),
+    )
+
+
 def _heading_recover_max_deg(value) -> float:
     """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
     deg = float(value)
@@ -961,6 +976,13 @@ class SlamConfig:
     # standing). 2D lidars and robots whose movement sensor reports no
     # orientation are unaffected.
     level_3d_clouds: bool = True
+    # A movement sensor whose accelerometer and gyro give the lean to level
+    # by, instead of the movement sensor's orientation: one on the lidar's own
+    # body (an AgiBot X2's ``imu-lidar``) when the odometry's orientation is
+    # another body's. ``lean_sensor_mount`` is its axes' (theta, pitch, roll)
+    # in base_link, radians; omitted, from the frame system.
+    lean_sensor: Optional[str] = None
+    lean_sensor_mount: Optional[Tuple[float, float, float]] = None
     # How far either side of the odometry heading a mapping heading recovery
     # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
     # of degrees off after a spin. Lower it for a narrow lidar on a robot with
@@ -1630,6 +1652,8 @@ class SlamConfig:
             ),
             "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
             "level_3d_clouds": bool(d.get("level_3d_clouds", True)),
+            "lean_sensor": str(d.get("lean_sensor") or "") or None,
+            "lean_sensor_mount": _lean_sensor_mount(d.get("lean_sensor_mount")),
             "heading_recover_max_deg": _heading_recover_max_deg(
                 d.get("heading_recover_max_deg", 180.0)
             ),
@@ -1718,6 +1742,8 @@ class SlamConfig:
             deps.append(self.movement_sensor)
         if self.heading_sensor:
             deps.append(self.heading_sensor)
+        if self.lean_sensor and self.lean_sensor not in deps:
+            deps.append(self.lean_sensor)
         return deps
 
     def uses_sim(self) -> bool:
