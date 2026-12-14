@@ -563,6 +563,62 @@ def test_a_robot_without_odometry_still_gets_the_lidar_s():
     assert math.hypot(handed.pose.x - moved.x, handed.pose.y - moved.y) < 0.06
 
 
+class _Heights(_Robot):
+    """A robot whose lidars, one cloud each, stand at ``heights``; ``None`` is a 3D lidar.
+
+    The scan handed on merges them all, as SLAM's sensors merge their lidars.
+    """
+
+    def __init__(self, path, heights, **kw):
+        super().__init__(path, three_d=False, **kw)
+        self.heights, self.frames = heights, []
+
+    def get_scan(self, max_age_s: float = 2.0, *, fresh: bool = False):
+        _NOW[0] += TICK_S
+        self.frames = []
+        for h in self.heights:
+            cloud = _room_cloud(
+                self.path[self.i], self.rng, n=800 if h is not None else 6000
+            )
+            if h is not None:
+                cloud[:, 2] = h
+            self.frames.append((f"lidar at {h}", _Scan(cloud)))
+        merged = np.vstack([s.cloud_xyz for _, s in self.frames])
+        scan = _Scan(merged)
+        scan.cloud_xyz = None  # a merged scan carries no 3D points
+        scan.to_points = lambda: merged[:, :2]
+        return scan
+
+    def mapping_frames(self):
+        return list(self.frames)
+
+
+def test_2d_lidars_at_two_heights_are_2d():
+    # tracer2a, 2026-12-14: rplidar at 0.21 m and top-rplidar at 1.2 m. Their
+    # clouds together span a meter of height; on one restart in three lidar
+    # odometry took that for a 3D lidar, held the wheels' guess on 967 frames
+    # in 968, and did not watch for slip.
+    robot = _Heights(_path(), heights=(0.21, 1.2))
+    sensors = _wrapped(robot)
+    for _ in range(5):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        sensors.get_odom()
+        robot.advance()
+    status = sensors.status()
+    assert status["watching"] and not status["active"]
+
+
+def test_a_3d_lidar_beside_a_2d_one_is_3d():
+    robot = _Heights(_path(), heights=(None, 0.21))
+    sensors = _wrapped(robot)
+    for _ in range(5):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        sensors.get_odom()
+        robot.advance()
+    status = sensors.status()
+    assert status["active"] and not status["watching"]
+
+
 # -- a 2D lidar under auto: the wheels lead, the lidar watches them -----------
 
 

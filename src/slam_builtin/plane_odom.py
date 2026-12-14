@@ -702,10 +702,12 @@ class OdometryFromLidar:
             xyz = getattr(scan, "cloud_xyz", None)
             if xyz is not None and len(xyz):
                 clouds.append(np.asarray(xyz, dtype=float))
-        if clouds:
+        # 3D when some lidar sees height. Two 2D lidars at different heights
+        # (tracer2a: 0.21 and 1.2 m) are flat each, though their points
+        # together span a meter.
+        if any(float(np.ptp(c[:, 2])) > _PLANAR_SPAN_M for c in clouds):
             pts = clouds[0] if len(clouds) == 1 else np.vstack(clouds)
-            if float(np.ptp(pts[:, 2])) > _PLANAR_SPAN_M:
-                return pts, False
+            return pts, False
         return np.asarray(scan.to_points(), dtype=float), True
 
     def _register(self, scan, raw: Optional[conv.OdomReading]) -> None:
