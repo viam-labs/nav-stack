@@ -490,11 +490,15 @@ def search_heading(
     yaw_step_deg: float = 4.0,
     min_score: float = 0.5,
     occupied_lookup: Optional[np.ndarray] = None,
+    max_turn_rad: Optional[float] = None,
 ) -> Tuple[Optional[conv.Pose2D], float]:
     """Best heading at ``pose``'s position. XY stays put.
 
     Used after an in-place spin, when wheel yaw can be tens of degrees off
-    and the narrow tracking window would not see the walls.
+    and the narrow tracking window would not see the walls. The whole circle
+    is searched unless ``max_turn_rad`` limits it to that far either side of
+    ``pose``: a narrow lidar's scan can fit another wall of a room far from
+    where a good gyro says the robot faces.
     """
     scan_xy = scan_endpoints_base_link(scan)
     if scan_xy.shape[0] < 20:
@@ -509,8 +513,12 @@ def search_heading(
     min_cov = max(0.0, wheel_cov - _COVERAGE_SHED)
     step = math.radians(yaw_step_deg)
     n = max(1, int(round(2.0 * math.pi / step)))
+    turns = range(n)
+    if max_turn_rad is not None and max_turn_rad < math.pi:
+        reach = int(max(0.0, max_turn_rad) // step)
+        turns = range(-reach, reach + 1)
     scored: list[tuple[float, float]] = []
-    for i in range(n):
+    for i in turns:
         yaw = conv.normalize_angle(pose.theta + i * step)
         score = float(
             _candidate_scores(

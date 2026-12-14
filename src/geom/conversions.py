@@ -70,6 +70,22 @@ def euler_from_orientation_vector(
     return orientation_vector_to_rpy(o_x, o_y, o_z, theta_deg)
 
 
+def _ov_roll_pitch(oz: float, theta_rad: float) -> Tuple[float, float]:
+    """Roll and pitch (Z-Y-X Euler, radians) of a unit Viam orientation vector.
+
+    Viam's definition (rdk ``OrientationVector.ToQuat``): the rotation is
+    ``Rz(lon) Ry(lat) Rz(theta)`` with ``lat = acos(oz)`` and
+    ``lon = atan2(oy, ox)``. Matches ``viam.spatialmath`` without needing it.
+    Roll and pitch come from the matrix's bottom row, ``(-sin(lat) cos(theta),
+    sin(lat) sin(theta), cos(lat))``, which ``lon`` does not enter.
+    """
+    lat = math.acos(max(-1.0, min(1.0, oz)))
+    sa, ca = math.sin(lat), math.cos(lat)
+    r20 = -sa * math.cos(theta_rad)
+    r21 = sa * math.sin(theta_rad)
+    return math.atan2(r21, ca), -math.asin(max(-1.0, min(1.0, r20)))
+
+
 def orientation_vector_to_rpy(
     o_x: float,
     o_y: float,
@@ -93,7 +109,13 @@ def orientation_vector_to_rpy(
     lateral = math.sqrt(ox * ox + oy * oy) / axis_norm
     if abs(oz_n) >= 0.9 and lateral <= 0.35:
         yaw = theta_rad if oz_n >= 0.0 else -theta_rad
-        return 0.0, 0.0, normalize_angle(yaw)
+        if oz_n < 0.0:
+            # Upside down: ``apply_sensor_upside_down`` corrects the rest.
+            return 0.0, 0.0, normalize_angle(yaw)
+        # The tilt is real, though: an AgiBot X2 stands 5° nose-down, and a
+        # zero here left it unleveled and gravity in its IMU's accel.
+        roll, pitch = _ov_roll_pitch(oz_n, theta_rad)
+        return roll, pitch, normalize_angle(yaw)
 
     from viam.proto.common import Orientation
     from viam.spatialmath import OrientationVector
@@ -914,6 +936,11 @@ class LaserScan2D:
     cloud_xy: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
     # Same points with height, so mapping can raytrace each Z band alone.
     cloud_xyz: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+    # The cloud was turned level by the robot's lean (``prepare_lidar_point_cloud``'s ``level``).
+    leveled: bool = field(default=False, repr=False, compare=False)
+    # When the middle of the sweep was measured (``time.monotonic``), from the
+    # driver's own stamp; None when the read time stands in for it.
+    captured_at: Optional[float] = field(default=None, repr=False, compare=False)
 
     def to_points(self) -> np.ndarray:
         """Return valid scan returns as ``(M, 2)`` XY points in the target frame."""
@@ -1314,6 +1341,45 @@ def _planar_scan(points: np.ndarray) -> bool:
     return float(np.max(z) - np.min(z)) < 0.01
 
 
+def cloud_is_planar(points: np.ndarray) -> bool:
+    """True for a 2D lidar's cloud in its own frame: no point has height. Such a cloud is not leveled."""
+    pts = np.asarray(points, dtype=float)
+    return pts.ndim != 2 or pts.shape[0] == 0 or _planar_scan(pts)
+
+
+# A robot leaning past LEVEL_FROM_RAD has its 3D clouds leveled until its lean
+# is back under LEVEL_UNTIL_RAD. Below that an IMU's lean is mostly its own
+# wobble: on IILABS's level floor (about 0.5 +- 0.3 deg) leveling by it moved
+# the height band's edges from frame to frame and SLAM's error grew by 1-2 cm,
+# while a ramp or a humanoid standing 5 degrees nose-down is well past it.
+LEVEL_FROM_RAD = math.radians(1.5)
+LEVEL_UNTIL_RAD = math.radians(1.0)
+
+
+def keeps_leveling(leveling: bool, roll: float, pitch: float) -> bool:
+    """Whether to level by ``(roll, pitch)``, given whether the last lean was leveled by."""
+    return math.hypot(roll, pitch) >= (LEVEL_UNTIL_RAD if leveling else LEVEL_FROM_RAD)
+
+
+def level_points(points: np.ndarray, roll: float, pitch: float) -> np.ndarray:
+    """base_link points turned by the robot's roll, then its pitch, so up is up.
+
+    ``roll`` and ``pitch`` (radians) are the robot's lean as a movement sensor
+    reports it: about its forward axis, then about its left axis. The frame
+    that comes out keeps the robot's heading and origin but lies level, so a
+    height band cut in it is the same height above the floor ahead as beside.
+    """
+    pts = np.asarray(points, dtype=float)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y = cr * pts[:, 1] - sr * pts[:, 2]
+    z = sr * pts[:, 1] + cr * pts[:, 2]
+    out = np.column_stack([cp * pts[:, 0] + sp * z, y, -sp * pts[:, 0] + cp * z])
+    if pts.shape[1] > 3:
+        out = np.column_stack([out, pts[:, 3:]])
+    return out
+
+
 def prepare_lidar_point_cloud(
     points: np.ndarray,
     *,
@@ -1334,8 +1400,14 @@ def prepare_lidar_point_cloud(
     footprint_width_m: float = 0.0,
     footprint_radius_m: float = 0.0,
     self_filter=None,
+    level: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
-    """Optical remap → mount → height band (returns base_link XYZ).
+    """Optical remap → mount → level → height band (returns base_link XYZ).
+
+    ``level`` is the robot's ``(roll, pitch)`` lean: a cloud with height is
+    turned by it (``level_points``) before the height band, so a robot that
+    leans does not cut the floor ahead into the band. A 2D lidar's flat cloud
+    (``cloud_is_planar``) is left as it is.
 
     Downsample runs **last** (after height / range gates) so a fixed point
     budget is spent on in-band obstacle hits — not empty/far pixels. For
@@ -1377,17 +1449,22 @@ def prepare_lidar_point_cloud(
             return np.empty((0, 3))
 
     if points_in_base_link:
+        if level is not None and not _planar_scan(pts):
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
     else:
         if cloud_frame == "camera_optical":
             pts = camera_optical_to_sensor_frame(pts)
         # A 2D graze smears along the ray. Collapse that tail before the
         # footprint crop, or the far end survives as a phantom beside the body.
-        if _planar_scan(pts):
+        planar = _planar_scan(pts)
+        if planar:
             pts = drop_shadowed_planar_returns(pts)
         pts = transform_lidar_mount_to_base_link(
             pts, x=x, y=y, z=z, theta=theta, pitch=pitch, roll=roll
         )
+        if level is not None and not planar:
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
 
     # Body rectangle in base_link (+X forward, +Y left). A radial min_range
@@ -2130,12 +2207,38 @@ def parse_pcd(raw: bytes) -> np.ndarray:
     Supports ASCII and uncompressed little-endian binary PCDs with at least x/y/z
     fields. Extra fields (e.g. rgb, intensity) are skipped.
     """
-    if not raw:
+    head = _pcd_head(raw)
+    if head is None:
         return np.empty((0, 3))
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+
+    if not fields or not {"x", "y", "z"} <= set(fields):
+        return np.empty((0, 3))
+
+    if data_fmt == "ascii":
+        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
+        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
+        col = {f: i for i, f in enumerate(fields)}
+        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
+            return np.empty((0, 3))
+        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+
+    structured = _pcd_records(body, fields, sizes, types, counts, npoints)
+    if structured is None or not {"x", "y", "z"} <= set(structured.dtype.names or ()):
+        return np.empty((0, 3))
+    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
+        float
+    )
+
+
+def _pcd_head(raw: bytes):
+    """``(header_text, data_fmt, body, fields, sizes, types, counts, npoints)``, or None."""
+    if not raw:
+        return None
     # Split header (ASCII) from data.
     idx = raw.find(b"DATA ")
     if idx < 0:
-        return np.empty((0, 3))
+        return None
     nl = raw.find(b"\n", idx)
     header_text = raw[:nl].decode("ascii", errors="replace")
     data_fmt = raw[idx + 5 : nl].decode("ascii").strip()
@@ -2166,19 +2269,54 @@ def parse_pcd(raw: bytes) -> np.ndarray:
 
     if not counts:
         counts = [1] * len(fields)
+    return header_text, data_fmt, body, fields, sizes, types, counts, npoints
 
-    if not fields or not {"x", "y", "z"} <= set(fields):
-        return np.empty((0, 3))
 
-    if data_fmt == "ascii":
-        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
-        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
-        col = {f: i for i, f in enumerate(fields)}
-        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
-            return np.empty((0, 3))
-        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+def pcd_sweep_middle_s(raw: bytes) -> Optional[float]:
+    """When the middle of a cloud's sweep was measured, in seconds on the sender's clock.
 
-    # Binary: build a numpy structured dtype matching the PCD record layout.
+    From a header comment ``# stamp_ns <n>``, nanoseconds since the epoch at
+    the cloud's first point (``viam:agibot:x2-lidar`` writes it when
+    ``GetPointCloud``'s ``extra`` has ``"stamp": true``), plus the mean of a
+    ``time`` field (seconds after the first point) when the cloud has one.
+    ``None`` without the comment.
+    """
+    head = _pcd_head(raw)
+    if head is None:
+        return None
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+    stamp_ns = None
+    for line in header_text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "#" and parts[1] == "stamp_ns":
+            try:
+                stamp_ns = int(parts[2])
+            except ValueError:
+                return None
+            break
+    if stamp_ns is None:
+        return None
+    middle = 0.0
+    if "time" in fields:
+        if data_fmt == "ascii":
+            col = fields.index("time")
+            times = [
+                float(r.split()[col])
+                for r in body.decode("ascii").splitlines()
+                if len(r.split()) > col
+            ]
+            middle = float(np.mean(times)) if times else 0.0
+        else:
+            records = _pcd_records(body, fields, sizes, types, counts, npoints)
+            if records is not None and len(records) and "time" in records.dtype.names:
+                times = records["time"].astype(float)
+                times = times[np.isfinite(times)]
+                middle = float(np.mean(times)) if times.size else 0.0
+    return stamp_ns * 1e-9 + middle
+
+
+def _pcd_records(body, fields, sizes, types, counts, npoints) -> Optional[np.ndarray]:
+    """A binary PCD body as a structured array, or None."""
     type_map = {
         ("F", 4): "f4",
         ("F", 8): "f8",
@@ -2196,16 +2334,11 @@ def parse_pcd(raw: bytes) -> np.ndarray:
             name = f if c == 1 else f"{f}_{k}"
             dtype_fields.append((name, np.dtype(np_t)))
     if not dtype_fields:
-        return np.empty((0, 3))
+        return None
     record = np.dtype(dtype_fields)
     record_size = record.itemsize
     if record_size == 0:
-        return np.empty((0, 3))
+        return None
     if npoints == 0:
         npoints = len(body) // record_size
-    structured = np.frombuffer(body[: npoints * record.itemsize], dtype=record)
-    if not {"x", "y", "z"} <= set(structured.dtype.names or ()):
-        return np.empty((0, 3))
-    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
-        float
-    )
+    return np.frombuffer(body[: npoints * record.itemsize], dtype=record)

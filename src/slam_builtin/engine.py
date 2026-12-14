@@ -5173,6 +5173,10 @@ class BuiltinSlamEngine:
             return None, float("-inf")
         lookup = self._occupied_lookup_for(occ_map)
         bands, votes = self._heights_at(occ_map, pose)
+        # ``heading_recover_max_deg``: 180 (default) searches the whole circle.
+        reach = math.radians(
+            float(getattr(self._cfg, "heading_recover_max_deg", 180.0))
+        )
         if len(votes) < 2:
             return scan_match.search_heading(
                 occ_map,
@@ -5180,6 +5184,7 @@ class BuiltinSlamEngine:
                 pose,
                 min_score=_MAP_INSERT_MIN_SCORE,
                 occupied_lookup=lookup,
+                max_turn_rad=reach,
             )
         # Each height searches with its own returns, and a heading counts
         # only if that height's walls then sit on the map.
@@ -5191,6 +5196,7 @@ class BuiltinSlamEngine:
                 pose,
                 min_score=_MAP_INSERT_MIN_SCORE,
                 occupied_lookup=lookup,
+                max_turn_rad=reach,
             )
             if found is None:
                 continue

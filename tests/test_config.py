@@ -811,6 +811,41 @@ def test_base_velocity_convention_mir_alias_normalizes_to_viam():
     assert ly == pytest.approx(500.0)
 
 
+@pytest.mark.parametrize(
+    "given, kept",
+    [(None, ""), ("x_forward", "x_forward"), ("viam", "viam"), ("mir", "viam")],
+)
+def test_movement_sensor_velocity_convention(given, kept):
+    raw = {"base": "b", "lidar": "f"}
+    if given is not None:
+        raw["movement_sensor_velocity_convention"] = given
+    cfg = SlamConfig.from_dict(raw)
+    assert cfg.movement_sensor_velocity_convention == kept
+    assert cfg.base_velocity_convention == "viam"
+
+
+def test_movement_sensor_velocity_convention_rejects_unknown_axes():
+    with pytest.raises(ValueError, match="movement_sensor_velocity_convention"):
+        SlamConfig.from_dict(
+            {"base": "b", "lidar": "f", "movement_sensor_velocity_convention": "z_up"}
+        )
+
+
+def test_twist_between_conventions_round_trips():
+    from src.config import twist_between_conventions
+
+    # X-forward 0.5 forward, 0.1 left -> Viam: 0.1 left is x -0.1, forward on y.
+    assert twist_between_conventions(0.5, 0.1, "x_forward", "viam") == (
+        pytest.approx(-0.1),
+        pytest.approx(0.5),
+    )
+    assert twist_between_conventions(-0.1, 0.5, "viam", "x_forward") == (
+        pytest.approx(0.5),
+        pytest.approx(0.1),
+    )
+    assert twist_between_conventions(0.3, -0.2, "viam", "viam") == (0.3, -0.2)
+
+
 def test_body_vtheta_to_viam_angular_is_degrees():
     import math
 

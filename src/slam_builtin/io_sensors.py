@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from viam.utils import struct_to_dict
@@ -82,11 +82,18 @@ class BuiltinSensors:
         skip_get_laser_scan: Optional[set] = None,
         scan_max_age_s: float = 2.0,
         odom_reader=None,
+        lean_sensor=None,
     ):
         self._cfg = cfg
         self._cameras = dict(cameras or {})
         self._movement = movement_sensor
         self._heading = heading_sensor
+        # ``lean_sensor``: an IMU whose gravity gives the lean to level by.
+        self._lean_sensor = lean_sensor
+        self._tilt = None
+        self._lean_reads = 0
+        self._lean_failures = 0
+        self._lean_last: Optional[tuple] = None
         self._shm = shm_lidar
         self._loop = loop
         self._logger = logger
@@ -171,6 +178,13 @@ class BuiltinSensors:
         # Recent raw readings ``(when, reading)``, and the one last handed to
         # the SLAM tick: what navigation's pose moves on by between turns.
         self._sample_hist: deque = deque(maxlen=128)
+        # Whether the robot leans enough to level 3D clouds by (``lean_now``).
+        self._leveling = False
+        self._lean_asked = False
+        # Capture stamps from lidar drivers (``_stamped_capture``).
+        self._stamp_stats: dict[str, deque] = {}
+        self._stamp_used: set[str] = set()
+        self._stamp_rejected: set[str] = set()
         self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
@@ -349,9 +363,162 @@ class BuiltinSensors:
             return float("nan")
         return self._scan_captured_at
 
+    # A lean older than this is not used to level a cloud.
+    _LEAN_MAX_AGE_S = 1.0
+
+    def lean_now(self) -> Optional[Tuple[float, float]]:
+        """The robot's ``(roll, pitch)`` from the newest odometry sample, to level 3D clouds by.
+
+        ``None`` when ``level_3d_clouds`` is off, the movement sensor reports no
+        orientation, its newest sample is older than ``_LEAN_MAX_AGE_S``, or the
+        robot is not leaning enough to level by (``conv.keeps_leveling``).
+        """
+        if not getattr(self._cfg, "level_3d_clouds", True):
+            return None
+        with self._sample_lock:
+            newest = self._sample_hist[-1] if self._sample_hist else None
+        if newest is None or time.monotonic() - newest[0] > self._LEAN_MAX_AGE_S:
+            return None
+        reading = newest[1]
+        if reading.roll is None or reading.pitch is None or not self._leveling:
+            return None
+        return float(reading.roll), float(reading.pitch)
+
+    # A driver's stamp is believed only when it makes the sweep's middle this
+    # old when the reply came: GetPointCloud returns the newest finished scan,
+    # so a 10 Hz lidar's is 0.05-0.15 s old. Outside the window the clocks
+    # disagree, and the read time stands in, as for a driver without stamps.
+    _STAMP_AGE_S = (-0.05, 0.5)
+
+    def _stamped_capture(
+        self, name: str, raw: bytes, got_mono: float, got_wall: float
+    ) -> Optional[float]:
+        """``time.monotonic`` of the sweep's middle by the driver's stamp, or None.
+
+        Polling, the read time is up to a scan period after the sweep, plus
+        the sweep: on an AgiBot X2 that put the scans about 0.1 s late
+        against odometry, and correcting a recording of it by that much cut
+        SLAM's median position error from 2.7-7 m to 0.5-0.8 m.
+        """
+        try:
+            middle = conv.pcd_sweep_middle_s(raw)
+        except Exception:  # noqa: BLE001
+            middle = None
+        if middle is None:
+            return None
+        age = got_wall - middle
+        stats = self._stamp_stats.setdefault(name, deque(maxlen=50))
+        stats.append(age)
+        lo, hi = self._STAMP_AGE_S
+        if not lo <= age <= hi:
+            if name not in self._stamp_rejected:
+                self._stamp_rejected.add(name)
+                self._log(
+                    f"lidar {name}: its capture stamp says the scan is "
+                    f"{age * 1000:.0f} ms old, outside {lo * 1000:.0f}..{hi * 1000:.0f} ms; "
+                    "its clock and this one disagree, so its scans keep the read time"
+                )
+            return None
+        if name not in self._stamp_used:
+            self._stamp_used.add(name)
+            self._log(
+                f"lidar {name}: timing scans by the driver's capture stamp "
+                f"(sweep middle {age * 1000:.0f} ms before the reply)"
+            )
+        return min(got_mono - age, got_mono)
+
+    def stamp_debug(self) -> dict:
+        """Per lidar: how old its stamps say its scans were when they came (ms)."""
+        out = {}
+        for name, ages in list(self._stamp_stats.items()):
+            if not ages:
+                continue
+            ms = np.asarray(ages, dtype=float) * 1000.0
+            lo, hi = self._STAMP_AGE_S
+            out[name] = {
+                "last_age_ms": round(float(ms[-1]), 1),
+                "min_age_ms": round(float(ms.min()), 1),
+                "median_age_ms": round(float(np.median(ms)), 1),
+                "max_age_ms": round(float(ms.max()), 1),
+                "used": bool(lo * 1000.0 <= ms[-1] <= hi * 1000.0),
+            }
+        return out
+
+    async def _read_lean_safely(self) -> Optional[Tuple[float, float]]:
+        """The lean sensor's ``(roll, pitch)`` of base_link, or None (counted)."""
+        from ..odom.tilt import GravityTilt
+
+        sensor = self._lean_sensor
+        try:
+            accel, gyro = await asyncio.gather(
+                sensor.get_linear_acceleration(), sensor.get_angular_velocity()
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - counted; no lean this sample
+            self._lean_failures += 1
+            return None
+        mount = getattr(self._cfg, "lean_sensor_mount", None) or (0.0, 0.0, 0.0)
+        rotation = conv._mount_rotation(*mount)  # noqa: SLF001
+        if self._tilt is None:
+            self._tilt = GravityTilt(rotation)
+        else:
+            self._tilt.set_rotation(rotation)
+        # Viam's angular velocity is degrees per second.
+        rates = [math.radians(float(getattr(gyro, k, 0.0) or 0.0)) for k in "xyz"]
+        lean = self._tilt.update(
+            [float(getattr(accel, k, 0.0) or 0.0) for k in "xyz"],
+            rates,
+            time.monotonic(),
+        )
+        self._lean_reads += 1
+        self._lean_last = None if lean is None else (time.monotonic(), lean)
+        return lean
+
+    def lean_debug(self) -> dict:
+        """Where the lean comes from, what it is, and whether clouds are leveled by it."""
+        name = getattr(self._cfg, "lean_sensor", None)
+        out = {
+            "source": name or (getattr(self._cfg, "movement_sensor", None) or "none"),
+            "leveling": bool(self._leveling),
+        }
+        with self._sample_lock:
+            newest = self._sample_hist[-1][1] if self._sample_hist else None
+        if newest is not None and newest.roll is not None and newest.pitch is not None:
+            out["roll_deg"] = round(math.degrees(float(newest.roll)), 2)
+            out["pitch_deg"] = round(math.degrees(float(newest.pitch)), 2)
+        if name:
+            out["reads"] = self._lean_reads
+            out["failures"] = self._lean_failures
+            mount = getattr(self._cfg, "lean_sensor_mount", None)
+            if mount is not None:
+                out["mount_deg"] = {
+                    k: round(math.degrees(v), 2)
+                    for k, v in zip(("theta", "pitch", "roll"), mount)
+                }
+        return out
+
+    def _ask_for_lean(self) -> None:
+        """Have the odometry reader fetch the orientation, which a wheel or leg
+        odometry reader skips otherwise. Once, at the first 3D cloud."""
+        if self._lean_asked or not getattr(self._cfg, "level_3d_clouds", True):
+            return
+        if self._lean_sensor is not None:
+            # The lean comes from the lean sensor; the odometry's is not used.
+            self._lean_asked = True
+            return
+        self._lean_asked = True
+        want = getattr(self._odom_reader, "want_lean", None)
+        if callable(want):
+            want()
+
     def _pcd_to_scan(self, raw: bytes, lidar: LidarConfig) -> conv.LaserScan2D:
         pts = conv.parse_pcd(raw)
         max_pts = 4000 if lidar.obstacles_only else 0
+        level = None
+        if not conv.cloud_is_planar(pts):
+            self._ask_for_lean()
+            level = self.lean_now()
         pts = conv.prepare_lidar_point_cloud(
             pts,
             cloud_frame=lidar.cloud_frame,
@@ -369,6 +536,7 @@ class BuiltinSensors:
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
             self_filter=lidar.self_filter,
+            level=level,
         )
         scan = conv.points_to_scan(
             pts,
@@ -378,6 +546,7 @@ class BuiltinSensors:
             range_min=lidar.min_range,
             range_max=lidar.max_range,
         )
+        scan.leveled = level is not None
         if pts.shape[0]:
             r = np.hypot(pts[:, 0], pts[:, 1])
             keep = (r >= lidar.min_range) & (r <= lidar.max_range)
@@ -544,7 +713,9 @@ class BuiltinSensors:
             if self._lidar_content.get(name) == key:
                 continue
             self._lidar_content[name] = key
-            self._read_captured_at[name] = sent
+            self._read_captured_at[name] = (
+                sent if scan.captured_at is None else scan.captured_at
+            )
             got[name] = scan
         return got
 
@@ -575,12 +746,17 @@ class BuiltinSensors:
                 refused=self._crop_refused,
                 strikes=self._crop_strikes,
                 log=self._log,
+                stamp=bool(getattr(self._cfg, "lidar_capture_stamps", True)),
             )
+            got_mono, got_wall = time.monotonic(), time.time()
             raw = data[0] if isinstance(data, tuple) else data
             lidar_feed.publish(name, raw, sent)
-            return await asyncio.get_running_loop().run_in_executor(
+            scan = await asyncio.get_running_loop().run_in_executor(
                 self._parse_pool, self._pcd_to_scan, raw, lidar
             )
+            if scan is not None:
+                scan.captured_at = self._stamped_capture(name, raw, got_mono, got_wall)
+            return scan
 
         async def _from_get_laser_scan() -> Optional[conv.LaserScan2D]:
             raw_payload = await cam.do_command({"command": "get_laser_scan"})
@@ -827,20 +1003,23 @@ class BuiltinSensors:
             with self._sample_lock:
                 self._sample_read_at = time.monotonic()
             heading = None
+            lean = None
             try:
+                # Odometry, heading and lean at the same time: one round trip,
+                # and each is from the moment of the odometry.
+                reads = [self._read_odom_wheels()]
                 if self._sampler_reads_heading():
-                    # Odometry and heading at the same time: one round trip,
-                    # and the heading is from the moment of the odometry.
-                    sample, heading = await asyncio.wait_for(
-                        asyncio.gather(
-                            self._read_odom_wheels(), self._read_heading_safely()
-                        ),
-                        timeout=self._ODOM_STUCK_S,
-                    )
-                else:
-                    sample = await asyncio.wait_for(
-                        self._read_odom_wheels(), timeout=self._ODOM_STUCK_S
-                    )
+                    reads.append(self._read_heading_safely())
+                if self._lean_sensor is not None:
+                    reads.append(self._read_lean_safely())
+                got = await asyncio.wait_for(
+                    asyncio.gather(*reads), timeout=self._ODOM_STUCK_S
+                )
+                sample = got[0]
+                if self._sampler_reads_heading():
+                    heading = got[1]
+                if self._lean_sensor is not None:
+                    lean = got[-1]
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
@@ -851,6 +1030,14 @@ class BuiltinSensors:
                 sample = None
             if sample is not None and heading is not None:
                 sample = self._merge_heading(sample, heading)
+            if sample is not None and self._lean_sensor is not None:
+                # The lean sensor's lean, or none: never the odometry's,
+                # which is another body's when a lean sensor is set.
+                sample = replace(
+                    sample,
+                    roll=None if lean is None else lean[0],
+                    pitch=None if lean is None else lean[1],
+                )
             if sample is not None:
                 self._record_sample(sample, time.monotonic())
             else:
@@ -872,6 +1059,10 @@ class BuiltinSensors:
             self._sample_prev_t = now
             self._sample_prev_vtheta = float(sample.vtheta)
             self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
+            if sample.roll is not None and sample.pitch is not None:
+                self._leveling = conv.keeps_leveling(
+                    self._leveling, float(sample.roll), float(sample.pitch)
+                )
             self._sample_hist.append((now, self._sample_latest))
             self._sample_seq += 1
             self._odom_reads += 1

@@ -72,6 +72,29 @@ def _plane_odometry_mode(value) -> str:
     return mode
 
 
+def _lean_sensor_mount(value) -> Optional[Tuple[float, float, float]]:
+    """``lean_sensor_mount`` ``{"theta", "pitch", "roll"}`` (radians) as a tuple, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            'lean_sensor_mount must be an object such as {"theta": 0, "pitch": 0, "roll": 0}'
+        )
+    return (
+        float(value.get("theta", 0.0)),
+        float(value.get("pitch", 0.0)),
+        float(value.get("roll", 0.0)),
+    )
+
+
+def _heading_recover_max_deg(value) -> float:
+    """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
+    deg = float(value)
+    if not 0.0 < deg <= 180.0:
+        raise ValueError("heading_recover_max_deg must be above 0 and at most 180")
+    return deg
+
+
 def default_lidar_shm_name(component_name: str) -> str:
     """Match ``viam-labs:nav-stack:rplidar`` default writer name."""
     import re
@@ -155,6 +178,21 @@ def sensor_twist_to_body(
     if convention in BASE_VELOCITY_Y_FORWARD:
         return float(vy), -float(vx)
     return float(vx), float(vy)
+
+
+def twist_between_conventions(
+    vx: float, vy: float, source: str, target: str
+) -> tuple[float, float]:
+    """Re-express a linear twist given in ``source`` axes in ``target`` axes.
+
+    For a movement sensor whose axes differ from the base's: an AgiBot X2's leg
+    odometry reports +x forward while its base drives on Viam ``linear.y``.
+    """
+    fwd, left = sensor_twist_to_body(vx, vy, source)
+    if target in BASE_VELOCITY_Y_FORWARD:
+        # +y forward, +x right.
+        return -left + 0.0, fwd
+    return fwd, left
 
 
 def viam_set_velocity_to_body_twist(
@@ -932,6 +970,29 @@ class SlamConfig:
     # the robot's own odometry as the starting guess. ``auto``: for 3D lidars
     # (point clouds with height); ``on``: for 2D lidars too; ``off``: never.
     plane_odometry: str = "auto"
+    # Level each 3D lidar's cloud by the robot's lean (roll and pitch from the
+    # movement sensor) before cutting the height band: a robot leaning 5
+    # degrees otherwise cuts the floor 2 m ahead into the band (an X2
+    # standing). 2D lidars and robots whose movement sensor reports no
+    # orientation are unaffected.
+    level_3d_clouds: bool = True
+    # A movement sensor whose accelerometer and gyro give the lean to level
+    # by, instead of the movement sensor's orientation: one on the lidar's own
+    # body (an AgiBot X2's ``imu-lidar``) when the odometry's orientation is
+    # another body's. ``lean_sensor_mount`` is its axes' (theta, pitch, roll)
+    # in base_link, radians; omitted, from the frame system.
+    lean_sensor: Optional[str] = None
+    lean_sensor_mount: Optional[Tuple[float, float, float]] = None
+    # How far either side of the odometry heading a mapping heading recovery
+    # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
+    # of degrees off after a spin. Lower it for a narrow lidar on a robot with
+    # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
+    # away and mapping never recovered.
+    heading_recover_max_deg: float = 180.0
+    # Ask polled lidars for when each cloud was measured (GetPointCloud
+    # ``extra.stamp``) and time scans by it instead of by the read. Drivers
+    # that do not stamp are unaffected.
+    lidar_capture_stamps: bool = True
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1078,6 +1139,10 @@ class SlamConfig:
     scan_max_age_s: float = 2.0
     # How body twist (vx forward, vy lateral) maps to the Viam base SetVelocity axes.
     base_velocity_convention: str = BASE_VELOCITY_VIAM
+    # Axes of the movement sensor's GetLinearVelocity when they differ from the
+    # base's (an AgiBot X2's leg odometry reports +x forward; its base drives on
+    # linear.y). Empty: the same as ``base_velocity_convention``.
+    movement_sensor_velocity_convention: str = ""
     map: MapSettings = field(default_factory=MapSettings)
     slam_params: Mapping = field(default_factory=dict)
     # Automatically run global_localize shortly after starting in localizing mode.
@@ -1387,6 +1452,14 @@ class SlamConfig:
         # Normalize legacy ``mir`` to the canonical Y-forward name.
         if convention == BASE_VELOCITY_MIR:
             convention = BASE_VELOCITY_VIAM
+        sensor_convention = str(d.get("movement_sensor_velocity_convention") or "")
+        if sensor_convention and sensor_convention not in BASE_VELOCITY_CONVENTIONS:
+            raise ValueError(
+                "movement_sensor_velocity_convention must be one of "
+                f"{sorted(BASE_VELOCITY_CONVENTIONS)}"
+            )
+        if sensor_convention == BASE_VELOCITY_MIR:
+            sensor_convention = BASE_VELOCITY_VIAM
         # Prefer slam-level convention for the sim world when not overridden in sim{}.
         if "base_velocity_convention" not in (d.get("sim") or {}):
             sim = SimConfig(
@@ -1578,6 +1651,13 @@ class SlamConfig:
                 d.get("lidar_odometry", imu_odom_mode == IMU_ODOM_ACCEL_ONLY)
             ),
             "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
+            "level_3d_clouds": bool(d.get("level_3d_clouds", True)),
+            "lean_sensor": str(d.get("lean_sensor") or "") or None,
+            "lean_sensor_mount": _lean_sensor_mount(d.get("lean_sensor_mount")),
+            "heading_recover_max_deg": _heading_recover_max_deg(
+                d.get("heading_recover_max_deg", 180.0)
+            ),
+            "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,
@@ -1590,6 +1670,7 @@ class SlamConfig:
             "map_health_auto_heal": map_health_auto_heal,
             "map_health_auto_clear": map_health_auto_clear,
             "base_velocity_convention": convention,
+            "movement_sensor_velocity_convention": sensor_convention,
             "map": MapSettings.from_dict(stb_raw),
             "slam_params": slam_params_raw,
             # Sim seeds SLAM pose from sim.seed_*; startup global_localize is
@@ -1661,6 +1742,8 @@ class SlamConfig:
             deps.append(self.movement_sensor)
         if self.heading_sensor:
             deps.append(self.heading_sensor)
+        if self.lean_sensor and self.lean_sensor not in deps:
+            deps.append(self.lean_sensor)
         return deps
 
     def uses_sim(self) -> bool:

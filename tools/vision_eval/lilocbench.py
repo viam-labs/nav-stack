@@ -421,6 +421,26 @@ class LilocSequence:
             float(np.interp(stamp, rows[:, 0], rows[:, 2])),
         )
 
+    def level_by(self, stamp: float) -> Optional[Tuple[float, float]]:
+        """The lean to level a 3D cloud taken at ``stamp`` by, as the stack would decide it.
+
+        ``conv.keeps_leveling`` run over the IMU's lean in time order; ``None``
+        while the robot leans too little, or without ``imu_tilt.txt``.
+        """
+        lean = self.tilt(stamp)
+        if lean is None:
+            return None
+        rows = self._tilt_rows
+        on = getattr(self, "_leveling_rows", None)
+        if on is None:
+            on, leveling = np.zeros(len(rows), dtype=bool), False
+            for k in range(len(rows)):
+                leveling = conv.keeps_leveling(leveling, rows[k, 1], rows[k, 2])
+                on[k] = leveling
+            self._leveling_rows = on
+        k = int(np.searchsorted(rows[:, 0], stamp, side="right")) - 1
+        return lean if on[max(k, 0)] else None
+
     def scan_stamps(self) -> np.ndarray:
         """Stamps of the front lidar, or of the 3D lidar (the replay's scan clock)."""
         if self.lidars == (LIDAR3D,):
@@ -485,6 +505,12 @@ class LilocSequence:
         )
         band = CLOUD_BAND_ABOVE_FLOOR_M
         z_min, z_max = cloud.floor_z + band[0], cloud.floor_z + band[1]
+        # Leveled by the IMU's lean at the cloud's time, as the stack levels by
+        # its movement sensor's (``level_3d_clouds``); runs without
+        # ``imu_tilt.txt`` are not.
+        level = None
+        if getattr(self, "level_clouds", True) and not conv.cloud_is_planar(raw):
+            level = self.level_by(float(cloud.stamps[i]))
         pts = conv.prepare_lidar_point_cloud(
             raw,
             x=cloud.x,
@@ -497,6 +523,7 @@ class LilocSequence:
             z_max=z_max,
             footprint_length_m=CLOUD_FOOTPRINT_M[0],
             footprint_width_m=CLOUD_FOOTPRINT_M[1],
+            level=level,
         )
         scan = conv.points_to_scan(
             pts,
@@ -506,6 +533,7 @@ class LilocSequence:
             range_min=CLOUD_RANGE_M[0],
             range_max=CLOUD_RANGE_M[1],
         )
+        scan.leveled = level is not None
         if pts.shape[0]:
             r = np.hypot(pts[:, 0], pts[:, 1])
             kept = pts[(r >= CLOUD_RANGE_M[0]) & (r <= CLOUD_RANGE_M[1])]
