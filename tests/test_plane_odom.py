@@ -17,7 +17,9 @@ import pytest
 
 from src.config import SlamConfig
 from src.geom import conversions as conv
+from src.nav.stores.maps import MapStore
 from src.slam_builtin import plane_odom
+from src.slam_builtin.engine import BuiltinSlamEngine
 from src.slam_builtin.plane_odom import PlaneOdometry
 
 ROOM = (10.0, 7.0, 2.4)  # x, y, height of a room with its corner at the origin
@@ -328,8 +330,8 @@ def test_slam_s_odometry_is_the_lidar_s_when_the_wheels_slip():
     plain = _Robot(path, scale=0.7)
     off, _ = _drive(plain, plain)
     assert math.hypot(off.x - end.x, off.y - end.y) > 0.5
-    # The twist is still the robot's own; hints about its own heading are dropped.
-    assert odom.vx == 0.1 and odom.heading_rad is None and odom.yaw_integrated is None
+    # The twist and the gyro's sum are still the robot's own; its heading is dropped.
+    assert odom.vx == 0.1 and odom.heading_rad is None and odom.yaw_integrated == 5.0
 
 
 def test_velocities_alone_are_read_along_the_robot_s_forward_axis():
@@ -454,6 +456,111 @@ def test_a_first_frame_that_cannot_be_registered_changes_nothing(monkeypatch):
         status = sensors.status()
         assert status["error"] == "ValueError: bad frame"
         assert not status["active"] and not status["slip"]
+
+
+class _Gappy(_Robot):
+    """A robot whose odometry hands on nothing new on some turns, as SLAM's sensors do.
+
+    Odometry readings carry the time they were taken (``odom_taken_at``);
+    on a turn in ``gaps`` the reader has no new one.
+    """
+
+    def __init__(self, path, gaps, **kw):
+        super().__init__(path, **kw)
+        self.gaps, self.taken_at, self.turns = set(gaps), None, 0
+
+    def get_scan(self, max_age_s: float = 2.0, *, fresh: bool = False):
+        self.turns += 1
+        return super().get_scan(max_age_s, fresh=fresh)
+
+    def get_odom(self):
+        if self.turns - 1 in self.gaps:
+            return None
+        self.taken_at = _NOW[0]
+        return super().get_odom()
+
+    def odom_taken_at(self):
+        return self.taken_at
+
+
+def _spin(steps: int, rate: float = 0.6):
+    """Turning in place in the room's middle at ``rate`` rad/s, one step a turn."""
+    return [conv.Pose2D(5.0, 3.5, rate * TICK_S * i) for i in range(steps)]
+
+
+def test_a_turn_without_a_new_reading_hands_on_nothing():
+    path = _spin(40)
+    robot = _Gappy(path, gaps={20, 21, 22, 23})
+    sensors = _wrapped(robot)
+    for i in range(len(path) - 1):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        handed = sensors.get_odom()
+        if i in robot.gaps:
+            assert handed is None
+        else:
+            # The frames that came meanwhile wait for a reading to go with.
+            assert handed is not None and handed.pose is not None
+            assert handed.yaw_integrated == 5.0
+        robot.advance()
+
+
+def test_slam_keeps_a_turn_made_while_odometry_was_quiet(tmp_path):
+    # G2-Genie, 2026-12-14: turning in place at 0.6 rad/s, odometry readings
+    # stopped for a few of SLAM's turns while lidar frames kept coming. A
+    # reading made up for those turns carried the last real reading's time and
+    # no turn rate, so SLAM took the turn since for a jump (12-15 deg) and
+    # dropped it. SLAM is run here as its loop runs it, without scan matching.
+    path = _spin(60)
+    robot = _Gappy(path, gaps={15, 16, 17, 18, 19, 30, 31, 32, 33, 34, 35})
+    said = []
+    cfg = SlamConfig.from_dict(
+        {
+            "base": "b",
+            "maps_dir": str(tmp_path),
+            "lidars": [{"name": "l", "z_min": 0.0, "z_max": 2.4}],
+        }
+    )
+    engine = BuiltinSlamEngine(
+        cfg,
+        robot,
+        MapStore(str(tmp_path)),
+        logger=said.append,  # type: ignore[arg-type]
+    )
+    engine._pose = path[0]  # noqa: SLF001
+    sensors = engine._sensors  # noqa: SLF001
+    last = path[0]
+    for i in range(len(path) - 1):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        odom = sensors.get_odom()
+        odom_at = engine._odom_taken_at() if odom is not None else None  # noqa: SLF001
+        engine._pose = engine._predict(odom, _NOW[0] if odom_at is None else odom_at)  # noqa: SLF001
+        if odom is not None:
+            last = path[i]
+            off = conv.normalize_angle(engine._pose.theta - last.theta)  # noqa: SLF001
+            assert abs(math.degrees(off)) < 1.0, (i, math.degrees(off))
+        robot.advance()
+    assert not [line for line in said if "rejected odom jump" in line]
+    assert abs(conv.normalize_angle(engine._pose.theta - last.theta)) < math.radians(
+        1.0
+    )  # noqa: SLF001
+
+
+def test_a_robot_without_odometry_still_gets_the_lidar_s():
+    class Bare(_Robot):
+        def get_odom(self):
+            return None
+
+    path = _path()
+    robot = Bare(path)
+    sensors = _wrapped(robot)
+    for _ in range(len(path) - 1):
+        sensors.get_scan(max_age_s=0.75, fresh=True)
+        handed = sensors.get_odom()
+        robot.advance()
+    # The chain starts where the robot did and follows the lidar alone.
+    moved = _motion(path[0], path[-2])
+    assert handed is not None and handed.pose is not None
+    assert math.hypot(handed.pose.x - moved.x, handed.pose.y - moved.y) < 0.06
 
 
 # -- a 2D lidar under auto: the wheels lead, the lidar watches them -----------

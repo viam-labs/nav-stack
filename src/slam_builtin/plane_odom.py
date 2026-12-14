@@ -536,6 +536,8 @@ class OdometryFromLidar:
         self._out_at_frame: Optional[np.ndarray] = None
         # Set when registering a frame raised: no frame is registered after it.
         self._error: Optional[str] = None
+        # Whether the robot's odometry has handed on a reading yet.
+        self._raw_seen = False
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -549,6 +551,16 @@ class OdometryFromLidar:
 
     def get_odom(self) -> Optional[conv.OdomReading]:
         raw = self._inner.get_odom()
+        if raw is None and self._raw_seen:
+            # No new reading since the last turn: nothing is handed on, as the
+            # robot's own sensors would hand on nothing. A new frame waits for
+            # the next reading, so it is registered with the robot's motion as
+            # its guess, and SLAM judges the step against the time between
+            # real readings. A reading made up here carried the last reading's
+            # time and no turn rate, so SLAM refused a turn made since then as
+            # a jump (G2-Genie, 2026-12-14: 12-15 deg, turning in place).
+            return None
+        self._raw_seen = self._raw_seen or raw is not None
         self._follow_own(raw)
         scan, self._pending = self._pending, None
         if scan is not None and self._error is None:
@@ -572,9 +584,10 @@ class OdometryFromLidar:
         )
         if raw is None:
             return conv.OdomReading(0.0, 0.0, 0.0, pose=out)
-        # The heading and gyro sums describe the robot's own odometry, which
-        # the pose no longer is (the chain's yaw already follows them).
-        return dataclasses.replace(raw, pose=out, heading_rad=None, yaw_integrated=None)
+        # The heading describes the robot's own odometry, which the pose no
+        # longer is (the chain's yaw already follows it). The gyro's sum
+        # stays: SLAM checks each step against the turn it measured.
+        return dataclasses.replace(raw, pose=out, heading_rad=None)
 
     def status(self) -> dict:
         odo = self._odometry
