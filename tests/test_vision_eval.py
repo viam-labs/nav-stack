@@ -261,6 +261,25 @@ def test_replay_sensors_hand_out_each_scan_once_and_the_latest_odometry():
         assert sensors.get_scan(max_age_s=0.5) is None
 
 
+def test_replay_odometry_carries_the_gyro_sum_the_robot_sampler_keeps():
+    # The engine checks each step's turn against the summed turn rate; without
+    # the sum a fast real turn (a humanoid's 150 deg/s) is refused as a jump.
+    from tools.vision_eval.replay import _gyro_sum
+
+    run = _RoomRun()
+    t, poses, twists = run.odometry()
+    twists[:, 2] = math.radians(150.0)
+    run.odometry = lambda: (t, poses, twists)
+    with ReplayClock(run.scan_stamps()[0]) as clock:
+        sensors = ReplaySensors(run, clock)
+        clock.now = clock.of(102.0)
+        turned = sensors.get_odom().yaw_integrated
+    assert turned == pytest.approx(math.radians(150.0) * 2.0, rel=0.04)
+    # A gap in the readings counts at most the sampler's cap, as on the robot.
+    stamps = np.array([0.0, 0.1, 10.0])
+    assert _gyro_sum(stamps, np.ones(3))[-1] == pytest.approx(0.1 + 3.0)
+
+
 def test_replaying_a_run_maps_it_and_scores_the_pose_against_truth():
     # Wheel odometry over-reads distance by 10%; the scan match has to hold the pose.
     result = replay_mapping(_RoomRun(odom_scale=1.1), log=lambda *_: None)

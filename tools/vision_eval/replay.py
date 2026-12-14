@@ -65,6 +65,7 @@ class ReplaySensors:
     def __init__(self, seq: LilocSequence, clock: ReplayClock) -> None:
         self._seq, self._clock = seq, clock
         self._odom_t, self._odom_pose, self._odom_twist = seq.odometry()
+        self._odom_yaw_sum = _gyro_sum(self._odom_t, self._odom_twist[:, 2])
         self._scan: Optional[conv.LaserScan2D] = None
         self._scan_taken = float("nan")
         self.odom_taken = float("nan")
@@ -110,7 +111,25 @@ class ReplaySensors:
             pose=conv.Pose2D(float(x), float(y), float(yaw)),
             roll=None if tilt is None else tilt[0],
             pitch=None if tilt is None else tilt[1],
+            yaw_integrated=float(self._odom_yaw_sum[i]),
         )
+
+
+def _gyro_sum(stamps: np.ndarray, wz: np.ndarray) -> np.ndarray:
+    """The turn rate summed over the readings, as the robot's odometry sampler sums it.
+
+    ``BuiltinSensors._record_sample``: a trapezoid between each two readings,
+    over at most ``_SAMPLE_MAX_INTEGRATE_S``. The engine checks each odometry
+    step's turn against this sum, so a fast real turn is not refused as a jump.
+    """
+    from src.slam_builtin.io_sensors import BuiltinSensors
+
+    cap = float(BuiltinSensors._SAMPLE_MAX_INTEGRATE_S)  # noqa: SLF001
+    out = np.zeros(len(stamps))
+    if len(stamps) > 1:
+        span = np.minimum(np.maximum(np.diff(stamps), 0.0), cap)
+        out[1:] = np.cumsum(0.5 * (wz[1:] + wz[:-1]) * span)
+    return out
 
 
 def align_se2(
