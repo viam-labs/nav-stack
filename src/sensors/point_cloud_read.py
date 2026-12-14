@@ -44,18 +44,28 @@ async def read_point_cloud(
     refused: MutableSet[str],
     strikes: Optional[MutableMapping[str, int]] = None,
     log: Optional[Callable[[str], None]] = None,
+    stamp: bool = False,
 ) -> Any:
     """``GetPointCloud`` for ``lidar`` with ``extra.crop`` (see ``LidarConfig.driver_crop``).
 
-    A read carrying the crop that fails is tried again without it. When that
+    ``stamp`` also asks for ``extra.stamp``: a driver that knows it begins the
+    PCD with ``# stamp_ns <n>``, when the cloud's first point was measured
+    (``conv.pcd_sweep_middle_s``); others ignore it.
+
+    A read carrying ``extra`` that fails is tried again without it. When that
     read works and the error was not the connection's, it counts against the
     driver (``strikes``); at ``REFUSALS_TO_GIVE_UP`` the driver is taken to
-    refuse the crop, its name goes in ``refused``, and it is read whole from
-    then on. A read with the crop that works clears its count. A timeout is
+    refuse ``extra``, its name goes in ``refused``, and it is read plain from
+    then on. A read with ``extra`` that works clears its count. A timeout is
     raised as it is.
     """
     name = lidar.name
-    extra = None if name in refused else lidar.driver_crop()
+    extra = None
+    if name not in refused:
+        extra = dict(lidar.driver_crop() or {})
+        if stamp:
+            extra["stamp"] = True
+        extra = extra or None
     if extra is None:
         return await cam.get_point_cloud(timeout=timeout)
     try:
@@ -73,8 +83,8 @@ async def read_point_cloud(
             refused.add(name)
             if log is not None:
                 log(
-                    f"lidar {name}: GetPointCloud with extra.crop failed "
-                    f"{count} times ({exc}); reading whole clouds from it"
+                    f"lidar {name}: GetPointCloud with extra {sorted(extra)} failed "
+                    f"{count} times ({exc}); reading it without extra from now on"
                 )
         return data
     if strikes is not None:

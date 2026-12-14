@@ -967,6 +967,10 @@ class SlamConfig:
     # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
     # away and mapping never recovered.
     heading_recover_max_deg: float = 180.0
+    # Ask polled lidars for when each cloud was measured (GetPointCloud
+    # ``extra.stamp``) and time scans by it instead of by the read. Drivers
+    # that do not stamp are unaffected.
+    lidar_capture_stamps: bool = True
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1629,6 +1633,7 @@ class SlamConfig:
             "heading_recover_max_deg": _heading_recover_max_deg(
                 d.get("heading_recover_max_deg", 180.0)
             ),
+            "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,

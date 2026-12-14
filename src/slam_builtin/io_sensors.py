@@ -174,6 +174,10 @@ class BuiltinSensors:
         # Whether the robot leans enough to level 3D clouds by (``lean_now``).
         self._leveling = False
         self._lean_asked = False
+        # Capture stamps from lidar drivers (``_stamped_capture``).
+        self._stamp_stats: dict[str, deque] = {}
+        self._stamp_used: set[str] = set()
+        self._stamp_rejected: set[str] = set()
         self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
@@ -372,6 +376,66 @@ class BuiltinSensors:
         if reading.roll is None or reading.pitch is None or not self._leveling:
             return None
         return float(reading.roll), float(reading.pitch)
+
+    # A driver's stamp is believed only when it makes the sweep's middle this
+    # old when the reply came: GetPointCloud returns the newest finished scan,
+    # so a 10 Hz lidar's is 0.05-0.15 s old. Outside the window the clocks
+    # disagree, and the read time stands in, as for a driver without stamps.
+    _STAMP_AGE_S = (-0.05, 0.5)
+
+    def _stamped_capture(
+        self, name: str, raw: bytes, got_mono: float, got_wall: float
+    ) -> Optional[float]:
+        """``time.monotonic`` of the sweep's middle by the driver's stamp, or None.
+
+        Polling, the read time is up to a scan period after the sweep, plus
+        the sweep: on an AgiBot X2 that put the scans about 0.1 s late
+        against odometry, and correcting a recording of it by that much cut
+        SLAM's median position error from 2.7-7 m to 0.5-0.8 m.
+        """
+        try:
+            middle = conv.pcd_sweep_middle_s(raw)
+        except Exception:  # noqa: BLE001
+            middle = None
+        if middle is None:
+            return None
+        age = got_wall - middle
+        stats = self._stamp_stats.setdefault(name, deque(maxlen=50))
+        stats.append(age)
+        lo, hi = self._STAMP_AGE_S
+        if not lo <= age <= hi:
+            if name not in self._stamp_rejected:
+                self._stamp_rejected.add(name)
+                self._log(
+                    f"lidar {name}: its capture stamp says the scan is "
+                    f"{age * 1000:.0f} ms old, outside {lo * 1000:.0f}..{hi * 1000:.0f} ms; "
+                    "its clock and this one disagree, so its scans keep the read time"
+                )
+            return None
+        if name not in self._stamp_used:
+            self._stamp_used.add(name)
+            self._log(
+                f"lidar {name}: timing scans by the driver's capture stamp "
+                f"(sweep middle {age * 1000:.0f} ms before the reply)"
+            )
+        return min(got_mono - age, got_mono)
+
+    def stamp_debug(self) -> dict:
+        """Per lidar: how old its stamps say its scans were when they came (ms)."""
+        out = {}
+        for name, ages in list(self._stamp_stats.items()):
+            if not ages:
+                continue
+            ms = np.asarray(ages, dtype=float) * 1000.0
+            lo, hi = self._STAMP_AGE_S
+            out[name] = {
+                "last_age_ms": round(float(ms[-1]), 1),
+                "min_age_ms": round(float(ms.min()), 1),
+                "median_age_ms": round(float(np.median(ms)), 1),
+                "max_age_ms": round(float(ms.max()), 1),
+                "used": bool(lo * 1000.0 <= ms[-1] <= hi * 1000.0),
+            }
+        return out
 
     def _ask_for_lean(self) -> None:
         """Have the odometry reader fetch the orientation, which a wheel or leg
@@ -584,7 +648,9 @@ class BuiltinSensors:
             if self._lidar_content.get(name) == key:
                 continue
             self._lidar_content[name] = key
-            self._read_captured_at[name] = sent
+            self._read_captured_at[name] = (
+                sent if scan.captured_at is None else scan.captured_at
+            )
             got[name] = scan
         return got
 
@@ -615,12 +681,17 @@ class BuiltinSensors:
                 refused=self._crop_refused,
                 strikes=self._crop_strikes,
                 log=self._log,
+                stamp=bool(getattr(self._cfg, "lidar_capture_stamps", True)),
             )
+            got_mono, got_wall = time.monotonic(), time.time()
             raw = data[0] if isinstance(data, tuple) else data
             lidar_feed.publish(name, raw, sent)
-            return await asyncio.get_running_loop().run_in_executor(
+            scan = await asyncio.get_running_loop().run_in_executor(
                 self._parse_pool, self._pcd_to_scan, raw, lidar
             )
+            if scan is not None:
+                scan.captured_at = self._stamped_capture(name, raw, got_mono, got_wall)
+            return scan
 
         async def _from_get_laser_scan() -> Optional[conv.LaserScan2D]:
             raw_payload = await cam.do_command({"command": "get_laser_scan"})

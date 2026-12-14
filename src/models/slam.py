@@ -1943,6 +1943,13 @@ class SlamService(SLAM):
             status["movement_sensor_yaw_deg"] = self._cfg.movement_sensor_yaw_deg
             status["map_when_still"] = self._cfg.map_when_still
             status["heading_sensor"] = self._cfg.heading_sensor
+            stamps = {}
+            stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
+            if callable(stamp_debug):
+                try:
+                    stamps = stamp_debug()
+                except Exception:  # noqa: BLE001
+                    stamps = {}
             status["lidars"] = [
                 {
                     "name": lidar.name,
@@ -1962,6 +1969,8 @@ class SlamService(SLAM):
                     "shm_name": lidar.shm_name,
                     "shm_required": lidar.shm_required,
                     "obstacles_only": bool(lidar.obstacles_only),
+                    # How old the driver's capture stamps said its scans were.
+                    "capture_stamp": stamps.get(lidar.name),
                 }
                 for lidar in self._cfg.lidars
             ]

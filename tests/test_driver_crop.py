@@ -233,7 +233,11 @@ def test_slam_and_nav_ask_their_drivers_for_the_crop():
             loop=loop,
         )
         loop.run_until_complete(sensors._read_lidar_scan_grpc(cam, lidar))  # noqa: SLF001
-        assert cam.get_point_cloud.await_args.kwargs["extra"] == lidar.driver_crop()
+        # SLAM also asks for the capture stamp (test_capture_stamps.py).
+        assert cam.get_point_cloud.await_args.kwargs["extra"] == {
+            **lidar.driver_crop(),
+            "stamp": True,
+        }
 
         cam.get_point_cloud.reset_mock()
         world = ViamWorldIO(

@@ -938,6 +938,9 @@ class LaserScan2D:
     cloud_xyz: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
     # The cloud was turned level by the robot's lean (``prepare_lidar_point_cloud``'s ``level``).
     leveled: bool = field(default=False, repr=False, compare=False)
+    # When the middle of the sweep was measured (``time.monotonic``), from the
+    # driver's own stamp; None when the read time stands in for it.
+    captured_at: Optional[float] = field(default=None, repr=False, compare=False)
 
     def to_points(self) -> np.ndarray:
         """Return valid scan returns as ``(M, 2)`` XY points in the target frame."""
@@ -2204,12 +2207,38 @@ def parse_pcd(raw: bytes) -> np.ndarray:
     Supports ASCII and uncompressed little-endian binary PCDs with at least x/y/z
     fields. Extra fields (e.g. rgb, intensity) are skipped.
     """
-    if not raw:
+    head = _pcd_head(raw)
+    if head is None:
         return np.empty((0, 3))
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+
+    if not fields or not {"x", "y", "z"} <= set(fields):
+        return np.empty((0, 3))
+
+    if data_fmt == "ascii":
+        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
+        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
+        col = {f: i for i, f in enumerate(fields)}
+        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
+            return np.empty((0, 3))
+        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+
+    structured = _pcd_records(body, fields, sizes, types, counts, npoints)
+    if structured is None or not {"x", "y", "z"} <= set(structured.dtype.names or ()):
+        return np.empty((0, 3))
+    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
+        float
+    )
+
+
+def _pcd_head(raw: bytes):
+    """``(header_text, data_fmt, body, fields, sizes, types, counts, npoints)``, or None."""
+    if not raw:
+        return None
     # Split header (ASCII) from data.
     idx = raw.find(b"DATA ")
     if idx < 0:
-        return np.empty((0, 3))
+        return None
     nl = raw.find(b"\n", idx)
     header_text = raw[:nl].decode("ascii", errors="replace")
     data_fmt = raw[idx + 5 : nl].decode("ascii").strip()
@@ -2240,19 +2269,54 @@ def parse_pcd(raw: bytes) -> np.ndarray:
 
     if not counts:
         counts = [1] * len(fields)
+    return header_text, data_fmt, body, fields, sizes, types, counts, npoints
 
-    if not fields or not {"x", "y", "z"} <= set(fields):
-        return np.empty((0, 3))
 
-    if data_fmt == "ascii":
-        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
-        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
-        col = {f: i for i, f in enumerate(fields)}
-        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
-            return np.empty((0, 3))
-        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+def pcd_sweep_middle_s(raw: bytes) -> Optional[float]:
+    """When the middle of a cloud's sweep was measured, in seconds on the sender's clock.
 
-    # Binary: build a numpy structured dtype matching the PCD record layout.
+    From a header comment ``# stamp_ns <n>``, nanoseconds since the epoch at
+    the cloud's first point (``viam:agibot:x2-lidar`` writes it when
+    ``GetPointCloud``'s ``extra`` has ``"stamp": true``), plus the mean of a
+    ``time`` field (seconds after the first point) when the cloud has one.
+    ``None`` without the comment.
+    """
+    head = _pcd_head(raw)
+    if head is None:
+        return None
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+    stamp_ns = None
+    for line in header_text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "#" and parts[1] == "stamp_ns":
+            try:
+                stamp_ns = int(parts[2])
+            except ValueError:
+                return None
+            break
+    if stamp_ns is None:
+        return None
+    middle = 0.0
+    if "time" in fields:
+        if data_fmt == "ascii":
+            col = fields.index("time")
+            times = [
+                float(r.split()[col])
+                for r in body.decode("ascii").splitlines()
+                if len(r.split()) > col
+            ]
+            middle = float(np.mean(times)) if times else 0.0
+        else:
+            records = _pcd_records(body, fields, sizes, types, counts, npoints)
+            if records is not None and len(records) and "time" in records.dtype.names:
+                times = records["time"].astype(float)
+                times = times[np.isfinite(times)]
+                middle = float(np.mean(times)) if times.size else 0.0
+    return stamp_ns * 1e-9 + middle
+
+
+def _pcd_records(body, fields, sizes, types, counts, npoints) -> Optional[np.ndarray]:
+    """A binary PCD body as a structured array, or None."""
     type_map = {
         ("F", 4): "f4",
         ("F", 8): "f8",
@@ -2270,16 +2334,11 @@ def parse_pcd(raw: bytes) -> np.ndarray:
             name = f if c == 1 else f"{f}_{k}"
             dtype_fields.append((name, np.dtype(np_t)))
     if not dtype_fields:
-        return np.empty((0, 3))
+        return None
     record = np.dtype(dtype_fields)
     record_size = record.itemsize
     if record_size == 0:
-        return np.empty((0, 3))
+        return None
     if npoints == 0:
         npoints = len(body) // record_size
-    structured = np.frombuffer(body[: npoints * record.itemsize], dtype=record)
-    if not {"x", "y", "z"} <= set(structured.dtype.names or ()):
-        return np.empty((0, 3))
-    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
-        float
-    )
+    return np.frombuffer(body[: npoints * record.itemsize], dtype=record)
