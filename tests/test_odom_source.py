@@ -344,8 +344,9 @@ def test_planar_ov_theta_is_yaw_not_axis_atan2():
 
     # 90° about +Z must yield yaw=90°, even with slight axis tilt noise.
     r, p, y = conv.orientation_vector_to_rpy(0.02, -0.01, 0.999, 90.0, theta_unit="deg")
-    assert r == pytest.approx(0.0)
-    assert p == pytest.approx(0.0)
+    # The tilt itself is reported (about 1.3° here), not zeroed.
+    tilt = math.acos(0.999 / math.sqrt(0.02**2 + 0.01**2 + 0.999**2))
+    assert math.cos(r) * math.cos(p) == pytest.approx(math.cos(tilt))
     assert y == pytest.approx(math.radians(90.0))
 
 
@@ -443,3 +444,56 @@ def test_wheel_odometry_reads_the_lean_only_once_asked():
     bare_reader = TypedMovementSensorOdom(bare, TypedOdomConfig(read_lean=True))
     assert asyncio.run(bare_reader.read()).pitch is None
     assert "get_orientation" not in bare.calls
+
+
+def test_a_leaning_robots_orientation_keeps_its_roll_and_pitch():
+    # A live AgiBot X2 standing still (2026-12-14): its torso IMU's
+    # GetOrientation, and its accelerometer, which reads gravity as 4.97° of
+    # nose-down pitch and 0.64° of roll. Near-level orientations once came
+    # back with roll and pitch zeroed, so nothing was leveled.
+    from src.geom import conversions as conv
+
+    ov = (0.02166865622027858, -0.08389315462374247, 0.9962391315634969, 7.26615944)
+    roll, pitch, yaw = conv.euler_from_orientation_vector(*ov)
+    assert math.degrees(pitch) == pytest.approx(4.93, abs=0.01)
+    assert math.degrees(roll) == pytest.approx(0.63, abs=0.01)
+    assert math.degrees(yaw) == pytest.approx(7.27, abs=0.01)  # unchanged: theta
+    ax, ay = conv.gravity_compensated_body_accel(
+        (-0.8495443336661904, 0.10989720258899033, 9.779705294451118), roll, pitch, yaw
+    )
+    assert abs(ax) < 0.02 and abs(ay) < 0.02  # gravity gone, robot still
+
+
+def test_near_level_roll_and_pitch_match_viams_own_conversion():
+    from viam.spatialmath import OrientationVector
+
+    from src.geom import conversions as conv
+
+    rng = __import__("numpy").random.default_rng(3)
+    for _ in range(200):
+        tilt = math.radians(rng.uniform(0.0, 19.0))
+        lon = rng.uniform(-math.pi, math.pi)
+        theta = rng.uniform(-180.0, 180.0)
+        o = (
+            math.sin(tilt) * math.cos(lon),
+            math.sin(tilt) * math.sin(lon),
+            math.cos(tilt),
+        )
+        roll, pitch, _yaw = conv.euler_from_orientation_vector(*o, theta)
+        e = (
+            OrientationVector.from_proto(
+                Orientation(o_x=o[0], o_y=o[1], o_z=o[2], theta=theta)
+            )
+            .to_quaternion()
+            .to_euler_angles()
+        )
+        assert roll == pytest.approx(e.roll, abs=1e-9)
+        assert pitch == pytest.approx(e.pitch, abs=1e-9)
+
+
+def test_an_upside_down_sensor_still_reports_no_tilt():
+    from src.geom import conversions as conv
+
+    roll, pitch, yaw = conv.euler_from_orientation_vector(0.05, 0.0, -0.998, 30.0)
+    assert (roll, pitch) == (0.0, 0.0)
+    assert math.degrees(yaw) == pytest.approx(-30.0)

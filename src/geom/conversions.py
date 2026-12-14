@@ -70,6 +70,22 @@ def euler_from_orientation_vector(
     return orientation_vector_to_rpy(o_x, o_y, o_z, theta_deg)
 
 
+def _ov_roll_pitch(oz: float, theta_rad: float) -> Tuple[float, float]:
+    """Roll and pitch (Z-Y-X Euler, radians) of a unit Viam orientation vector.
+
+    Viam's definition (rdk ``OrientationVector.ToQuat``): the rotation is
+    ``Rz(lon) Ry(lat) Rz(theta)`` with ``lat = acos(oz)`` and
+    ``lon = atan2(oy, ox)``. Matches ``viam.spatialmath`` without needing it.
+    Roll and pitch come from the matrix's bottom row, ``(-sin(lat) cos(theta),
+    sin(lat) sin(theta), cos(lat))``, which ``lon`` does not enter.
+    """
+    lat = math.acos(max(-1.0, min(1.0, oz)))
+    sa, ca = math.sin(lat), math.cos(lat)
+    r20 = -sa * math.cos(theta_rad)
+    r21 = sa * math.sin(theta_rad)
+    return math.atan2(r21, ca), -math.asin(max(-1.0, min(1.0, r20)))
+
+
 def orientation_vector_to_rpy(
     o_x: float,
     o_y: float,
@@ -93,7 +109,13 @@ def orientation_vector_to_rpy(
     lateral = math.sqrt(ox * ox + oy * oy) / axis_norm
     if abs(oz_n) >= 0.9 and lateral <= 0.35:
         yaw = theta_rad if oz_n >= 0.0 else -theta_rad
-        return 0.0, 0.0, normalize_angle(yaw)
+        if oz_n < 0.0:
+            # Upside down: ``apply_sensor_upside_down`` corrects the rest.
+            return 0.0, 0.0, normalize_angle(yaw)
+        # The tilt is real, though: an AgiBot X2 stands 5° nose-down, and a
+        # zero here left it unleveled and gravity in its IMU's accel.
+        roll, pitch = _ov_roll_pitch(oz_n, theta_rad)
+        return roll, pitch, normalize_angle(yaw)
 
     from viam.proto.common import Orientation
     from viam.spatialmath import OrientationVector
