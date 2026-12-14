@@ -485,3 +485,47 @@ def test_only_the_two_heights_that_fit_best_are_searched(tmp_path, monkeypatch):
     assert detail["rule"] == "best_height"
     assert detail["decided_by"] == {"z_min_m": 1.0, "z_max_m": 1.25}
     assert found[0] is not None and _far(found[0], truth) < 0.06
+
+
+def _narrow(ranges: np.ndarray, half_deg: float = 50.0) -> np.ndarray:
+    """Only the beams within ``half_deg`` of straight ahead, like an X2's chest lidar."""
+    angles = -math.pi + np.arange(BEAMS) * (2 * math.pi / BEAMS)
+    return np.where(np.abs(angles) <= math.radians(half_deg), ranges, np.inf)
+
+
+def test_heading_search_can_be_kept_near_the_odometry_heading():
+    occ_map = _room_map()
+    truth = conv.Pose2D(1.0, 0.5, 0.0)
+    scan = _scan(_narrow(_room_ranges(truth)))
+    # Odometry 12 degrees off: found either way.
+    near = conv.Pose2D(truth.x, truth.y, math.radians(12.0))
+    for reach in (None, math.radians(30.0)):
+        found, _score = scan_match.search_heading(
+            occ_map, scan, near, max_turn_rad=reach
+        )
+        assert found is not None and abs(found.theta) < math.radians(4.5)
+    # Odometry 88 degrees off (on the search's 4-degree grid): the whole circle
+    # finds the truth; a 30-degree reach never turns the pose by more than that.
+    far = conv.Pose2D(truth.x, truth.y, math.radians(88.0))
+    found, _score = scan_match.search_heading(occ_map, scan, far)
+    assert found is not None and abs(found.theta) < math.radians(4.5)
+    found, _score = scan_match.search_heading(
+        occ_map, scan, far, max_turn_rad=math.radians(30.0)
+    )
+    assert found is None or abs(
+        conv.normalize_angle(found.theta - far.theta)
+    ) <= math.radians(30.0)
+
+
+@pytest.mark.parametrize(
+    "value, ok", [(None, 180.0), (30, 30.0), (0, None), (200, None)]
+)
+def test_heading_recover_max_deg_setting(value, ok):
+    raw = {"base": "b", "lidar": "f"}
+    if value is not None:
+        raw["heading_recover_max_deg"] = value
+    if ok is None:
+        with pytest.raises(ValueError, match="heading_recover_max_deg"):
+            SlamConfig.from_dict(raw)
+    else:
+        assert SlamConfig.from_dict(raw).heading_recover_max_deg == ok

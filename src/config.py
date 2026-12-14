@@ -72,6 +72,14 @@ def _plane_odometry_mode(value) -> str:
     return mode
 
 
+def _heading_recover_max_deg(value) -> float:
+    """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
+    deg = float(value)
+    if not 0.0 < deg <= 180.0:
+        raise ValueError("heading_recover_max_deg must be above 0 and at most 180")
+    return deg
+
+
 def default_lidar_shm_name(component_name: str) -> str:
     """Match ``viam-labs:nav-stack:rplidar`` default writer name."""
     import re
@@ -953,6 +961,12 @@ class SlamConfig:
     # standing). 2D lidars and robots whose movement sensor reports no
     # orientation are unaffected.
     level_3d_clouds: bool = True
+    # How far either side of the odometry heading a mapping heading recovery
+    # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
+    # of degrees off after a spin. Lower it for a narrow lidar on a robot with
+    # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
+    # away and mapping never recovered.
+    heading_recover_max_deg: float = 180.0
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1612,6 +1626,9 @@ class SlamConfig:
             ),
             "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
             "level_3d_clouds": bool(d.get("level_3d_clouds", True)),
+            "heading_recover_max_deg": _heading_recover_max_deg(
+                d.get("heading_recover_max_deg", 180.0)
+            ),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,
