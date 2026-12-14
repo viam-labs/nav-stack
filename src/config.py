@@ -932,6 +932,12 @@ class SlamConfig:
     # the robot's own odometry as the starting guess. ``auto``: for 3D lidars
     # (point clouds with height); ``on``: for 2D lidars too; ``off``: never.
     plane_odometry: str = "auto"
+    # Level each 3D lidar's cloud by the robot's lean (roll and pitch from the
+    # movement sensor) before cutting the height band: a robot leaning 5
+    # degrees otherwise cuts the floor 2 m ahead into the band (an X2
+    # standing). 2D lidars and robots whose movement sensor reports no
+    # orientation are unaffected.
+    level_3d_clouds: bool = True
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1578,6 +1584,7 @@ class SlamConfig:
                 d.get("lidar_odometry", imu_odom_mode == IMU_ODOM_ACCEL_ONLY)
             ),
             "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
+            "level_3d_clouds": bool(d.get("level_3d_clouds", True)),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,

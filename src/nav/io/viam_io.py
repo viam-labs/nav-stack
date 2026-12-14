@@ -8,7 +8,7 @@ import concurrent.futures
 import math
 import threading
 import time
-from typing import Callable, Mapping, Optional, Sequence, Set
+from typing import Callable, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from viam.proto.common import Vector3
@@ -129,6 +129,7 @@ class ViamWorldIO:
         localization_hold_provider: Optional[Callable[[], Optional[dict]]] = None,
         localization_check_provider: Optional[Callable[[], Optional[dict]]] = None,
         slam_mode_provider: Optional[Callable[[], Optional[str]]] = None,
+        lean_provider: Optional[Callable[[], Optional[Tuple[float, float]]]] = None,
         min_turn_radius_m: Optional[float] = None,
     ):
         self._slam = slam
@@ -173,6 +174,9 @@ class ViamWorldIO:
         self._localization_hold_provider = localization_hold_provider
         self._localization_check_provider = localization_check_provider
         self._slam_mode_provider = slam_mode_provider
+        # The robot's (roll, pitch), to level 3D clouds by before the height
+        # band (SLAM's movement sensor; ``level_3d_clouds``).
+        self._lean_provider = lean_provider
         self._zone_masks = None  # optional ZoneMaskPublisher from BuiltinNavHost
         self._skip_get_laser_scan: set[str] = set()
         self._map_cache: Optional[dict] = None
@@ -831,6 +835,15 @@ class ViamWorldIO:
             )
         return warped
 
+    def _lean(self, raw_pts: np.ndarray) -> Optional[Tuple[float, float]]:
+        """The robot's lean to level ``raw_pts`` by: ``None`` for a 2D lidar or when unknown."""
+        if self._lean_provider is None or conv.cloud_is_planar(raw_pts):
+            return None
+        try:
+            return self._lean_provider()
+        except Exception:  # noqa: BLE001 - a missing lean leaves the cloud as mounted
+            return None
+
     def _remember_above_cart(self, raw_pts: np.ndarray, lidar: LidarConfig) -> None:
         if not lidar.obstacles_only or not self._above_cart_enabled:
             self._above_cart_pts.pop(lidar.name, None)
@@ -858,6 +871,7 @@ class ViamWorldIO:
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
             self_filter=lidar.self_filter,
+            level=self._lean(raw_pts),
         )
         self._above_cart_pts[lidar.name] = above if above.size else np.empty((0, 3))
 
@@ -886,6 +900,7 @@ class ViamWorldIO:
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
             self_filter=lidar.self_filter,
+            level=self._lean(pts),
         )
         return conv.points_to_scan(
             pts,

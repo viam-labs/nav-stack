@@ -157,6 +157,17 @@ def _slam_mode_provider(slam_service_name: str):
     return _get
 
 
+def _robot_lean_provider(slam_service_name: str):
+    """The robot's lean from the SLAM service in this process, to level 3D obstacle clouds by."""
+
+    def _get():
+        svc = get_slam_service(slam_service_name)
+        fn = getattr(svc, "robot_lean", None)
+        return fn() if callable(fn) else None
+
+    return _get
+
+
 def _in_process_map_provider(slam_service_name: str):
     """Sync occupancy dict from the current SLAM host (re-resolves each call)."""
 
@@ -274,6 +285,7 @@ class NavigationService(NavServiceBase):
             localization_hold_provider=_localization_hold_provider(cfg.slam_service),
             localization_check_provider=_localization_check_provider(cfg.slam_service),
             slam_mode_provider=_slam_mode_provider(cfg.slam_service),
+            lean_provider=_robot_lean_provider(cfg.slam_service),
             scan_provider=(
                 (lambda max_age_s, s=slam_rt.sim_sensors: s.get_scan(max_age_s))
                 if slam_rt.sim_sensors is not None

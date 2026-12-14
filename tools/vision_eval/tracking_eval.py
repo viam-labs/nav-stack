@@ -52,7 +52,7 @@ from src.slam_builtin import persistence
 from src.slam_builtin.engine import BuiltinSlamEngine
 
 from .lilocbench import LilocSequence
-from .replay import ReplayClock, ReplaySensors, _slam_config
+from .replay import ReplayClock, ReplaySensors, _slam_config, follow_config
 
 # The spread the paper draws its starting particles from.
 START_STD = (0.2, 0.2, math.radians(10.0))
@@ -385,6 +385,7 @@ def track(
                 **(config or {}),
             },
         )
+        follow_config(seq, cfg)
         store = MapStore(tmp)
         handle = store.get_or_create_map("reference")
         store.set_active_map("reference")

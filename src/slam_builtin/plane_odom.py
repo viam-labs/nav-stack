@@ -388,10 +388,7 @@ class PlaneOdometry:
 
 def _level(points: np.ndarray, roll: float, pitch: float) -> np.ndarray:
     """Body-frame points turned by the robot's roll then pitch, so up is up."""
-    cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
-    y = cr * points[:, 1] - sr * points[:, 2]
-    z = sr * points[:, 1] + cr * points[:, 2]
-    return np.column_stack([cp * points[:, 0] + sp * z, y, -sp * points[:, 0] + cp * z])
+    return conv.level_points(points, roll, pitch)
 
 
 # Fewer points than this in a frame and it is not registered.
@@ -684,9 +681,13 @@ class OdometryFromLidar:
             return None
         return float(lean[0]), float(lean[1])
 
-    def _frame_points(self, scan) -> Tuple[Optional[np.ndarray], bool]:
-        """``(points, flat)`` to register for ``scan``."""
-        clouds = []
+    def _frame_points(self, scan) -> Tuple[Optional[np.ndarray], bool, bool]:
+        """``(points, flat, leveled)`` to register for ``scan``.
+
+        ``leveled``: every cloud was already turned level by the robot's lean
+        where the scan was made, so it must not be leveled again here.
+        """
+        clouds, leveled = [], []
         frames_fn = getattr(self._inner, "mapping_frames", None)
         if callable(frames_fn):
             try:
@@ -698,20 +699,22 @@ class OdometryFromLidar:
                 xyz = getattr(frame, "cloud_xyz", None)
                 if xyz is not None and len(xyz):
                     clouds.append(np.asarray(xyz, dtype=float))
+                    leveled.append(bool(getattr(frame, "leveled", False)))
         if not clouds:
             xyz = getattr(scan, "cloud_xyz", None)
             if xyz is not None and len(xyz):
                 clouds.append(np.asarray(xyz, dtype=float))
+                leveled.append(bool(getattr(scan, "leveled", False)))
         # 3D when some lidar sees height. Two 2D lidars at different heights
         # (tracer2a: 0.21 and 1.2 m) are flat each, though their points
         # together span a meter.
         if any(float(np.ptp(c[:, 2])) > _PLANAR_SPAN_M for c in clouds):
             pts = clouds[0] if len(clouds) == 1 else np.vstack(clouds)
-            return pts, False
-        return np.asarray(scan.to_points(), dtype=float), True
+            return pts, False, all(leveled)
+        return np.asarray(scan.to_points(), dtype=float), True, False
 
     def _register(self, scan, raw: Optional[conv.OdomReading]) -> None:
-        pts, flat = self._frame_points(scan)
+        pts, flat, leveled = self._frame_points(scan)
         if pts is None or len(pts) < (_MIN_FLAT_POINTS if flat else _MIN_FRAME_POINTS):
             return
         watch = flat and self._mode != "on"
@@ -754,7 +757,8 @@ class OdometryFromLidar:
             math.hypot(own[0], own[1]) <= _MAX_OWN_STEP_M
             and abs(own[2]) <= _MAX_OWN_STEP_RAD
         )
-        lean = self._lean(raw)
+        # A cloud leveled where its scan was made is level already.
+        lean = None if leveled else self._lean(raw)
         if (
             flat
             and lean is not None

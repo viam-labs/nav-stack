@@ -914,6 +914,8 @@ class LaserScan2D:
     cloud_xy: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
     # Same points with height, so mapping can raytrace each Z band alone.
     cloud_xyz: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+    # The cloud was turned level by the robot's lean (``prepare_lidar_point_cloud``'s ``level``).
+    leveled: bool = field(default=False, repr=False, compare=False)
 
     def to_points(self) -> np.ndarray:
         """Return valid scan returns as ``(M, 2)`` XY points in the target frame."""
@@ -1314,6 +1316,45 @@ def _planar_scan(points: np.ndarray) -> bool:
     return float(np.max(z) - np.min(z)) < 0.01
 
 
+def cloud_is_planar(points: np.ndarray) -> bool:
+    """True for a 2D lidar's cloud in its own frame: no point has height. Such a cloud is not leveled."""
+    pts = np.asarray(points, dtype=float)
+    return pts.ndim != 2 or pts.shape[0] == 0 or _planar_scan(pts)
+
+
+# A robot leaning past LEVEL_FROM_RAD has its 3D clouds leveled until its lean
+# is back under LEVEL_UNTIL_RAD. Below that an IMU's lean is mostly its own
+# wobble: on IILABS's level floor (about 0.5 +- 0.3 deg) leveling by it moved
+# the height band's edges from frame to frame and SLAM's error grew by 1-2 cm,
+# while a ramp or a humanoid standing 5 degrees nose-down is well past it.
+LEVEL_FROM_RAD = math.radians(1.5)
+LEVEL_UNTIL_RAD = math.radians(1.0)
+
+
+def keeps_leveling(leveling: bool, roll: float, pitch: float) -> bool:
+    """Whether to level by ``(roll, pitch)``, given whether the last lean was leveled by."""
+    return math.hypot(roll, pitch) >= (LEVEL_UNTIL_RAD if leveling else LEVEL_FROM_RAD)
+
+
+def level_points(points: np.ndarray, roll: float, pitch: float) -> np.ndarray:
+    """base_link points turned by the robot's roll, then its pitch, so up is up.
+
+    ``roll`` and ``pitch`` (radians) are the robot's lean as a movement sensor
+    reports it: about its forward axis, then about its left axis. The frame
+    that comes out keeps the robot's heading and origin but lies level, so a
+    height band cut in it is the same height above the floor ahead as beside.
+    """
+    pts = np.asarray(points, dtype=float)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y = cr * pts[:, 1] - sr * pts[:, 2]
+    z = sr * pts[:, 1] + cr * pts[:, 2]
+    out = np.column_stack([cp * pts[:, 0] + sp * z, y, -sp * pts[:, 0] + cp * z])
+    if pts.shape[1] > 3:
+        out = np.column_stack([out, pts[:, 3:]])
+    return out
+
+
 def prepare_lidar_point_cloud(
     points: np.ndarray,
     *,
@@ -1334,8 +1375,14 @@ def prepare_lidar_point_cloud(
     footprint_width_m: float = 0.0,
     footprint_radius_m: float = 0.0,
     self_filter=None,
+    level: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
-    """Optical remap → mount → height band (returns base_link XYZ).
+    """Optical remap → mount → level → height band (returns base_link XYZ).
+
+    ``level`` is the robot's ``(roll, pitch)`` lean: a cloud with height is
+    turned by it (``level_points``) before the height band, so a robot that
+    leans does not cut the floor ahead into the band. A 2D lidar's flat cloud
+    (``cloud_is_planar``) is left as it is.
 
     Downsample runs **last** (after height / range gates) so a fixed point
     budget is spent on in-band obstacle hits — not empty/far pixels. For
@@ -1377,17 +1424,22 @@ def prepare_lidar_point_cloud(
             return np.empty((0, 3))
 
     if points_in_base_link:
+        if level is not None and not _planar_scan(pts):
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
     else:
         if cloud_frame == "camera_optical":
             pts = camera_optical_to_sensor_frame(pts)
         # A 2D graze smears along the ray. Collapse that tail before the
         # footprint crop, or the far end survives as a phantom beside the body.
-        if _planar_scan(pts):
+        planar = _planar_scan(pts)
+        if planar:
             pts = drop_shadowed_planar_returns(pts)
         pts = transform_lidar_mount_to_base_link(
             pts, x=x, y=y, z=z, theta=theta, pitch=pitch, roll=roll
         )
+        if level is not None and not planar:
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
 
     # Body rectangle in base_link (+X forward, +Y left). A radial min_range

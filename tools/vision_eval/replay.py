@@ -269,6 +269,14 @@ def _slam_config(
     return SlamConfig.from_dict(cfg)
 
 
+def follow_config(seq, cfg: SlamConfig) -> None:
+    """Make ``seq``'s scans as the stack would under ``cfg`` (3D clouds leveled or not)."""
+    level = bool(getattr(cfg, "level_3d_clouds", True))
+    if getattr(seq, "level_clouds", True) != level:
+        seq.level_clouds = level
+        seq._scan3d_made = None
+
+
 class CachedWorker:
     """Runs the vision worker on dataset frames without repeating inference.
 
@@ -360,6 +368,7 @@ def replay_mapping(
 
     with tempfile.TemporaryDirectory(prefix="nav-replay-") as tmp, clock:
         cfg = _slam_config(Path(tmp), vision=vision, extra=config)
+        follow_config(seq, cfg)
         store = MapStore(tmp)
         handle = store.get_or_create_map("replay")
         store.set_active_map("replay")

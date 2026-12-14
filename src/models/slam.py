@@ -13,7 +13,7 @@ import math
 import threading
 import time
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, cast
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 import numpy as np
 from robot_body import live as robot_body
@@ -1804,6 +1804,12 @@ class SlamService(SLAM):
         if handle and handle.posegraph_path.exists():
             return conv.chunk_bytes(handle.posegraph_path.read_bytes())
         return [b""]
+
+    def robot_lean(self) -> Optional[Tuple[float, float]]:
+        """The robot's ``(roll, pitch)`` from SLAM's movement sensor, for leveling 3D clouds; ``None`` if unknown or off."""
+        sensors = self._builtin_sensors
+        fn = getattr(sensors, "lean_now", None)
+        return fn() if callable(fn) else None
 
     def slam_mode(self) -> Optional[str]:
         """Current SLAM mode without a DoCommand round-trip."""

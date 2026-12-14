@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from viam.utils import struct_to_dict
@@ -171,6 +171,8 @@ class BuiltinSensors:
         # Recent raw readings ``(when, reading)``, and the one last handed to
         # the SLAM tick: what navigation's pose moves on by between turns.
         self._sample_hist: deque = deque(maxlen=128)
+        # Whether the robot leans enough to level 3D clouds by (``lean_now``).
+        self._leveling = False
         self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
@@ -349,9 +351,31 @@ class BuiltinSensors:
             return float("nan")
         return self._scan_captured_at
 
+    # A lean older than this is not used to level a cloud.
+    _LEAN_MAX_AGE_S = 1.0
+
+    def lean_now(self) -> Optional[Tuple[float, float]]:
+        """The robot's ``(roll, pitch)`` from the newest odometry sample, to level 3D clouds by.
+
+        ``None`` when ``level_3d_clouds`` is off, the movement sensor reports no
+        orientation, its newest sample is older than ``_LEAN_MAX_AGE_S``, or the
+        robot is not leaning enough to level by (``conv.keeps_leveling``).
+        """
+        if not getattr(self._cfg, "level_3d_clouds", True):
+            return None
+        with self._sample_lock:
+            newest = self._sample_hist[-1] if self._sample_hist else None
+        if newest is None or time.monotonic() - newest[0] > self._LEAN_MAX_AGE_S:
+            return None
+        reading = newest[1]
+        if reading.roll is None or reading.pitch is None or not self._leveling:
+            return None
+        return float(reading.roll), float(reading.pitch)
+
     def _pcd_to_scan(self, raw: bytes, lidar: LidarConfig) -> conv.LaserScan2D:
         pts = conv.parse_pcd(raw)
         max_pts = 4000 if lidar.obstacles_only else 0
+        level = None if conv.cloud_is_planar(pts) else self.lean_now()
         pts = conv.prepare_lidar_point_cloud(
             pts,
             cloud_frame=lidar.cloud_frame,
@@ -369,6 +393,7 @@ class BuiltinSensors:
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
             self_filter=lidar.self_filter,
+            level=level,
         )
         scan = conv.points_to_scan(
             pts,
@@ -378,6 +403,7 @@ class BuiltinSensors:
             range_min=lidar.min_range,
             range_max=lidar.max_range,
         )
+        scan.leveled = level is not None
         if pts.shape[0]:
             r = np.hypot(pts[:, 0], pts[:, 1])
             keep = (r >= lidar.min_range) & (r <= lidar.max_range)
@@ -872,6 +898,10 @@ class BuiltinSensors:
             self._sample_prev_t = now
             self._sample_prev_vtheta = float(sample.vtheta)
             self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
+            if sample.roll is not None and sample.pitch is not None:
+                self._leveling = conv.keeps_leveling(
+                    self._leveling, float(sample.roll), float(sample.pitch)
+                )
             self._sample_hist.append((now, self._sample_latest))
             self._sample_seq += 1
             self._odom_reads += 1
