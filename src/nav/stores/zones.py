@@ -342,7 +342,8 @@ def apply_speed_zone_limit(
     out_vy = float(vy) * scale
     out_w = float(vtheta)
     if (
-        abs(out_vx) > 1e-9
+        abs(out_vy) < 1e-9
+        and abs(out_vx) > 1e-9
         and abs(out_vx) < _SANITIZE_SPIN_VX_MPS
         and abs(out_w) > _SANITIZE_SPIN_W_RAD_S
     ):

@@ -41,6 +41,9 @@ class SimpleMotionConfig:
     stall_progress_m: float = 0.025
     stall_progress_rad: float = math.radians(2.0)
     timeout_s: float = 120.0
+    # Turn in place to the goal heading at the end. False for car-like bases:
+    # simple motion has no maneuver search, so it stops at the point.
+    final_heading: bool = True
 
 
 @dataclass
@@ -382,6 +385,19 @@ def apply_velocity_floor(cmd: DriveCommand, cfg: SimpleMotionConfig) -> DriveCom
     """
     if cmd.done:
         return cmd
+    if cmd.vy != 0.0:
+        # A slide (a base that moves sideways): the floor is on the speed of
+        # the whole motion, so a diagonal keeps its direction instead of its
+        # small forward part being raised alone, and a turn alongside it is
+        # not floored as if the base stood still.
+        speed = math.hypot(cmd.vx, cmd.vy)
+        scale = cfg.min_linear_mps / speed if speed < cfg.min_linear_mps else 1.0
+        return DriveCommand(
+            cmd.vx * scale,
+            cmd.vy * scale,
+            _apply_min_speed(cmd.vtheta, 0.0, cfg.max_angular_rad_s),
+            False,
+        )
     ang_floor = cfg.min_angular_rad_s if cmd.vx == 0.0 else 0.0
     return DriveCommand(
         _apply_min_speed(cmd.vx, cfg.min_linear_mps, cfg.max_linear_mps),
@@ -406,7 +422,7 @@ def compute_drive_command(
 
     at_xy = dist <= cfg.xy_tolerance_m
     at_heading = abs(final_heading_error) <= cfg.yaw_tolerance_rad
-    if at_xy and at_heading:
+    if at_xy and (at_heading or not cfg.final_heading):
         return DriveCommand(0.0, 0.0, 0.0, True)
 
     max_linear = min(abs(linear_mps), cfg.max_linear_mps)
@@ -434,6 +450,7 @@ def config_from_nav(
     timeout_s: float = 120.0,
     min_linear_mps: float = 0.0,
     min_angular_rad_s: float = 0.0,
+    final_heading: bool = True,
 ) -> SimpleMotionConfig:
     return SimpleMotionConfig(
         default_linear_mps=max_vel_x,
@@ -444,6 +461,7 @@ def config_from_nav(
         xy_tolerance_m=xy_tolerance_m,
         yaw_tolerance_rad=yaw_tolerance_rad,
         timeout_s=timeout_s,
+        final_heading=final_heading,
     )
 
 

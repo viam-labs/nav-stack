@@ -784,8 +784,9 @@ def test_map_settings_from_attributes():
 def test_base_velocity_convention_viam_default():
     cfg = SlamConfig.from_dict({"base": "b", "lidar": "f"})
     assert cfg.base_velocity_convention == "viam"
+    # Body 0.1 m/s to the right (vy = -0.1) is Viam linear.x positive.
     lx, ly = body_linear_to_viam_mm_s(0.5, -0.1, cfg.base_velocity_convention)
-    assert lx == pytest.approx(-100.0)
+    assert lx == pytest.approx(100.0)
     assert ly == pytest.approx(500.0)
 
 
@@ -804,8 +805,9 @@ def test_base_velocity_convention_mir_alias_normalizes_to_viam():
         {"base": "b", "lidar": "f", "base_velocity_convention": "mir"}
     )
     assert cfg.base_velocity_convention == "viam"
+    # Body 0.1 m/s to the right (vy = -0.1) is Viam linear.x positive.
     lx, ly = body_linear_to_viam_mm_s(0.5, -0.1, cfg.base_velocity_convention)
-    assert lx == pytest.approx(-100.0)
+    assert lx == pytest.approx(100.0)
     assert ly == pytest.approx(500.0)
 
 
@@ -818,6 +820,25 @@ def test_body_vtheta_to_viam_angular_is_degrees():
     assert lx == pytest.approx(0.0)  # Y-forward: body vx -> linear.y
     assert ly == pytest.approx(500.0)
     assert az == pytest.approx(-math.degrees(1.0))
+
+
+def test_sideways_command_and_sensor_agree_on_which_way_is_left():
+    """A base that slides the way it is told reports it on the same Viam axes.
+
+    Viam linear.x is to the right for both. On an AgiBot G2 (2026-12-11) a
+    body-left command went out as linear.x positive and the robot slid 3.8 cm
+    to its right, while its movement sensor read the slide as rightward.
+    """
+    for convention in ("viam", "x_forward"):
+        for vx, vy in ((0.0, 0.05), (0.0, -0.05), (0.3, 0.1)):
+            lx_mm, ly_mm = body_linear_to_viam_mm_s(vx, vy, convention)
+            back = sensor_twist_to_body(lx_mm / 1000.0, ly_mm / 1000.0, convention)
+            assert back == pytest.approx((vx, vy))
+    # Body left is Viam linear.x negative; a stop has no stray minus sign.
+    lx, ly, _ = body_twist_to_viam_set_velocity(0.0, 0.05, 0.0, "viam")
+    assert (lx, ly) == pytest.approx((-50.0, 0.0))
+    lx, ly, _ = body_twist_to_viam_set_velocity(0.0, 0.0, 0.0, "viam")
+    assert str(lx) == "0.0" and str(ly) == "0.0"
 
 
 def test_sensor_twist_to_body_viam_y_forward():

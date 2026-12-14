@@ -227,6 +227,7 @@ def bumper_wants_reverse(
     cmd_vx: float,
     cmd_vtheta: float,
     rear_open: bool,
+    cmd_vy: float = 0.0,
 ) -> bool:
     """Back up when the bumper is against an obstacle and a spin would hit it.
 
@@ -238,6 +239,7 @@ def bumper_wants_reverse(
         not nose_clear
         and bool(spin_blocked)
         and abs(float(cmd_vx)) < 1e-6
+        and abs(float(cmd_vy)) < 1e-6
         and abs(float(cmd_vtheta)) < 1e-6
         and bool(rear_open)
     )
@@ -252,6 +254,7 @@ def undrivable_nose(
     rear_open: bool,
     spin_clear: bool,
     bearing_rad: float,
+    vy: float = 0.0,
 ) -> Optional[str]:
     """Motion when the only forward command would be dropped by the base.
 
@@ -261,7 +264,7 @@ def undrivable_nose(
     """
     from ..motion.base_envelope import twist_reaches_base
 
-    if nose_clear or waiting or twist_reaches_base(vx, vtheta):
+    if nose_clear or waiting or twist_reaches_base(vx, vtheta, vy):
         return None
     if spin_clear and abs(float(bearing_rad)) >= TURN_BEARING_RAD:
         return TURN
@@ -377,6 +380,11 @@ class EscapeResult:
     reset_block_count: bool = False
 
 
+def _turns_in_place(sense: "EscapeSense") -> bool:
+    """False for a car-like base: its turning belongs to the guard's maneuver."""
+    return sense.guard is None or sense.guard.cfg.min_turn_radius_m is None
+
+
 class EscapeMachine:
     """One nose-escape state machine for bumper / wait-unstick / undrivable.
 
@@ -458,6 +466,8 @@ class EscapeMachine:
         )
 
     def _spin_clear(self, sense: EscapeSense) -> bool:
+        if not _turns_in_place(sense):
+            return False
         if sense.scan is None:
             return False
         from ..motion.simple_motion import spin_clearance_m
@@ -482,6 +492,8 @@ class EscapeMachine:
         return clear
 
     def _guard_spin_clear(self, sense: EscapeSense, bearing: float) -> bool:
+        if not _turns_in_place(sense):
+            return False
         if sense.guard is None or sense.guard_pts is None or abs(bearing) <= 1e-3:
             return False
         sign = 1.0 if bearing >= 0.0 else -1.0
@@ -574,6 +586,7 @@ class EscapeMachine:
             spin_blocked=sense.spin_blocked,
             cmd_vx=sense.cmd.vx,
             cmd_vtheta=sense.cmd.vtheta,
+            cmd_vy=sense.cmd.vy,
             rear_open=True,
         ) and reverse_clear(
             pose=sense.pose,
@@ -604,7 +617,7 @@ class EscapeMachine:
         # must not require it to already be ~0 — otherwise failed_replans
         # climb forever with the bumper against a plug.
         cmd = sense.cmd
-        if cmd.vx > 1e-6:
+        if cmd.vx > 1e-6 or abs(cmd.vy) > 1e-6:
             cmd = DriveCommand(0.0, 0.0, 0.0, False)
 
         # Wait: inject reverse when frozen on a spin-blocked / lethal nose.
@@ -650,7 +663,7 @@ class EscapeMachine:
                 nose_clear=sense.nose_clear,
                 rear_open=rev is not None,
                 spin_clear=self._spin_clear(sense),
-                heading_open=sense.heading_open,
+                heading_open=sense.heading_open and _turns_in_place(sense),
             )
             if choice == REVERSE and rev is not None:
                 self._enter(MODE_REVERSE, sense.pose, "blocked_nose_unstick")
@@ -714,6 +727,7 @@ class EscapeMachine:
             nose_clear=sense.nose_clear,
             waiting=sense.waiting,
             vx=sense.cmd.vx,
+            vy=sense.cmd.vy,
             vtheta=sense.cmd.vtheta,
             rear_open=rear,
             spin_clear=self._guard_spin_clear(sense, sense.bearing_rad),

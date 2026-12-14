@@ -10,9 +10,20 @@ import math
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+# How the base can move, as nav uses it:
+# - ``differential``: forward/back and turn (``vy`` is always 0).
+# - ``crab``: that, or forward/back and sideways, but never sideways while
+#   turning: four-wheel steering with Ackermann and crab modes (AgiBot G2).
+# - ``omni``: any mix of forward, sideways and turn (mecanum, omni wheels, swerve).
+# - ``ackermann``: a car-like base that turns only while it drives, no tighter
+#   than ``min_turning_radius_m``; it never turns in place or slides.
 DIFFERENTIAL = "differential"
+CRAB = "crab"
 OMNI = "omni"
-KINEMATICS = {DIFFERENTIAL, OMNI}
+ACKERMANN = "ackermann"
+KINEMATICS = {DIFFERENTIAL, CRAB, OMNI, ACKERMANN}
+# Kinematics that can move sideways.
+SIDEWAYS_KINEMATICS = {CRAB, OMNI}
 
 MODE_MAPPING = "mapping"
 MODE_LOCALIZING = "localizing"
@@ -90,15 +101,20 @@ def body_linear_to_viam_mm_s(
 ) -> tuple[float, float]:
     """Convert body-frame linear speeds (m/s) to Viam base ``SetVelocity`` mm/s.
 
-    Default ``viam`` convention (also ``mir``): Viam ``linear.y`` = body forward
-    (``vx``), Viam ``linear.x`` = body lateral (``vy``). Matches ``rdk:builtin:wheeled``
-    and MiR bases, which only drive on Y.
+    The body frame is +x forward, +y left.
 
-    ``x_forward``: Viam ``linear.x`` = body forward, ``linear.y`` = lateral —
+    Default ``viam`` convention (also ``mir``): Viam ``linear.y`` is forward and
+    ``linear.x`` is to the right. Body forward (``vx``) goes on ``linear.y``;
+    body left (``vy``) goes on ``linear.x`` with its sign turned, the inverse
+    of ``sensor_twist_to_body``. ``rdk:builtin:wheeled`` and MiR bases only
+    drive on Y; a base that moves sideways (an AgiBot G2) reads ``linear.x``.
+
+    ``x_forward``: Viam ``linear.x`` = body forward, ``linear.y`` = body left —
     for bases that consume X as forward.
     """
     if convention in BASE_VELOCITY_Y_FORWARD:
-        vx_mps, vy_mps = vy_mps, vx_mps
+        # "+ 0.0" keeps a zero sideways speed from going out as -0.0.
+        return -vy_mps * 1000.0 + 0.0, vx_mps * 1000.0
     return vx_mps * 1000.0, vy_mps * 1000.0
 
 
@@ -153,8 +169,8 @@ def viam_set_velocity_to_body_twist(
     lx = float(linear_x_mm_s) / 1000.0
     ly = float(linear_y_mm_s) / 1000.0
     if convention in BASE_VELOCITY_Y_FORWARD:
-        # Forward was packed on Viam linear.y; lateral on linear.x.
-        vx_mps, vy_mps = ly, lx
+        # Forward is on Viam linear.y; linear.x is to the right, body +y is left.
+        vx_mps, vy_mps = ly, -lx + 0.0
     else:
         vx_mps, vy_mps = lx, ly
     return vx_mps, vy_mps, math.radians(float(angular_z_deg_s))
@@ -1679,6 +1695,10 @@ class NavConfig:
     slam_service: str
     base: str
     kinematics: str = DIFFERENTIAL
+    # Car-like bases only: tightest turn the base can drive (metres, measured
+    # at the base origin). Set a little above the mechanical minimum so the
+    # driver never saturates its steering. None for differential / omni.
+    min_turning_radius_m: Optional[float] = None
     robot_radius: float = 0.22  # meters
     # Rectangular footprint (metres, optional). A single ``robot_radius`` has to
     # cover both driving and spinning, so it must be the half-diagonal — which
@@ -1695,7 +1715,14 @@ class NavConfig:
     # Forward/backward speed cap (m/s), along the base's forward axis — Viam
     # ``linear.y`` on a Y-forward base. Legacy key: ``max_vel_x``.
     max_linear_velocity: float = 0.6
-    max_vel_y: float = 0.0  # m/s (omni only)
+    # Sideways speed cap (m/s) for a ``crab`` or ``omni`` base. Unset, it is
+    # half of ``max_linear_velocity``. A ``differential`` base never slides.
+    max_vel_y: float = 0.0
+    # A ``crab`` or ``omni`` base slides, holding its heading, through the
+    # last ``slide_max_m`` of a path instead of turning toward it: a goal
+    # beside or just behind the robot is reached without turning twice, and
+    # a goal pose is parked on precisely. 0 turns sliding off.
+    slide_max_m: float = 1.0
     max_vel_theta: float = 1.5  # rad/s
     acc_lim_x: float = 1.0
     acc_lim_theta: float = 2.0
@@ -1740,6 +1767,12 @@ class NavConfig:
         kinematics = d.get("kinematics", DIFFERENTIAL)
         if kinematics not in KINEMATICS:
             raise ValueError(f"kinematics must be one of {sorted(KINEMATICS)}")
+        min_turn = _optional_positive(d.get("min_turning_radius_m"))
+        if kinematics == ACKERMANN and min_turn is None:
+            raise ValueError(
+                "kinematics 'ackermann' needs min_turning_radius_m > 0, got "
+                f"{d.get('min_turning_radius_m')!r}"
+            )
         backend = str(d.get("nav_backend", NAV_BACKEND_BUILTIN) or NAV_BACKEND_BUILTIN)
         if backend not in NAV_BACKENDS:
             raise ValueError(
@@ -1751,6 +1784,7 @@ class NavConfig:
             "slam_service": d["slam_service"],
             "base": d["base"],
             "kinematics": kinematics,
+            "min_turning_radius_m": min_turn if kinematics == ACKERMANN else None,
             "footprint_length_m": footprint.length_m,
             "footprint_width_m": footprint.width_m,
             "robot_radius": footprint_robot_radius(footprint, defs["robot_radius"]),
@@ -1805,6 +1839,14 @@ class NavConfig:
                 "inflation_radius is removed; use clearance_m (hard buffer past "
                 "the body) and inflation_margin_m (optional soft band past that)"
             )
+        for key in ("max_vel_y", "slide_max_m"):
+            if key in d:
+                value = float(d[key])
+                if not math.isfinite(value) or value < 0.0:
+                    raise ValueError(f"{key} must be >= 0, got {d[key]!r}")
+                overrides[key] = value
+        if kinematics in SIDEWAYS_KINEMATICS and overrides.get("max_vel_y", 0.0) <= 0.0:
+            overrides["max_vel_y"] = 0.5 * float(overrides["max_linear_velocity"])
         if "cmd_vel_timeout" in d:
             timeout = float(d["cmd_vel_timeout"])
             if not math.isfinite(timeout) or timeout < 0.0:
@@ -1814,6 +1856,10 @@ class NavConfig:
                 )
             overrides["cmd_vel_timeout"] = timeout
         return _dataclass_from_dict(cls, d, overrides=overrides)
+
+    def moves_sideways(self) -> bool:
+        """Whether nav may command this base sideways (``crab`` or ``omni``)."""
+        return self.kinematics in SIDEWAYS_KINEMATICS and self.max_vel_y > 0.0
 
     def inscribed_radius_m(self) -> float:
         """Body half-width (or ``robot_radius``): the physical driving radius."""
