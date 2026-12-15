@@ -339,15 +339,36 @@ def test_read_typed_heading_prefers_native_euler_like_wit_motion():
     assert dbg["orientation"]["ov_theta_deg"] == pytest.approx(22.5)
 
 
-def test_planar_ov_theta_is_yaw_not_axis_atan2():
+def test_orientation_vector_yaw_is_the_heading_of_the_whole_rotation():
+    from viam.proto.common import Orientation
+    from viam.spatialmath import OrientationVector
+
     from src.geom import conversions as conv
 
-    # 90° about +Z must yield yaw=90°, even with slight axis tilt noise.
-    r, p, y = conv.orientation_vector_to_rpy(0.02, -0.01, 0.999, 90.0, theta_unit="deg")
-    # The tilt itself is reported (about 1.3° here), not zeroed.
+    # Upright: theta is the heading.
+    assert conv.orientation_vector_to_rpy(0.0, 0.0, 1.0, 90.0)[2] == pytest.approx(
+        math.radians(90.0)
+    )
+    # Tilted: the heading of Rz(lon) Ry(lat) Rz(theta), as the SDK computes it,
+    # about lon + theta, not theta. An AgiBot X2 leaning 7° toward 130° whose
+    # lidar-inertial odometry faced 159°: its theta was 29°.
+    _r, _p, y = conv.orientation_vector_to_rpy(-0.0852, 0.1017, 0.9912, 28.98)
+    assert math.degrees(y) == pytest.approx(159.2, abs=0.2)
+    for ox, oy, theta in ((0.02, -0.01, 90.0), (0.2, 0.1, -120.0), (-0.3, 0.05, 10.0)):
+        oz = math.sqrt(1.0 - ox * ox - oy * oy)
+        want = (
+            OrientationVector.from_proto(
+                Orientation(o_x=ox, o_y=oy, o_z=oz, theta=theta)
+            )
+            .to_quaternion()
+            .to_euler_angles()
+        )
+        got = conv.orientation_vector_to_rpy(ox, oy, oz, theta)
+        assert got == pytest.approx((want.roll, want.pitch, want.yaw), abs=1e-9)
+    # The tilt itself is reported (about 1.3° for the first), not zeroed.
+    r, p, _ = conv.orientation_vector_to_rpy(0.02, -0.01, 0.999, 90.0)
     tilt = math.acos(0.999 / math.sqrt(0.02**2 + 0.01**2 + 0.999**2))
     assert math.cos(r) * math.cos(p) == pytest.approx(math.cos(tilt))
-    assert y == pytest.approx(math.radians(90.0))
 
 
 def test_sync_heading_aligns_twist_integrator():
@@ -457,7 +478,8 @@ def test_a_leaning_robots_orientation_keeps_its_roll_and_pitch():
     roll, pitch, yaw = conv.euler_from_orientation_vector(*ov)
     assert math.degrees(pitch) == pytest.approx(4.93, abs=0.01)
     assert math.degrees(roll) == pytest.approx(0.63, abs=0.01)
-    assert math.degrees(yaw) == pytest.approx(7.27, abs=0.01)  # unchanged: theta
+    # The heading of the whole rotation, about lon (-75.5°) + theta (7.27°), as the SDK has it.
+    assert math.degrees(yaw) == pytest.approx(-68.22, abs=0.01)
     ax, ay = conv.gravity_compensated_body_accel(
         (-0.8495443336661904, 0.10989720258899033, 9.779705294451118), roll, pitch, yaw
     )
