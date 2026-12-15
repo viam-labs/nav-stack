@@ -1017,10 +1017,14 @@ class SlamConfig:
     # that do not stamp are unaffected.
     lidar_capture_stamps: bool = True
     # Record what SLAM reads (each lidar's clouds as sent, odometry, the lean
-    # sensor, SLAM's pose) to a new folder under this one each time SLAM
-    # starts, to replay the drive later (``slam_builtin/recorder.py``,
-    # ``tools/navstack_recording.py``). Stops by itself at ``record_max_gb``
-    # or when the disk has under ``record_min_free_gb`` free.
+    # sensor, SLAM's pose), to replay the drive later
+    # (``slam_builtin/recorder.py``, ``tools/navstack_recording.py``):
+    # ``record`` true records whenever SLAM runs; the ``record_start`` /
+    # ``record_stop`` DoCommands turn it on or off until the module restarts.
+    # Each recording is a new folder under ``record_dir`` (default:
+    # ``recordings`` beside ``maps_dir``). It stops by itself at
+    # ``record_max_gb`` or when the disk has under ``record_min_free_gb`` free.
+    record: bool = False
     record_dir: Optional[str] = None
     record_max_gb: float = 20.0
     record_min_free_gb: float = 5.0
@@ -1690,6 +1694,7 @@ class SlamConfig:
             ),
             "paint_polish": bool(d.get("paint_polish", True)),
             "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
+            "record": bool(d.get("record", False)),
             "record_dir": _record_dir(d.get("record_dir")),
             "record_max_gb": _record_gb(
                 "record_max_gb", d.get("record_max_gb", 20.0), above_zero=True
@@ -1787,6 +1792,15 @@ class SlamConfig:
 
     def uses_sim(self) -> bool:
         return bool(self.sim.enabled)
+
+    def recordings_dir(self) -> str:
+        """Where recordings go: ``record_dir``, else ``recordings`` beside ``maps_dir``."""
+        if self.record_dir:
+            return self.record_dir
+        import os
+
+        maps = os.path.normpath(os.path.expanduser(self.maps_dir))
+        return os.path.join(os.path.dirname(maps), "recordings")
 
     def slam_lidars(self) -> List[LidarConfig]:
         """Lidars used for SLAM matching/mapping (excludes ``obstacles_only``)."""

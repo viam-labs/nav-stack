@@ -86,7 +86,9 @@ class BuiltinSensors:
         recorder=None,
     ):
         self._cfg = cfg
-        # ``record_dir``: a ``SlamRecorder`` keeping what is read here.
+        # A ``SlamRecorder`` keeping what is read here, or None. Set and
+        # cleared while SLAM runs (``record_start`` / ``record_stop``), so
+        # each use reads it once.
         self.recorder = recorder
         self._cameras = dict(cameras or {})
         self._movement = movement_sensor
@@ -476,8 +478,9 @@ class BuiltinSensors:
         )
         self._lean_reads += 1
         self._lean_last = None if lean is None else (time.monotonic(), lean)
-        if self.recorder is not None:
-            self.recorder.lean(time.monotonic(), accel, gyro)
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.lean(time.monotonic(), accel, gyro)
         return lean
 
     def lean_debug(self) -> dict:
@@ -585,8 +588,9 @@ class BuiltinSensors:
         raw, age = got
         now = time.monotonic()
         self._read_captured_at[lidar.name] = now - max(0.0, float(age))
-        if self.recorder is not None:
-            self.recorder.cloud(
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.cloud(
                 lidar.name,
                 raw,
                 sent=None,
@@ -772,8 +776,9 @@ class BuiltinSensors:
             )
             if scan is not None:
                 scan.captured_at = self._stamped_capture(name, raw, got_mono, got_wall)
-            if self.recorder is not None:
-                self.recorder.cloud(
+            recorder = self.recorder
+            if recorder is not None:
+                recorder.cloud(
                     name,
                     raw,
                     sent=sent,
@@ -1094,8 +1099,9 @@ class BuiltinSensors:
             self._odom_reads += 1
             self._odom_last_ok_at = now
             latest = self._sample_latest
-        if self.recorder is not None:
-            self.recorder.odom(now, latest)
+        recorder = self.recorder
+        if recorder is not None:
+            recorder.odom(now, latest)
 
     def close(self) -> None:
         """Stop the odometry sampler and the lidar read in flight (SLAM rebuilt or closed)."""
@@ -1151,9 +1157,11 @@ class BuiltinSensors:
             if sample is not None and self._sample_hz > 0.0:
                 taken = self._sample_taken
                 self._odom_taken_at = None if taken is None else taken[0]
-            elif sample is not None and self.recorder is not None:
+            elif sample is not None:
                 # Without the sampler, each reading is taken here.
-                self.recorder.odom(time.monotonic(), sample)
+                recorder = self.recorder
+                if recorder is not None:
+                    recorder.odom(time.monotonic(), sample)
             if sample is not None:
                 headed = (
                     sample

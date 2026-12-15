@@ -1,7 +1,7 @@
-"""Record what builtin SLAM reads, to replay a drive later (``record_dir``).
+"""Record what builtin SLAM reads, to replay a drive later (``record``).
 
-Each SLAM start writes a new folder under ``record_dir``, named for when it
-started, with:
+Each recording is a new folder under ``record_dir``, named for when it
+started (UTC), with:
 
 - ``meta.json``: the format, when the recording started on both clocks, the
   SLAM settings, and each lidar's settings (its mount) as SLAM had them when
@@ -22,10 +22,12 @@ Times are ``time.monotonic()`` seconds on the module's process, except
 ``tools/navstack_recording.py`` turns a folder into a run the replay harness
 reads.
 
-Recording never holds up SLAM: a writer thread does the writing, and when it
-falls behind, readings are dropped and counted. It stops by itself, and says
-so in the log and in ``status()``, once the folder reaches ``record_max_gb`` or
-the disk has less than ``record_min_free_gb`` free.
+Recording is off unless the SLAM service's ``record`` is true, or a
+``record_start`` DoCommand turned it on (until ``record_stop`` or the module
+restarts). It never holds up SLAM: a writer thread does the writing, and
+when it falls behind, readings are dropped and counted. It stops by itself,
+and says so in the log and in ``status()``, once the folder reaches
+``record_max_gb`` or the disk has less than ``record_min_free_gb`` free.
 """
 
 from __future__ import annotations
@@ -122,6 +124,7 @@ class SlamRecorder:
         self._counts: dict = {}
         self._dropped: dict = {}
         self._stopped: Optional[str] = None
+        self._closed = False
         self._files: dict = {}
         self._offsets: dict = {}
         self._lidar_seen: dict = {}
@@ -212,6 +215,7 @@ class SlamRecorder:
     def status(self) -> dict:
         with self._lock:
             return {
+                "active": not self._closed and self._stopped is None,
                 "dir": str(self.dir),
                 "bytes": self._bytes,
                 "recorded": dict(self._counts),
@@ -220,7 +224,8 @@ class SlamRecorder:
             }
 
     def close(self, timeout: float = 5.0) -> None:
-        """Write what is queued and close the files."""
+        """Write what is queued and close the files; readings after this are ignored."""
+        self._closed = True
         try:
             self._queue.put(_STOP, timeout=timeout)
         except queue.Full:
@@ -236,7 +241,7 @@ class SlamRecorder:
                 pass
 
     def _put(self, kind: str, item) -> None:
-        if self._stopped is not None:
+        if self._closed or self._stopped is not None:
             return
         try:
             self._queue.put_nowait((kind, item))

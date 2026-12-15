@@ -109,6 +109,10 @@ def test_the_recorder_keeps_each_reading_and_where_each_cloud_starts(tmp_path):
         "pose": 1,
     }
     assert status["stopped"] is None and status["bytes"] > len(blob)
+    # Closed: no longer recording, and later readings are left out.
+    assert status["active"] is False
+    r.odom(11.0, reading)
+    assert r.status()["recorded"]["odom"] == 2
 
     # Each start gets its own folder.
     again = SlamRecorder(str(tmp_path))
@@ -169,8 +173,15 @@ def test_a_writer_that_falls_behind_drops_readings_and_counts_them(
 def test_record_settings():
     base = {"base": "b", "lidar": "l"}
     cfg = SlamConfig.from_dict(base)
-    assert cfg.record_dir is None
+    # Off unless asked for, into ``recordings`` beside the maps.
+    assert cfg.record is False and cfg.record_dir is None
+    assert cfg.recordings_dir() == "/root/.viam/nav-stack/recordings"
     assert (cfg.record_max_gb, cfg.record_min_free_gb) == (20.0, 5.0)
+    assert SlamConfig.from_dict({**base, "record": True}).record is True
+    assert (
+        SlamConfig.from_dict({**base, "maps_dir": "/data/maps/"}).recordings_dir()
+        == "/data/recordings"
+    )
     cfg = SlamConfig.from_dict(
         {
             **base,
@@ -185,6 +196,10 @@ def test_record_settings():
         0.0,
     )
     assert SlamConfig.from_dict({**base, "record_dir": ""}).record_dir is None
+    assert (
+        SlamConfig.from_dict({**base, "record_dir": "/x/rec"}).recordings_dir()
+        == "/x/rec"
+    )
     for bad in ({"record_dir": 3}, {"record_max_gb": 0}, {"record_min_free_gb": -1}):
         with pytest.raises(ValueError):
             SlamConfig.from_dict({**base, **bad})
@@ -426,3 +441,69 @@ def test_replaying_a_recording_follows_the_robot(tmp_path):
     turned = np.unwrap(est[:, 2])
     assert turned[-1] - turned[0] == pytest.approx(truth[-1, 2] - truth[0, 2], abs=0.05)
     assert np.hypot(*(est[-1, :2] - est[0, :2])) < 0.1
+
+
+# --- turning recording on and off ---------------------------------------------------
+
+
+def _service(tmp_path, **extra):
+    from src.models.slam import SlamService
+
+    svc = SlamService.__new__(SlamService)
+    svc._record_choice = None  # noqa: SLF001
+    svc._record_cfg = None  # noqa: SLF001
+    svc._last_recording = None  # noqa: SLF001
+    svc._cfg = SlamConfig.from_dict(  # noqa: SLF001
+        {"base": "b", "lidar": "l", "record_dir": str(tmp_path), **extra}
+    )
+    svc._builtin_sensors = SimpleNamespace(recorder=None)  # noqa: SLF001
+    return svc
+
+
+def test_record_start_and_stop_turn_recording_on_and_off(tmp_path):
+    svc = _service(tmp_path)
+    sensors = svc._builtin_sensors  # noqa: SLF001
+    assert svc._recording_status() == {"active": False}  # noqa: SLF001
+
+    started = asyncio.run(svc._cmd_record_start({}))  # noqa: SLF001
+    recorder = sensors.recorder
+    assert recorder is not None and started["recording"]["active"] is True
+    assert started["recording"]["dir"].startswith(str(tmp_path))
+    # Starting again keeps the same recording.
+    asyncio.run(svc._cmd_record_start({}))  # noqa: SLF001
+    assert sensors.recorder is recorder
+    recorder.odom(1.0, conv.OdomReading(vx=0.1, vy=0.0, vtheta=0.0))
+
+    stopped = asyncio.run(svc._cmd_record_stop({}))  # noqa: SLF001
+    assert sensors.recorder is None
+    assert stopped["recording"]["active"] is False
+    assert stopped["recording"]["dir"] == str(recorder.dir)
+    assert stopped["recording"]["recorded"] == {"odom": 1}
+    assert (recorder.dir / "odom.jsonl").is_file()
+    # get_status keeps showing the last recording.
+    assert svc._recording_status()["dir"] == str(recorder.dir)  # noqa: SLF001
+    # Stopping when nothing records is fine.
+    assert asyncio.run(svc._cmd_record_stop({}))["recording"]["active"] is False  # noqa: SLF001
+
+
+def test_a_config_change_keeps_what_record_start_or_stop_chose_until_record_changes(
+    tmp_path,
+):
+    svc = _service(tmp_path)
+    off = SlamConfig.from_dict({"base": "b", "lidar": "l"})
+    on = SlamConfig.from_dict({"base": "b", "lidar": "l", "record": True})
+    want = svc._want_recording  # noqa: SLF001
+    # The config decides at first.
+    assert want(off) is False
+    # record_start holds across a config change that leaves ``record`` alone...
+    svc._record_choice = True  # noqa: SLF001
+    assert want(off) is True
+    # ...until ``record`` changes: then the config decides again.
+    assert want(on) is True and svc._record_choice is None  # noqa: SLF001
+    svc._record_choice = False  # noqa: SLF001  (record_stop)
+    assert want(on) is False
+    assert want(off) is False and svc._record_choice is None  # noqa: SLF001
+    assert want(on) is True
+    # A module restart is a new service: the config alone decides.
+    assert _service(tmp_path)._want_recording(on) is True  # noqa: SLF001
+    assert _service(tmp_path)._want_recording(off) is False  # noqa: SLF001
