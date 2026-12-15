@@ -5177,6 +5177,8 @@ class BuiltinSlamEngine:
         reach = math.radians(
             float(getattr(self._cfg, "heading_recover_max_deg", 180.0))
         )
+        if reach <= 0.0:
+            return None, float("-inf")
         if len(votes) < 2:
             return scan_match.search_heading(
                 occ_map,
@@ -5251,11 +5253,14 @@ class BuiltinSlamEngine:
             math.hypot(found.x - scan_pose.x, found.y - scan_pose.y) > 1e-6
             or abs(conv.normalize_angle(found.theta - scan_pose.theta)) > 1e-9
         )
-        detail.update(
-            state="fit",
-            score=round(float(score), 3),
-            polish="moved" if moved else "kept",
-        )
+        if moved and not getattr(self._cfg, "paint_polish", True):
+            # A nearby pose fits, so the scan may paint, but where the pose
+            # says: ``paint_polish`` off.
+            moved = False
+            detail.update(polish="off")
+        else:
+            detail.update(polish="moved" if moved else "kept")
+        detail.update(state="fit", score=round(float(score), 3))
         self._paint_fit_detail = detail
         return ("moved", found) if moved else ("as_is", None)
 

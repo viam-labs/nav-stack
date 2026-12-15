@@ -88,10 +88,10 @@ def _lean_sensor_mount(value) -> Optional[Tuple[float, float, float]]:
 
 
 def _heading_recover_max_deg(value) -> float:
-    """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
+    """``heading_recover_max_deg`` in [0, 180]; 180 searches the whole circle, 0 is off."""
     deg = float(value)
-    if not 0.0 < deg <= 180.0:
-        raise ValueError("heading_recover_max_deg must be above 0 and at most 180")
+    if not 0.0 <= deg <= 180.0:
+        raise ValueError("heading_recover_max_deg must be from 0 to 180")
     return deg
 
 
@@ -987,8 +987,15 @@ class SlamConfig:
     # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
     # of degrees off after a spin. Lower it for a narrow lidar on a robot with
     # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
-    # away and mapping never recovered.
+    # away and mapping never recovered. 0 turns heading recovery off.
     heading_recover_max_deg: float = 180.0
+    # With lidars at more than one height (or one 3D lidar cut into bands),
+    # nudge each painted scan a few centimeters to where its best height's
+    # walls sit on the map. Off: paint where the pose says (a scan whose walls
+    # miss the map is still refused). Turn it off when lidar odometry tracks
+    # well and the map is thin: on an AgiBot X2 recording (100-degree view)
+    # the nudges fit sparse walls to the wrong place and smeared the map.
+    paint_polish: bool = True
     # Ask polled lidars for when each cloud was measured (GetPointCloud
     # ``extra.stamp``) and time scans by it instead of by the read. Drivers
     # that do not stamp are unaffected.
@@ -1657,6 +1664,7 @@ class SlamConfig:
             "heading_recover_max_deg": _heading_recover_max_deg(
                 d.get("heading_recover_max_deg", 180.0)
             ),
+            "paint_polish": bool(d.get("paint_polish", True)),
             "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,

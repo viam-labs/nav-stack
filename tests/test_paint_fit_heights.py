@@ -8,6 +8,7 @@ height confirmed.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from types import SimpleNamespace
 
@@ -424,6 +425,42 @@ def test_a_heading_lost_in_a_spin_is_found_by_the_height_that_fits(tmp_path):
     )  # noqa: SLF001
     assert found is not None and agreement >= _HEIGHT_VOTE_MIN_SCORE
     assert abs(conv.normalize_angle(found.theta)) < math.radians(5.0)
+    # heading_recover_max_deg 0: no heading search at all.
+    engine._cfg = dataclasses.replace(engine._cfg, heading_recover_max_deg=0.0)  # noqa: SLF001
+    assert engine._search_heading_for_scan(  # noqa: SLF001
+        _scan(np.minimum(low, walls)), spun
+    ) == (None, float("-inf"))
+
+
+def test_paint_polish_off_paints_where_the_pose_says(tmp_path):
+    truth = conv.Pose2D(0.0, 0.0, 0.0)
+    walls = _room_ranges(truth)
+    low = _cluttered(walls, share=0.5)
+    engine = _two_height_engine(tmp_path, low, walls)
+    engine._cfg = dataclasses.replace(engine._cfg, paint_polish=False)  # noqa: SLF001
+    merged = _scan(np.minimum(low, walls))
+
+    # 20 cm off: still refused.
+    far = conv.Pose2D(0.0, 0.20, 0.0)
+    assert engine._paint_pose_by_heights(far)[0] == "refuse"  # noqa: SLF001
+
+    # 10 cm off: a polish would move it (see above); off, it paints in place.
+    off = conv.Pose2D(0.0, 0.10, 0.0)
+    engine.set_pose(off)
+    assert engine._paint_pose_by_heights(off) == ("as_is", None)  # noqa: SLF001
+    assert engine.diagnostics()["paint"]["fit"]["polish"] == "off"
+    updates = engine._updates  # noqa: SLF001
+    engine._maybe_insert_scan(merged, now=10.0)  # noqa: SLF001
+    assert engine._updates == updates + 1  # noqa: SLF001
+    assert engine.diagnostics()["pose_polishes"] == 0
+    pose = engine.get_pose()
+    assert (pose.x, pose.y, pose.theta) == (off.x, off.y, off.theta)
+
+
+def test_paint_polish_setting():
+    raw = {"base": "b", "lidar": "f"}
+    assert SlamConfig.from_dict(raw).paint_polish is True
+    assert SlamConfig.from_dict({**raw, "paint_polish": False}).paint_polish is False
 
 
 def test_heights_are_searched_only_when_one_could_do_better(tmp_path, monkeypatch):
@@ -518,7 +555,7 @@ def test_heading_search_can_be_kept_near_the_odometry_heading():
 
 
 @pytest.mark.parametrize(
-    "value, ok", [(None, 180.0), (30, 30.0), (0, None), (200, None)]
+    "value, ok", [(None, 180.0), (30, 30.0), (0, 0.0), (-1, None), (200, None)]
 )
 def test_heading_recover_max_deg_setting(value, ok):
     raw = {"base": "b", "lidar": "f"}
