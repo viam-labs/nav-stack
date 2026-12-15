@@ -497,3 +497,19 @@ def test_an_upside_down_sensor_still_reports_no_tilt():
     roll, pitch, yaw = conv.euler_from_orientation_vector(0.05, 0.0, -0.998, 30.0)
     assert (roll, pitch) == (0.0, 0.0)
     assert math.degrees(yaw) == pytest.approx(-30.0)
+
+
+def test_slam_takes_the_movement_sensors_own_pose_when_asked():
+    # movement_sensor_pose: for a sensor that is odometry already (lidar-inertial
+    # odometry), SLAM reads its pose instead of adding up its velocities.
+    from src.config import SlamConfig
+    from src.models.slam import SlamService
+
+    base = {"base": "b", "lidar": "l", "movement_sensor": "lio"}
+    assert SlamConfig.from_dict(base).movement_sensor_pose is False
+    for want in (False, True):
+        svc = SlamService.__new__(SlamService)
+        svc._movement_sensor = object()  # noqa: SLF001
+        svc._cfg = SlamConfig.from_dict({**base, "movement_sensor_pose": want})  # noqa: SLF001
+        reader = svc._make_typed_odom_reader()  # noqa: SLF001
+        assert reader._cfg.trust_pose is want  # noqa: SLF001

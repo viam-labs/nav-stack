@@ -1583,6 +1583,7 @@ class SlamService(SLAM):
                 velocity_convention=self._cfg.base_velocity_convention,
                 sensor_velocity_convention=self._cfg.movement_sensor_velocity_convention,
                 still_gyro=bool(getattr(self._cfg, "gyro_still_bias", True)),
+                trust_pose=bool(getattr(self._cfg, "movement_sensor_pose", False)),
             ),
             logger=LOGGER,
         )

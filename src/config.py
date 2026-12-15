@@ -1178,6 +1178,11 @@ class SlamConfig:
     # base's (an AgiBot X2's leg odometry reports +x forward; its base drives on
     # linear.y). Empty: the same as ``base_velocity_convention``.
     movement_sensor_velocity_convention: str = ""
+    # Take the movement sensor's own pose (GetPosition, its latitude/longitude
+    # carrying map y/x, and GetOrientation's heading) instead of adding up its
+    # velocities: for a sensor that is odometry already, such as lidar-inertial
+    # odometry (viam:agibot:x2-lio). Off: velocities, as for wheels and legs.
+    movement_sensor_pose: bool = False
     map: MapSettings = field(default_factory=MapSettings)
     slam_params: Mapping = field(default_factory=dict)
     # Automatically run global_localize shortly after starting in localizing mode.
@@ -1715,6 +1720,7 @@ class SlamConfig:
             "map_health_auto_clear": map_health_auto_clear,
             "base_velocity_convention": convention,
             "movement_sensor_velocity_convention": sensor_convention,
+            "movement_sensor_pose": bool(d.get("movement_sensor_pose", False)),
             "map": MapSettings.from_dict(stb_raw),
             "slam_params": slam_params_raw,
             # Sim seeds SLAM pose from sim.seed_*; startup global_localize is
