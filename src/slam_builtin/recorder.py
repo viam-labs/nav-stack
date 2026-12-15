@@ -60,19 +60,40 @@ def _num(value) -> Optional[float]:
     return out if math.isfinite(out) else None
 
 
-def _plain(obj):
-    """``obj`` as JSON values: dataclasses as dicts, the rest as text."""
+def _plain(obj, depth: int = 0):
+    """``obj`` as JSON values: dataclasses as dicts, the rest as text.
+
+    Field by field, never copying: a live SLAM config can hold objects that
+    cannot be copied (on an AgiBot X2, an asyncio task), and
+    ``dataclasses.asdict`` deep-copies every value.
+    """
+    if depth > 8:
+        return str(obj)
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {k: _plain(v) for k, v in dataclasses.asdict(obj).items()}
+        return {
+            f.name: _plain(getattr(obj, f.name, None), depth + 1)
+            for f in dataclasses.fields(obj)
+        }
     if isinstance(obj, dict):
-        return {str(k): _plain(v) for k, v in obj.items()}
+        return {str(k): _plain(v, depth + 1) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
-        return [_plain(v) for v in obj]
+        return [_plain(v, depth + 1) for v in obj]
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
-    return str(obj)
+    try:
+        return str(obj)
+    except Exception:  # noqa: BLE001
+        return type(obj).__name__
+
+
+def _plain_or_note(obj):
+    """``_plain(obj)``, or a note saying why not: the settings never stop a recording."""
+    try:
+        return _plain(obj)
+    except Exception as exc:  # noqa: BLE001
+        return {"unrecorded": f"{type(exc).__name__}: {exc}"}
 
 
 def _safe_name(name: str) -> str:
@@ -114,7 +135,7 @@ class SlamRecorder:
             "version": VERSION,
             "started_wall": started_wall,
             "started_mono": self.started_mono,
-            "config": _plain(config) if config is not None else None,
+            "config": _plain_or_note(config) if config is not None else None,
             "lidars": {},
         }
         self._write_meta()
@@ -271,7 +292,7 @@ class SlamRecorder:
             name, raw, times, lidar = item
             safe = _safe_name(name)
             if lidar is not None:
-                plain = _plain(lidar)
+                plain = _plain_or_note(lidar)
                 if self._lidar_seen.get(name) != plain:
                     self._lidar_seen[name] = plain
                     self._meta["lidars"][name] = {"file": safe, "settings": plain}

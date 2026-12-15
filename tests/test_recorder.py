@@ -507,3 +507,20 @@ def test_a_config_change_keeps_what_record_start_or_stop_chose_until_record_chan
     # A module restart is a new service: the config alone decides.
     assert _service(tmp_path)._want_recording(on) is True  # noqa: SLF001
     assert _service(tmp_path)._want_recording(off) is False  # noqa: SLF001
+
+
+def test_settings_holding_objects_that_cannot_be_copied_still_record(tmp_path):
+    # On an AgiBot X2 the live SLAM config held an asyncio task, and copying
+    # the settings for meta.json ("cannot pickle '_asyncio.Task'") stopped
+    # record_start.
+    cfg = SlamConfig.from_dict({"base": "b", "lidars": [{"name": "l"}]})
+    cfg.slam_params = {"task": threading.Lock(), "n": 3}
+    cfg.lidars[0].self_filter = threading.Lock()
+    r = SlamRecorder(str(tmp_path), config=cfg)
+    r.cloud("l", _pcd(np.ones((3, 3))), sent=1.0, got=1.1, lidar=cfg.lidars[0])
+    r.close()
+    meta = json.loads((r.dir / "meta.json").read_text())
+    assert meta["config"]["slam_params"]["n"] == 3
+    assert "lock" in meta["config"]["slam_params"]["task"]
+    assert meta["lidars"]["l"]["settings"]["name"] == "l"
+    assert r.status()["recorded"] == {"cloud": 1}
