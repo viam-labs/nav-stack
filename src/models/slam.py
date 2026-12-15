@@ -265,13 +265,7 @@ class SlamService(SLAM):
             self._localizer = LocalizeWorker(
                 enabled=bool(cfg.localize_subprocess), logger=LOGGER
             )
-        self._pose_jump_gate = PoseJumpGate(
-            confirm_count=cfg.localize_jump_confirm_count,
-            agree_m=cfg.localize_jump_agree_m,
-            agree_deg=cfg.localize_jump_agree_deg,
-            large_m=cfg.localize_jump_large_m,
-            large_deg=cfg.localize_jump_large_deg,
-        )
+        self._pose_jump_gate = PoseJumpGate.for_config(cfg)
 
         self._base = cast(Base, dependencies[Base.get_resource_name(cfg.base)])
         if cfg.uses_sim():
@@ -896,11 +890,18 @@ class SlamService(SLAM):
         candidate: conv.Pose2D,
         *,
         force: bool = False,
+        views: Optional[bool] = None,
     ) -> JumpDecision:
-        """Shared gate for automatic large map jumps (manual / force bypasses)."""
+        """Shared gate for automatic large map jumps (manual / force bypasses).
+
+        ``views=False``: confirmations need not come from different places
+        (startup localization, where the robot's pose is only a guess).
+        """
         if current is None:
             current = conv.Pose2D(0.0, 0.0, 0.0)
-        return self._pose_jump_gate.evaluate(current, candidate, force=force)
+        return self._pose_jump_gate.evaluate(
+            current, candidate, force=force, views=views
+        )
 
     def _should_refuse_mid_nav_jump(
         self,
@@ -1422,7 +1423,11 @@ class SlamService(SLAM):
                 )
                 return False
             candidate = self._pose_from_mapping(pose_map)
-            decision = self._confirm_pose_jump(current, candidate, force=False)
+            # At startup the restored pose is a guess and the robot stands
+            # still: confirming from the same place is all there is.
+            decision = self._confirm_pose_jump(
+                current, candidate, force=False, views=False
+            )
             if not decision.should_apply:
                 LOGGER.info(
                     "startup parked refine: %.2f m / %.1f deg awaiting confirm %d/%d",

@@ -235,6 +235,8 @@ class BuiltinSlamEngine:
         self._fk_P: Optional[np.ndarray] = None
         self._fk_scale = 1.0
         self._fk_scale_under = 1.0
+        if bool(getattr(cfg, "movement_sensor_pose", False)):
+            self._fk_trust_motion_source()
         self._fine_info: Optional[np.ndarray] = None
         # Each fit attempt since the pose was last placed: when, and whether
         # the fit from the prediction held (``tracker_fit_health``).
@@ -350,6 +352,9 @@ class BuiltinSlamEngine:
         # applied): the odometry driven since carries the match forward.
         self._pending_from: Optional[conv.Pose2D] = None
         self._pending_count = 0
+        # A movement sensor whose pose SLAM takes as is (lidar-inertial
+        # odometry): its heading does not snap like a magnetometer's.
+        self._trust_motion_pose = bool(getattr(cfg, "movement_sensor_pose", False))
         # Cached int16 occupancy grid for scan matching (invalidated on map edits).
         self._occ_cache: Optional[OccupancyMap] = None
         # The last match grid built, and the world boxes painted since; None
@@ -4710,6 +4715,29 @@ class BuiltinSlamEngine:
     _FK_SCALE_MIN = 0.8
     _FK_SCALE_MAX = 1.25
 
+    def _fk_trust_motion_source(self) -> None:
+        """Odometry noise for a movement sensor whose pose SLAM takes as is.
+
+        The figures above are wheels': they skid, most of all turning in
+        place. A lidar-inertial odometry does not: on a recorded X2 walk
+        (46 m, many turns in place) it ended 0.18 m and 4 degrees from where
+        it started. With the wheel figures, every turn in place left the
+        pose half a meter unsure and the next scan fits were taken nearly
+        whole, though the X2's 100-degree lidar's single scans often fit
+        two places: replaying an X2 walk localizing at the robot's 10 Hz,
+        the pose wandered up to 0.5 m and 6 degrees from the odometry. With
+        these (and the heading steps below kept), 0.17 m and 1.2 degrees:
+        fits correct the odometry's own slow drift over seconds.
+        """
+        self._FK_ALONG_PER_M = 0.005
+        self._FK_SIDE_PER_M = 0.005
+        self._FK_YAW_PER_RAD = 0.005
+        self._FK_YAW_PER_M = math.radians(0.05)
+        self._FK_PIVOT_M_PER_RAD = 0.0
+        self._FK_MIN_M = 0.003
+        self._FK_MIN_RAD = math.radians(0.05)
+        self._FK_SCALE_PRIOR = 0.01
+
     def _fine_kalman_on(self) -> bool:
         return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
 
@@ -6238,6 +6266,9 @@ class BuiltinSlamEngine:
     # snap, not the body turning: 35° in 0.1 s is 350°/s.
     _MAX_BODY_YAW_RATE = math.radians(120.0)
     _YAW_STEP_WINDOW_S = 0.5
+    # With ``movement_sensor_pose``: the largest heading step one sample may
+    # carry (a step past it is the odometry restarting, not the body).
+    _TRUSTED_POSE_MAX_YAW_STEP = math.radians(45.0)
 
     # The update loop itself can fall behind while the reader keeps up, and
     # the step it then sees is real. On one robot the loop stalled 2.8 s in
@@ -6328,6 +6359,13 @@ class BuiltinSlamEngine:
             max_yaw = self._plausible_yaw_step(
                 gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_turn
             )
+            if self._trust_motion_pose:
+                # A lidar-inertial odometry's heading does not snap. A walking
+                # X2's torso sways 8-10 degrees in 50 ms (150-200 deg/s) and the
+                # odometry follows it; refused as a snap, each such step left
+                # the pose that much turned from the odometry for good (8.5
+                # degrees and 1 m in a replayed walk). Only a reset is refused.
+                max_yaw = max(max_yaw, self._TRUSTED_POSE_MAX_YAW_STEP)
             # Prefer dedicated heading_sensor deltas for yaw so velocity-only
             # wheel odom does not dead-reckon heading from gyro vtheta alone.
             # A step the body cannot have turned is a magnetometer snap; the

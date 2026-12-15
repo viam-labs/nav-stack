@@ -147,3 +147,97 @@ def test_stuck_refine_refuses_when_pose_already_fits_or_does_not_improve():
         )
         == "does_not_beat_prior"
     )
+
+
+def _views_gate() -> PoseJumpGate:
+    return PoseJumpGate(confirm_count=2, large_m=0.5, large_deg=10.0, views=True)
+
+
+def _corrected(correction: conv.Pose2D, pose: conv.Pose2D) -> conv.Pose2D:
+    return conv.compose_poses(correction, pose)
+
+
+def test_with_views_a_jump_seen_from_one_spot_never_applies():
+    gate = _views_gate()
+    here = conv.Pose2D(1.0, 2.0, 0.3)
+    twin = conv.Pose2D(-1.6, -1.9, 4.6)  # the X2's look-alike, 3.6 m away
+    for _ in range(6):
+        decision = gate.evaluate(here, twin)
+        assert not decision.should_apply
+        assert decision.status == "awaiting_view"
+    assert gate.snapshot()["confirm_views"] == 1
+
+
+def test_with_views_the_same_correction_from_another_spot_applies():
+    gate = _views_gate()
+    correction = conv.Pose2D(0.6, -0.2, math.radians(8.0))
+    here = conv.Pose2D(0.0, 0.0, 0.0)
+    assert not gate.evaluate(here, _corrected(correction, here)).should_apply
+    # A step along: still the same view.
+    near = conv.Pose2D(0.2, 0.0, math.radians(5.0))
+    assert not gate.evaluate(near, _corrected(correction, near)).should_apply
+    # A meter on, the same correction still fits: confirmed.
+    there = conv.Pose2D(1.0, 0.3, math.radians(10.0))
+    decision = gate.evaluate(there, _corrected(correction, there))
+    assert decision.should_apply and decision.status == "apply_confirmed"
+
+
+def test_with_views_a_turn_in_place_is_another_view():
+    gate = _views_gate()
+    correction = conv.Pose2D(0.0, 0.0, math.radians(12.0))
+    here = conv.Pose2D(0.0, 0.0, 0.0)
+    gate.evaluate(here, _corrected(correction, here))
+    turned = conv.Pose2D(0.0, 0.0, math.radians(30.0))
+    assert gate.evaluate(turned, _corrected(correction, turned)).should_apply
+
+
+def test_with_views_a_look_alike_that_does_not_follow_the_robot_resets():
+    gate = _views_gate()
+    twin = conv.Pose2D(-1.6, -1.9, 4.6)
+    here = conv.Pose2D(1.0, 2.0, 0.3)
+    gate.evaluate(here, twin)
+    # The robot walked a meter; the matcher found the same map pose again,
+    # which is not where the old correction carries the robot now.
+    walked = conv.Pose2D(1.0 + math.cos(0.3), 2.0 + math.sin(0.3), 0.3)
+    decision = gate.evaluate(walked, twin)
+    assert not decision.should_apply
+    assert decision.confirm_count == 1
+
+
+def test_with_views_off_for_one_check_same_spot_confirms():
+    gate = _views_gate()
+    here = conv.Pose2D(0.0, 0.0, 0.0)
+    jump = conv.Pose2D(2.0, 0.0, 0.0)
+    assert not gate.evaluate(here, jump, views=False).should_apply
+    decision = gate.evaluate(here, jump, views=False)
+    assert decision.should_apply and decision.status == "apply_confirmed"
+
+
+def test_with_views_a_half_meter_correction_needs_confirming():
+    gate = _views_gate()
+    here = conv.Pose2D(0.0, 0.0, 0.0)
+    decision = gate.evaluate(here, conv.Pose2D(0.5, 0.0, math.radians(10.0)))
+    assert not decision.should_apply
+    # Without views (wheels) the same is small and applies at once.
+    assert (
+        PoseJumpGate()
+        .evaluate(here, conv.Pose2D(0.5, 0.0, math.radians(10.0)))
+        .should_apply
+    )
+
+
+def test_awaiting_view_does_not_hold_the_drive():
+    assert not should_hold_drive_for_pose_jump({"status": "awaiting_view"})
+
+
+def test_gate_for_config_uses_views_only_with_movement_sensor_pose():
+    from src.config import SlamConfig
+
+    base = {"base": "b", "lidar": "front"}
+    wheels = PoseJumpGate.for_config(SlamConfig.from_dict(base))
+    assert not wheels.views and wheels.large_m == 0.75 and wheels.large_deg == 25.0
+    lio = PoseJumpGate.for_config(
+        SlamConfig.from_dict({**base, "movement_sensor_pose": True})
+    )
+    assert lio.views and lio.large_m == 0.5 and lio.large_deg == 10.0
+    assert lio.view_m == 0.5 and lio.view_deg == 20.0

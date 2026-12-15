@@ -1284,6 +1284,12 @@ class SlamConfig:
     localize_jump_agree_deg: float = 15.0
     localize_jump_large_m: float = 0.75
     localize_jump_large_deg: float = 25.0
+    # With ``movement_sensor_pose``: a jump from the periodic relocalize or
+    # the mapping revisit check counts its confirmations only from places at
+    # least this far apart or turned this much from each other (and a jump
+    # needs confirming from 0.5 m / 10 degrees, below the large_* above).
+    localize_jump_view_m: float = 0.5
+    localize_jump_view_deg: float = 20.0
     # While a goal is active, never apply (even with ``apply: true``) a jump
     # past this size. Matches ``nav_loc_refine_apply_max_*`` — hallway-scale
     # snaps stay ``refused_large`` so nav can stop / refine / abort instead.
