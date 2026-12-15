@@ -95,6 +95,22 @@ def _heading_recover_max_deg(value) -> float:
     return deg
 
 
+def _record_dir(value) -> Optional[str]:
+    """``record_dir``: a folder path, or None (empty means none)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("record_dir must be a folder path")
+    return value.strip() or None
+
+
+def _record_gb(name: str, value, *, above_zero: bool = False) -> float:
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0 or (above_zero and out == 0.0):
+        raise ValueError(f"{name} must be {'above' if above_zero else 'at least'} 0")
+    return out
+
+
 def default_lidar_shm_name(component_name: str) -> str:
     """Match ``viam-labs:nav-stack:rplidar`` default writer name."""
     import re
@@ -1000,6 +1016,14 @@ class SlamConfig:
     # ``extra.stamp``) and time scans by it instead of by the read. Drivers
     # that do not stamp are unaffected.
     lidar_capture_stamps: bool = True
+    # Record what SLAM reads (each lidar's clouds as sent, odometry, the lean
+    # sensor, SLAM's pose) to a new folder under this one each time SLAM
+    # starts, to replay the drive later (``slam_builtin/recorder.py``,
+    # ``tools/navstack_recording.py``). Stops by itself at ``record_max_gb``
+    # or when the disk has under ``record_min_free_gb`` free.
+    record_dir: Optional[str] = None
+    record_max_gb: float = 20.0
+    record_min_free_gb: float = 5.0
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1666,6 +1690,13 @@ class SlamConfig:
             ),
             "paint_polish": bool(d.get("paint_polish", True)),
             "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
+            "record_dir": _record_dir(d.get("record_dir")),
+            "record_max_gb": _record_gb(
+                "record_max_gb", d.get("record_max_gb", 20.0), above_zero=True
+            ),
+            "record_min_free_gb": _record_gb(
+                "record_min_free_gb", d.get("record_min_free_gb", 5.0)
+            ),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,

@@ -339,6 +339,7 @@ class SlamService(SLAM):
                 scan_max_age_s=float(cfg.scan_max_age_s or 2.0),
                 odom_reader=odom_reader,
                 lean_sensor=self._lean_sensor,
+                recorder=self._make_recorder(cfg),
             )
             self._builtin_sensors = sensors
             if self._lidars_need_framesystem(attrs) and get_parent_robot() is not None:
@@ -1481,6 +1482,25 @@ class SlamService(SLAM):
             post_apply_refine_options=post_apply_refine_options,
         )
 
+    @staticmethod
+    def _make_recorder(cfg):
+        """A ``SlamRecorder`` under ``record_dir``, or None (unset, or the folder cannot be made)."""
+        if not cfg.record_dir:
+            return None
+        from ..slam_builtin.recorder import SlamRecorder
+
+        try:
+            return SlamRecorder(
+                cfg.record_dir,
+                config=cfg,
+                max_gb=cfg.record_max_gb,
+                min_free_gb=cfg.record_min_free_gb,
+                log=LOGGER.info,
+            )
+        except Exception as exc:  # noqa: BLE001 - SLAM runs without it
+            LOGGER.warning(f"not recording: could not start in {cfg.record_dir}: {exc}")
+            return None
+
     def _make_typed_odom_reader(self):
         """Portable GetLinearVelocity / GetAngularVelocity reader for wheel odom."""
         if self._movement_sensor is None:
@@ -1962,6 +1982,9 @@ class SlamService(SLAM):
                     status["lean"] = lean_debug()
                 except Exception:  # noqa: BLE001
                     pass
+            recorder = getattr(self._builtin_sensors, "recorder", None)
+            if recorder is not None:
+                status["recording"] = recorder.status()
             stamps = {}
             stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
             if callable(stamp_debug):

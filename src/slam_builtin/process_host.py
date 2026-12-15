@@ -325,6 +325,9 @@ class RemoteEngine:
             kind = msg[0]
             if kind == "anchor":
                 self._track.set_anchor(msg[1])
+                recorder = getattr(self._sensors, "recorder", None)
+                if recorder is not None:
+                    recorder.pose(time.monotonic(), msg[1])
             elif kind == "ret":
                 _, cid, ok, value = msg
                 fut = self._pending.pop(cid, None)
@@ -450,10 +453,14 @@ class RemoteEngine:
         frames_fn = getattr(sensors, "mapping_frames", None)
         frames = frames_fn() if callable(frames_fn) else []
         memo: dict = {}
+        captured = _call_float(sensors, "scan_captured_at", now)
+        recorder = getattr(sensors, "recorder", None)
+        if recorder is not None:
+            recorder.used(now, captured)
         msg.update(
             scan=_lean_scan(scan, memo),
             scan_first_seen_at=now - (age if math.isfinite(age) else 0.0),
-            scan_captured_at=_call_float(sensors, "scan_captured_at", now),
+            scan_captured_at=captured,
             frames=[
                 (getattr(lidar, "name", lidar), _lean_scan(s, memo))
                 for lidar, s in frames
