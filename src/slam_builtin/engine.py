@@ -4234,7 +4234,10 @@ class BuiltinSlamEngine:
         """
         now = time.monotonic()
         with self._lock:
-            if self._mode != MODE_MAPPING:
+            if self._mode != MODE_MAPPING or self._mapping_on_trusted_pose():
+                # With a trusted movement sensor a run of misses is the map
+                # or the room, not the pose: on the X2 the search moved a
+                # right pose 0.96 m onto a wrong patch of map.
                 return None
             since = self._paint_miss_since
             if since is None or now - since < self._RECOVER_AFTER_S:
@@ -4737,6 +4740,22 @@ class BuiltinSlamEngine:
         self._FK_MIN_M = 0.003
         self._FK_MIN_RAD = math.radians(0.05)
         self._FK_SCALE_PRIOR = 0.01
+
+    def _mapping_on_trusted_pose(self) -> bool:
+        """Mapping where the movement sensor's pose is the map's.
+
+        The map is drawn from the poses, so matching a scan against it only
+        compares the poses with themselves, and every pull it makes is error
+        the next scans are drawn with. A lidar-inertial odometry drifts less
+        than that. On two recorded X2 walks, scans painted at the replayed
+        mapping poses landed on their own map 67-75% of the time; holding the
+        pose on the odometry (no scan pulls, no position search) gave 82-85%,
+        where the odometry alone scores 89%. The robot's own run scored 48%,
+        its pose stepping 0.5-1.3 m off the odometry four times. Loop
+        closures still bend the trajectory, and the revisit check still moves
+        a pose it confirms from two views.
+        """
+        return self._trust_motion_pose and self._mode == MODE_MAPPING
 
     def _fine_kalman_on(self) -> bool:
         return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
@@ -5327,6 +5346,8 @@ class BuiltinSlamEngine:
         XY is left alone — translation slip needs revisit / loop closure.
         Returns True when a heading was applied and the caller should paint.
         """
+        if self._mapping_on_trusted_pose():
+            return False
         if now - self._last_heading_recover_at < self._HEADING_RECOVER_MIN_S:
             return False
         self._last_heading_recover_at = now
@@ -5374,7 +5395,11 @@ class BuiltinSlamEngine:
         end = pose
         fit = self._scan_map_fit(scan, pose)
         if fit == "miss":
-            found, found_score = self._search_heading_for_scan(scan, pose)
+            found, found_score = (
+                (None, float("-inf"))
+                if self._mapping_on_trusted_pose()
+                else self._search_heading_for_scan(scan, pose)
+            )
             if found is None:
                 self._insert_skips_unmatched += len(held)
                 self._note_paint("held_unmatched", now, fit="miss")
@@ -5686,7 +5711,11 @@ class BuiltinSlamEngine:
             self._insert_skips_unmatched += 1
             self._note_paint("held_unmatched", now, fit="miss")
             return
-        if kind == "moved" and polished is not None:
+        if (
+            kind == "moved"
+            and polished is not None
+            and not self._mapping_on_trusted_pose()
+        ):
             live = polished
             if capture_motion is not None:
                 live = conv.compose_poses(polished, capture_motion)
@@ -5992,6 +6021,8 @@ class BuiltinSlamEngine:
         even when the position along a corridor cannot be trusted.
         """
         del odom  # prediction is delta-based; no map->odom re-anchor needed
+        if self._mapping_on_trusted_pose():
+            return self._hold(predicted)
         driving = self._navigation_active()
         if self._apply_full_match(predicted, matched, driving):
             self._note_yaw_correction(predicted)

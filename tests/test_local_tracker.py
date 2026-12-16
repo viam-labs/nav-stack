@@ -11,7 +11,7 @@ import pytest
 from src.config import SlamConfig
 from src.geom import conversions as conv
 from src.nav.stores.maps import MapStore
-from src.slam_builtin.engine import MODE_LOCALIZING, BuiltinSlamEngine
+from src.slam_builtin.engine import MODE_LOCALIZING, MODE_MAPPING, BuiltinSlamEngine
 
 from .test_fine_fit import FURNITURE, ROOM, _occupancy, _scan
 
@@ -312,3 +312,32 @@ def test_a_trusted_movement_sensor_pose_keeps_a_fast_sway_step(tmp_path):
     assert abs(_predict_sway(wheels)) < 0.1
     # Lidar-inertial odometry: the body did turn.
     assert abs(_predict_sway(lio) - 30.0) < 0.1
+
+
+def _mapping_pull(engine) -> float:
+    """How far one well-scored scan match 5 cm and 2 degrees off moves a
+    mapping pose."""
+    engine._mode = MODE_MAPPING  # noqa: SLF001
+    predicted = conv.Pose2D(1.0, 2.0, 0.3)
+    matched = conv.Pose2D(1.05, 2.0, 0.3 + math.radians(2.0))
+    engine._pose = predicted  # noqa: SLF001
+    engine._last_prior_score = 0.9  # noqa: SLF001
+    engine._apply_match(predicted, matched, None)  # noqa: SLF001
+    return _off(engine.get_pose(), predicted)
+
+
+def test_mapping_on_a_trusted_movement_sensor_pose_is_not_pulled_by_matches(tmp_path):
+    """The map is drawn from the poses; a match against it compares them with
+    themselves. On two X2 walks the pulls walked the pose 1.8-2.8 m in all,
+    and the scans painted there fit their own map 67-75% of the time against
+    82-85% on the odometry alone."""
+    wheels = _engine(tmp_path)
+    lio = _engine(tmp_path, movement_sensor_pose=True)
+    # Wheels slip: a mapping pose follows its matches.
+    assert _mapping_pull(wheels) > 0.02
+    # A lidar-inertial odometry is the map's pose.
+    assert _mapping_pull(lio) == 0.0
+    # Localizing on it still takes fits, weighed (see above).
+    assert lio._mapping_on_trusted_pose() is True  # noqa: SLF001
+    lio._mode = MODE_LOCALIZING  # noqa: SLF001
+    assert lio._mapping_on_trusted_pose() is False  # noqa: SLF001
