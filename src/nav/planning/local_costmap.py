@@ -476,3 +476,116 @@ def spin_disc_blocked(
     if extra <= 1e-6:
         return is_hard(int(view.cost_at_world(x_m, y_m)))
     return footprint_collides(view, x_m, y_m, robot_radius_m=extra)
+
+
+def live_obstacle_on_route(
+    view: LocalCostmapView,
+    static_occ: OccupancyGrid,
+    static_costs: np.ndarray,
+    path,
+    pose: conv.Pose2D,
+    *,
+    ahead_m: float,
+    radius_m: float,
+    occupied_threshold: int = 50,
+    sample_step_m: float = 0.1,
+) -> Optional[Tuple[float, float, float]]:
+    """Where the route ahead first passes within ``radius_m`` of a live lidar hit the saved map lacks.
+
+    Returns that point of the route and the route's heading there, or None when there is no such
+    hit. A hit only counts where the saved map would let the robot's center stand, so a mapped
+    wall seen a few cells off its drawn place is not taken for a new obstacle. That also leaves
+    out anything standing closer to a wall than the body's clearance.
+    """
+    from .path_utils import closest_point_on_path
+
+    if path.empty or len(path.points) < 2:
+        return None
+    raw = np.asarray(view.occ.grid)
+    ys, xs = np.nonzero(raw >= int(occupied_threshold))
+    if ys.size == 0:
+        return None
+    res = float(view.occ.resolution)
+    wx = view.origin_x + (xs.astype(np.float64) + 0.5) * res
+    wy = view.origin_y + (ys.astype(np.float64) + 0.5) * res
+    sres = float(static_occ.resolution)
+    cols = np.floor((wx - static_occ.origin_x) / sres).astype(np.int64)
+    rows = np.floor((wy - static_occ.origin_y) / sres).astype(np.int64)
+    h, w = static_costs.shape
+    inside = (rows >= 0) & (rows < h) & (cols >= 0) & (cols < w)
+    if not inside.any():
+        return None
+    wx, wy, rows, cols = wx[inside], wy[inside], rows[inside], cols[inside]
+    novel = static_costs[rows, cols] < HARD_BUFFER
+    if not novel.any():
+        return None
+    hits = np.stack([wx[novel], wy[novel]], axis=1)
+
+    pts = path.points
+    _, _, seg, along = closest_point_on_path(pose, path)
+    seg = min(max(0, int(seg)), len(pts) - 2)
+    cum = sum(
+        math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        for i in range(seg)
+    )
+    left = max(0.0, float(ahead_m))
+    step = max(1e-3, float(sample_step_m))
+    samples = []
+    for i in range(seg, len(pts) - 1):
+        if left <= 0.0:
+            break
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        length = math.hypot(x1 - x0, y1 - y0)
+        if length < 1e-9:
+            continue
+        # the first segment starts where the robot is along it, not at its first point
+        start = min(length, max(0.0, along - cum)) if i == seg else 0.0
+        stop = min(length, start + left)
+        heading = math.atan2(y1 - y0, x1 - x0)
+        for d in np.arange(start, stop + 1e-9, step):
+            t = d / length
+            samples.append((x0 + t * (x1 - x0), y0 + t * (y1 - y0), heading))
+        left -= stop - start
+    if not samples:
+        return None
+    sp = np.asarray(samples, dtype=np.float64)
+    d2 = ((sp[:, None, :2] - hits[None, :, :]) ** 2).sum(axis=2)
+    near = np.nonzero((d2 < float(radius_m) ** 2).any(axis=1))[0]
+    if near.size == 0:
+        return None
+    x, y, heading = sp[int(near[0])]
+    return float(x), float(y), float(heading)
+
+
+def room_beside_route(
+    static_occ: OccupancyGrid,
+    static_costs: np.ndarray,
+    x: float,
+    y: float,
+    heading: float,
+    *,
+    reach_m: float,
+) -> bool:
+    """Whether the saved map lets the robot's center move ``reach_m`` to one side of the route here.
+
+    Where it cannot, on either side, the route is in a doorway or a narrow hall, and no other
+    route passes this spot.
+    """
+    res = float(static_occ.resolution)
+    h, w = static_costs.shape
+    for side in (1.0, -1.0):
+        nx, ny = -math.sin(heading) * side, math.cos(heading) * side
+        clear = True
+        for d in np.arange(res, float(reach_m) + 1e-9, res):
+            col = int(math.floor((x + nx * d - static_occ.origin_x) / res))
+            row = int(math.floor((y + ny * d - static_occ.origin_y) / res))
+            if (
+                not (0 <= row < h and 0 <= col < w)
+                or static_costs[row, col] >= HARD_BUFFER
+            ):
+                clear = False
+                break
+        if clear:
+            return True
+    return False
