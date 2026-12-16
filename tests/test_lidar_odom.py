@@ -288,3 +288,25 @@ def test_wheel_odom_never_uses_lidar_odometry(tmp_path, monkeypatch):
         {"base": "b", "lidar": "front", "maps_dir": str(tmp_path)}
     )
     assert laser.lidar_odometry is False
+
+
+def test_a_tick_with_no_new_sample_is_judged_by_the_last_sample(tmp_path):
+    """The odometry sampler runs at its own rate, so a tick often finds no new
+    reading. On an X2 with lidar-inertial odometry each such tick (33 a minute)
+    handed the pose to the lidar matcher, which overwrote it 9 times in as
+    many minutes while mapping."""
+    cfg = _livox_cfg(tmp_path)
+    engine = BuiltinSlamEngine(cfg, _DrivingSensors(), MapStore(str(tmp_path)))  # type: ignore[arg-type]
+    # No odometry yet: the lidar is all there is.
+    assert engine._lidar_odom_active(None) is True  # noqa: SLF001
+    # Odometry that carries the motion keeps carrying it between samples.
+    posed = conv.OdomReading(0.0, 0.0, 0.0, pose=conv.Pose2D(1.0, 2.0, 0.3))
+    assert engine._lidar_odom_active(posed) is False  # noqa: SLF001
+    assert engine._lidar_odom_active(None) is False  # noqa: SLF001
+    wheel = conv.OdomReading(0.4, 0.0, 0.0)
+    assert engine._lidar_odom_active(wheel) is False  # noqa: SLF001
+    assert engine._lidar_odom_active(None) is False  # noqa: SLF001
+    # An IMU alone (no speed, no pose) still leaves the motion to the lidar.
+    imu_only = conv.OdomReading(0.0, 0.0, 0.1)
+    assert engine._lidar_odom_active(imu_only) is True  # noqa: SLF001
+    assert engine._lidar_odom_active(None) is True  # noqa: SLF001

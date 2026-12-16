@@ -494,6 +494,9 @@ class BuiltinSlamEngine:
         # Lidar odometry (wheel-less carts): body velocity (forward, left) m/s
         # learned from successive scan matches.
         self._lo = LidarOdometry()
+        # Whether the last odometry sample called for lidar odometry (True
+        # until one arrives: a robot with no odometry at all).
+        self._lo_for_last_odom = True
         self._lo_vel = (0.0, 0.0)
         self._lo_last_at: Optional[float] = None
         self._lo_reset_pending = False
@@ -3783,7 +3786,9 @@ class BuiltinSlamEngine:
                 self._note_paint("held_turning", now)
             elif self._spin_hold:
                 self._flush_spin_hold(scan, now, capture_motion)
-            elif not self._scan_fits_map(scan, scan_pose):
+            elif not self._mapping_on_trusted_pose() and not self._scan_fits_map(
+                scan, scan_pose
+            ):
                 # Pose often only slipped in yaw (skid / delayed match). A
                 # full-circle heading search can put the scan back on the
                 # walls so mapping keeps growing instead of freezing.
@@ -3827,16 +3832,26 @@ class BuiltinSlamEngine:
         return bool(getattr(self._cfg, "lidar_odometry", False))
 
     def _lidar_odom_active(self, odom: Optional[conv.OdomReading]) -> bool:
-        """Only for samples without wheel speed or an odom pose (not the Tracer)."""
+        """Only for samples without wheel speed or an odom pose (not the Tracer).
+
+        A tick with no sample is judged by the last sample. The odometry
+        sampler runs at its own rate, so a tick often finds no new reading;
+        taken as a robot without odometry, each such tick handed the pose to
+        the lidar matcher. On an X2 with lidar-inertial odometry that was
+        33 ticks a minute, and 2D matches of its narrow lidar overwrote the
+        odometry's pose 9 times in as many minutes while it mapped.
+        """
         if not self._lidar_odom_enabled():
             return False
         if odom is None:
-            return True
-        return (
+            return self._lo_for_last_odom
+        active = (
             odom.pose is None
             and abs(float(odom.vx)) <= 1e-3
             and abs(float(odom.vy)) <= 1e-3
         )
+        self._lo_for_last_odom = active
+        return active
 
     def _lidar_odom_fresh(self, now: float) -> bool:
         return (
@@ -4754,8 +4769,18 @@ class BuiltinSlamEngine:
         its pose stepping 0.5-1.3 m off the odometry four times. Loop
         closures still bend the trajectory, and the revisit check still moves
         a pose it confirms from two views.
+
+        Scans are painted without first having to fit the map: the check
+        guards the map against a pose that slipped, and this pose does not.
+        Live on an X2 it refused 1,700 scans to 320 painted, and every turn's
+        frames, because its narrow, swaying lidar puts a fifth of a scan in
+        empty space even at the true pose.
         """
         return self._trust_motion_pose and self._mode == MODE_MAPPING
+
+    # With a trusted movement sensor, a turn's held frames are painted at
+    # their odometry poses instead of only once a still scan fits the map.
+    _TRUSTED_PAINTS_TURNS = True
 
     def _fine_kalman_on(self) -> bool:
         return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
@@ -5393,7 +5418,12 @@ class BuiltinSlamEngine:
             )
         )
         end = pose
-        fit = self._scan_map_fit(scan, pose)
+        trusted = self._mapping_on_trusted_pose()
+        if trusted and self._TRUSTED_PAINTS_TURNS:
+            # The turn's frames are drawn where the odometry had them.
+            fit = "fit"
+        else:
+            fit = self._scan_map_fit(scan, pose)
         if fit == "miss":
             found, found_score = (
                 (None, float("-inf"))
@@ -5707,7 +5737,7 @@ class BuiltinSlamEngine:
         # With lidars at more than one height, paint where the deciding
         # height's walls sit on the map, or not at all.
         kind, polished = self._paint_pose_by_heights(pose_snap)
-        if kind == "refuse":
+        if kind == "refuse" and not self._mapping_on_trusted_pose():
             self._insert_skips_unmatched += 1
             self._note_paint("held_unmatched", now, fit="miss")
             return
