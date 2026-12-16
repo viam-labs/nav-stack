@@ -458,6 +458,7 @@ def replay_mapping(
                 next_loop = clock.now + LOOP_WORKER_PERIOD_S
                 engine.refresh_map_health()
                 engine.run_loop_closure()
+                engine.recover_position_if_held()
             if supervisor is not None:
                 while (
                     frame_i < len(seq)
