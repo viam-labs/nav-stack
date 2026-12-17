@@ -784,6 +784,21 @@ class NavSupervisor:
         )
         return DriveCommand(vx, vy, vtheta, cmd.done)
 
+    def _apply_safety_arc(self, cmd: DriveCommand) -> DriveCommand:
+        """Slow the command to what the safety sensor's arc allows.
+
+        The world takes the limit again on what it sends (``safety_arc_deg``);
+        taking it here too lets the status, the speed estimate and the next
+        tick see the command as it is driven.
+        """
+        limit = getattr(self._world, "limit_to_safety_arc", None)
+        if limit is None or cmd.done:
+            return cmd
+        vx, vy, vtheta = limit(cmd.vx, cmd.vy, cmd.vtheta)
+        if (vx, vy, vtheta) == (cmd.vx, cmd.vy, cmd.vtheta):
+            return cmd
+        return DriveCommand(vx, vy, vtheta, cmd.done)
+
     def plan(
         self,
         goal: Pose2D,
