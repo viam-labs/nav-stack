@@ -41,6 +41,7 @@ _PROGRESS_KEYS = (
     "forward_clearance_m",
     "cmd_vx_mps",
     "cmd_vtheta_rad_s",
+    "safety_arc_limited",
     "bearing_error_rad",
     "corridor_yaw_rad",
     "distance_remaining_m",
@@ -59,7 +60,7 @@ def finish_tick_output(
     loc_hold: Optional[Mapping[str, Any]],
     tick_started: float,
 ) -> TickOutputResult:
-    """Speed-zone, TRACE, status, no_scan stop, cmd.done goal check."""
+    """Speed-zone, safety arc, TRACE, status, no_scan stop, cmd.done goal check."""
     from . import supervisor as _sup
 
     if gate.traced:
@@ -90,6 +91,10 @@ def finish_tick_output(
             }
         )
     tick.cmd = nav._apply_speed_zone(tick.pose, tick.cmd)  # noqa: SLF001
+    zoned = tick.cmd
+    tick.cmd = nav._apply_safety_arc(tick.cmd)  # noqa: SLF001
+    if tick.cmd is not zoned:
+        tick.progress = {**tick.progress, "safety_arc_limited": True}
     tick.cmd = nav._lift_sub_deadband(  # noqa: SLF001
         tick.cmd, tick.progress.get("forward_clearance_m")
     )
