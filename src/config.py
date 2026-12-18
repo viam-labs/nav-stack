@@ -786,6 +786,14 @@ class BuiltinNavConfig:
     # SLAM ``localization_state`` ``lost`` mid-goal: stop and keep running the
     # stopped recovery search; fail the goal if still lost after this long.
     nav_loc_lost_fail_s: float = 30.0
+    # Stand still this long before an in-place turn that follows driving.
+    # Off by default. A walking base (AgiBot X2) can stall when told to turn
+    # in place straight out of walking, and turns reliably from standing.
+    pivot_settle_s: float = 0.0
+    # An in-place turn that does not turn the base is stopped this long and
+    # started again, up to ``turn_restarts`` times, before the goal fails.
+    turn_restart_pause_s: float = 2.0
+    turn_restarts: int = 3
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "BuiltinNavConfig":

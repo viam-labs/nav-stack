@@ -565,6 +565,18 @@ class NavSupervisor:
         return self._cfg.builtin.nav_loc_lost_fail_s
 
     @property
+    def _pivot_settle_s(self) -> float:
+        return self._cfg.builtin.pivot_settle_s
+
+    @property
+    def _turn_restart_pause_s(self) -> float:
+        return self._cfg.builtin.turn_restart_pause_s
+
+    @property
+    def _turn_restarts(self) -> int:
+        return self._cfg.builtin.turn_restarts
+
+    @property
     def cancel_event(self) -> threading.Event:
         return self._cancel
 
