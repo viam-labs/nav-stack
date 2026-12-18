@@ -355,6 +355,14 @@ class BuiltinSlamEngine:
         # A movement sensor whose pose SLAM takes as is (lidar-inertial
         # odometry): its heading does not snap like a magnetometer's.
         self._trust_motion_pose = bool(getattr(cfg, "movement_sensor_pose", False))
+        # That sensor's health as this engine sees it (``_watch_trusted_pose``):
+        # when its last pose came, when watching began, whether it is lost,
+        # and whether the first scans after it came back must fit the map
+        # before mapping paints again.
+        self._trusted_pose_seen_at: Optional[float] = None
+        self._trusted_pose_watch_from: Optional[float] = None
+        self._trusted_pose_lost = False
+        self._trusted_pose_recheck = False
         # Cached int16 occupancy grid for scan matching (invalidated on map edits).
         self._occ_cache: Optional[OccupancyMap] = None
         # The last match grid built, and the world boxes painted since; None
@@ -3413,6 +3421,9 @@ class BuiltinSlamEngine:
                     ),
                     "skips_turning": self._insert_skips_turning,
                     "skips_unmatched": self._insert_skips_unmatched,
+                    # With ``movement_sensor_pose``: whether its pose is
+                    # missing, or back and waiting for a scan to fit.
+                    "pose_sensor": self.trusted_pose_state(),
                     # Seconds and meters since a scan last fit the map, and
                     # what the position search has done about it.
                     **self.paint_hold(),
@@ -3629,6 +3640,8 @@ class BuiltinSlamEngine:
         odom_at = self._odom_taken_at() if odom is not None else None
         self._add_step("odom_read", perf_counter() - began)
         now = time.monotonic()
+        if self._trust_motion_pose:
+            self._watch_trusted_pose(odom, now)
         age_fn = getattr(self._sensors, "scan_age_s", None)
         if callable(age_fn):
             try:
@@ -3771,7 +3784,26 @@ class BuiltinSlamEngine:
             with self._turn_lock():
                 if self._pose_epoch != epoch:
                     return
-            if use_lo and not lo_ok and self._last_insert_pose is not None:
+            recheck_held = False
+            if self._trusted_pose_recheck and not self._trusted_pose_lost:
+                # The pose sensor came back. The body may have moved while it
+                # was gone, or the sensor restarted somewhere else: paint
+                # again only once a still scan lands on the map.
+                if not self._spinning(yaw_rate, lin_rate) and self._scan_fits_map(
+                    scan, scan_pose
+                ):
+                    self._trusted_pose_recheck = False
+                    self._log(
+                        "builtin SLAM: the pose sensor's pose fits the map again; "
+                        "painting again"
+                    )
+                else:
+                    recheck_held = True
+            if self._trusted_pose_lost:
+                self._note_paint("held_pose_sensor_lost", now)
+            elif recheck_held:
+                self._note_paint("held_pose_sensor_recheck", now, fit="miss")
+            elif use_lo and not lo_ok and self._last_insert_pose is not None:
                 # No scan match: the pose is a guess. Painting there doubles walls.
                 self._lo_inserts_held += 1
                 self._note_paint("held_lidar_odom", now)
@@ -3843,6 +3875,12 @@ class BuiltinSlamEngine:
         """
         if not self._lidar_odom_enabled():
             return False
+        if self._trust_motion_pose:
+            # The movement sensor's pose is the pose. When it stops answering
+            # the pose holds and SLAM says so (``_watch_trusted_pose``): 2D
+            # matches of an X2's narrow lidar that stood in for it walked
+            # the pose 20 cm in minutes while the robot stood still.
+            return False
         if odom is None:
             return self._lo_for_last_odom
         active = (
@@ -3852,6 +3890,55 @@ class BuiltinSlamEngine:
         )
         self._lo_for_last_odom = active
         return active
+
+    # With ``movement_sensor_pose``: no pose sample for this long is a lost
+    # sensor (its sampler reads at 20 Hz; some ticks find no new sample).
+    _TRUSTED_POSE_LOST_S = 1.0
+
+    def _watch_trusted_pose(self, odom: Optional[conv.OdomReading], now: float) -> None:
+        """Track whether the trusted pose sensor answers; hold the pose while it does not."""
+        if odom is not None and odom.pose is not None:
+            if self._trusted_pose_lost:
+                self._trusted_pose_lost = False
+                self._trusted_pose_recheck = True
+                gone = (
+                    0.0
+                    if self._trusted_pose_seen_at is None
+                    else now - self._trusted_pose_seen_at
+                )
+                self._log(
+                    f"builtin SLAM: the pose sensor is back after {gone:.0f} s; "
+                    "mapping paints again once a scan fits the map"
+                )
+            self._trusted_pose_seen_at = now
+            return
+        if self._trusted_pose_watch_from is None:
+            self._trusted_pose_watch_from = now
+        ref = (
+            self._trusted_pose_seen_at
+            if self._trusted_pose_seen_at is not None
+            else self._trusted_pose_watch_from
+        )
+        if self._trusted_pose_lost or now - ref <= self._TRUSTED_POSE_LOST_S:
+            return
+        self._trusted_pose_lost = True
+        # The next pose that comes is a fresh start, not a step from the last
+        # one: a restarted odometry begins again at its own origin.
+        self._last_odom_pose = None
+        self._last_odom_pose_at = None
+        self._log(
+            f"builtin SLAM: no pose from the pose sensor for {now - ref:.1f} s; "
+            "holding the pose and mapping paint until it is back"
+        )
+
+    def trusted_pose_state(self) -> Optional[dict]:
+        """The engine's view of the trusted pose sensor; ``None`` without one."""
+        if not self._trust_motion_pose:
+            return None
+        return {
+            "lost": bool(self._trusted_pose_lost),
+            "recheck": bool(self._trusted_pose_recheck),
+        }
 
     def _lidar_odom_fresh(self, now: float) -> bool:
         return (

@@ -162,6 +162,14 @@ class BuiltinSensors:
         self._odom_fut: Optional[concurrent.futures.Future] = None
         self._odom_fut_at = 0.0
         self._odom_last_ok_at: Optional[float] = None
+        # Why the last odometry read failed (``pose_sensor_status``).
+        self._odom_last_error: Optional[str] = None
+        # When the background sampler started, and what ``pose_sensor_status``
+        # last said, to log each change once.
+        self._sampler_started_at: Optional[float] = None
+        self._pose_sensor_state = "ok"
+        self._pose_sensor_lost_since: Optional[float] = None
+        self._pose_sensor_losses = 0
         self._odom_reads = 0
         self._odom_misses = 0  # tick with no fresh wheel sample
         self._odom_failures = 0
@@ -380,6 +388,16 @@ class BuiltinSensors:
         """
         if not getattr(self._cfg, "level_3d_clouds", True):
             return None
+        if self._lean_sensor is not None:
+            # The lean sensor's own reading: it does not wait on odometry.
+            with self._sample_lock:
+                last = self._lean_last
+                leveling = self._leveling
+            if last is None or time.monotonic() - last[0] > self._LEAN_MAX_AGE_S:
+                return None
+            if not leveling:
+                return None
+            return float(last[1][0]), float(last[1][1])
         with self._sample_lock:
             newest = self._sample_hist[-1] if self._sample_hist else None
         if newest is None or time.monotonic() - newest[0] > self._LEAN_MAX_AGE_S:
@@ -478,6 +496,11 @@ class BuiltinSensors:
         )
         self._lean_reads += 1
         self._lean_last = None if lean is None else (time.monotonic(), lean)
+        if lean is not None:
+            with self._sample_lock:
+                self._leveling = conv.keeps_leveling(
+                    self._leveling, float(lean[0]), float(lean[1])
+                )
         recorder = self.recorder
         if recorder is not None:
             recorder.lean(time.monotonic(), accel, gyro)
@@ -492,7 +515,14 @@ class BuiltinSensors:
         }
         with self._sample_lock:
             newest = self._sample_hist[-1][1] if self._sample_hist else None
-        if newest is not None and newest.roll is not None and newest.pitch is not None:
+            last = self._lean_last
+        if name and last is not None:
+            out["roll_deg"] = round(math.degrees(float(last[1][0])), 2)
+            out["pitch_deg"] = round(math.degrees(float(last[1][1])), 2)
+            out["age_s"] = round(time.monotonic() - last[0], 3)
+        elif (
+            newest is not None and newest.roll is not None and newest.pitch is not None
+        ):
             out["roll_deg"] = round(math.degrees(float(newest.roll)), 2)
             out["pitch_deg"] = round(math.degrees(float(newest.pitch)), 2)
         if name:
@@ -1029,6 +1059,8 @@ class BuiltinSensors:
     async def _sample_loop(self) -> None:
         period = 1.0 / self._sample_hz
         loop = asyncio.get_running_loop()
+        if self._sampler_started_at is None:
+            self._sampler_started_at = time.monotonic()
         while not self._sampler_closed:
             started = loop.time()
             with self._sample_lock:
@@ -1037,27 +1069,40 @@ class BuiltinSensors:
             lean = None
             try:
                 # Odometry, heading and lean at the same time: one round trip,
-                # and each is from the moment of the odometry.
+                # and each is from the moment of the odometry. A failed
+                # odometry read does not cost the lean: on an X2 whose
+                # lidar-inertial odometry had died, the lean sensor kept
+                # answering, but its readings were thrown away with the
+                # failed odometry, the clouds were not leveled, and the
+                # 5 degree lean painted the floor into the map.
                 reads = [self._read_odom_wheels()]
                 if self._sampler_reads_heading():
                     reads.append(self._read_heading_safely())
                 if self._lean_sensor is not None:
                     reads.append(self._read_lean_safely())
                 got = await asyncio.wait_for(
-                    asyncio.gather(*reads), timeout=self._ODOM_STUCK_S
+                    asyncio.gather(*reads, return_exceptions=True),
+                    timeout=self._ODOM_STUCK_S,
                 )
+                for item in got:
+                    if isinstance(item, asyncio.CancelledError):
+                        raise item
                 sample = got[0]
+                if isinstance(sample, BaseException):
+                    self._note_odom_error(sample)
+                    sample = None
                 if self._sampler_reads_heading():
-                    heading = got[1]
+                    heading = None if isinstance(got[1], BaseException) else got[1]
                 if self._lean_sensor is not None:
-                    lean = got[-1]
+                    lean = None if isinstance(got[-1], BaseException) else got[-1]
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
                 self._odom_timeouts += 1
+                self._odom_last_error = "odometry read timed out"
                 sample = None
-            except Exception:  # noqa: BLE001 - keep sampling; counted
-                self._odom_failures += 1
+            except Exception as exc:  # noqa: BLE001 - keep sampling; counted
+                self._note_odom_error(exc)
                 sample = None
             if sample is not None and heading is not None:
                 sample = self._merge_heading(sample, heading)
@@ -1074,7 +1119,76 @@ class BuiltinSensors:
             else:
                 with self._sample_lock:
                     self._sample_read_at = None
+            self._watch_pose_sensor()
             await asyncio.sleep(max(0.0, period - (loop.time() - started)))
+
+    def _note_odom_error(self, exc: BaseException) -> None:
+        self._odom_failures += 1
+        text = str(exc).strip() or type(exc).__name__
+        self._odom_last_error = text[:300]
+
+    # With ``movement_sensor_pose``: no pose from the movement sensor for this
+    # long is a lost pose sensor. Its sampler reads at 20 Hz; a few missed
+    # reads are normal, a second of them is not.
+    _POSE_SENSOR_LOST_S = 1.0
+
+    def _trusts_pose_sensor(self) -> bool:
+        return bool(getattr(self._cfg, "movement_sensor_pose", False)) and bool(
+            getattr(self._cfg, "movement_sensor", None)
+        )
+
+    def pose_sensor_status(self) -> Optional[dict]:
+        """Whether the trusted pose sensor answers; ``None`` without ``movement_sensor_pose``.
+
+        ``state``: ``ok``, ``starting`` (no reading yet, within the first
+        moments), or ``lost`` (no reading for ``_POSE_SENSOR_LOST_S``).
+        SLAM holds painting and nav stops while it is ``lost``.
+        """
+        if not self._trusts_pose_sensor():
+            return None
+        now = time.monotonic()
+        last_ok = self._odom_last_ok_at
+        ref = last_ok if last_ok is not None else self._sampler_started_at
+        if ref is None:
+            state = "starting"
+        elif now - ref <= self._POSE_SENSOR_LOST_S:
+            state = "ok" if last_ok is not None else "starting"
+        else:
+            state = "lost"
+        out = {
+            "name": str(getattr(self._cfg, "movement_sensor", "") or ""),
+            "state": state,
+            "age_s": None if last_ok is None else round(now - last_ok, 3),
+            "losses": self._pose_sensor_losses,
+        }
+        if state == "lost":
+            since = self._pose_sensor_lost_since
+            out["lost_s"] = None if since is None else round(now - since, 1)
+            out["error"] = self._odom_last_error
+        return out
+
+    def _watch_pose_sensor(self) -> None:
+        """Log once when the trusted pose sensor stops answering, and once when it is back."""
+        status = self.pose_sensor_status()
+        if status is None:
+            return
+        state = status["state"]
+        if state == "starting" or state == self._pose_sensor_state:
+            return
+        self._pose_sensor_state = state
+        if state == "lost":
+            self._pose_sensor_lost_since = time.monotonic() - self._POSE_SENSOR_LOST_S
+            self._pose_sensor_losses += 1
+            self._log(
+                f"pose sensor {status['name']!r} stopped answering "
+                f"({status.get('error') or 'no reading'}): mapping holds painting "
+                "and navigation stops until it is back"
+            )
+        else:
+            since = self._pose_sensor_lost_since
+            gone = "" if since is None else f" after {time.monotonic() - since:.0f} s"
+            self._pose_sensor_lost_since = None
+            self._log(f"pose sensor {status['name']!r} is answering again{gone}")
 
     def _record_sample(self, sample: conv.OdomReading, now: float) -> None:
         with self._sample_lock:
@@ -1090,7 +1204,13 @@ class BuiltinSensors:
             self._sample_prev_t = now
             self._sample_prev_vtheta = float(sample.vtheta)
             self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
-            if sample.roll is not None and sample.pitch is not None:
+            if (
+                self._lean_sensor is None
+                and sample.roll is not None
+                and sample.pitch is not None
+            ):
+                # With a lean sensor, its own reads keep this
+                # (``_read_lean_safely``), with or without odometry.
                 self._leveling = conv.keeps_leveling(
                     self._leveling, float(sample.roll), float(sample.pitch)
                 )

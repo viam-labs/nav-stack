@@ -55,6 +55,30 @@ def run_loc_hold_tick(
     ep.was_loc_holding = holding_for_localize
 
     now = _mono()
+    if holding_for_localize and loc_hold.get("status") == "pose_sensor_lost":
+        if ep.pose_sensor_hold_since is None:
+            ep.pose_sensor_hold_since = now
+        elif now - ep.pose_sensor_hold_since >= nav._nav_loc_lost_fail_s:  # noqa: SLF001
+            nav._world.stop()  # noqa: SLF001
+            nav._note_base_stopped()  # noqa: SLF001
+            error = loc_hold.get("error")
+            nav._set_status(  # noqa: SLF001
+                state="failed",
+                active=False,
+                error_msg=(
+                    f"pose sensor {loc_hold.get('name') or ''!r} stopped answering"
+                    f"{': ' + str(error) if error else ''}"
+                ),
+            )
+            return LocHoldResult(
+                now=now,
+                loc_hold_motion=False,
+                holding_for_localize=False,
+                loc_hold=None,
+                abort=True,
+            )
+    else:
+        ep.pose_sensor_hold_since = None
     if holding_for_localize:
         hold_status = str((loc_hold or {}).get("status") or "")
         # A leftover mid-nav ``nav_hold`` (refused hallway yank)
@@ -97,6 +121,8 @@ def run_loc_hold_tick(
                     "shift_m": loc_hold.get("shift_m") or loc_hold.get("jump_shift_m"),
                     "shift_deg": loc_hold.get("shift_deg")
                     or loc_hold.get("jump_shift_deg"),
+                    "pose_sensor": loc_hold.get("name"),
+                    "error": loc_hold.get("error"),
                 },
             },
         )

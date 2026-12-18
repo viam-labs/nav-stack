@@ -78,6 +78,7 @@ from .runtime_kwargs import resolve_nav_cfg
 from .sense_tick import elapsed_ms, run_sense_tick
 from .stall_watch import run_stall_watch
 from .tick_output import finish_tick_output, send_tick_velocity
+from .turn_stall import run_turn_stall
 
 # Nose-unstick yaw budget/rate live in ``escape`` (_NOSE_UNSTICK_* aliases).
 # Corridor / yaw-align / blocked-replan policy numbers live in ``thresholds``.
@@ -2381,6 +2382,8 @@ class NavSupervisor:
                     path = tick.path
                     continue
 
+                if run_turn_stall(self, ep, tick).abort:
+                    return
                 if run_stall_watch(self, ep, tick).abort:
                     return
 

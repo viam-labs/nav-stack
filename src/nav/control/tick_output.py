@@ -46,6 +46,7 @@ _PROGRESS_KEYS = (
     "distance_remaining_m",
     "waypoint_index",
     "localization_hold",
+    "turn_stall",
     *PHASE_MS_KEYS,
 )
 

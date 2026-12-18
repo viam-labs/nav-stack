@@ -115,6 +115,13 @@ def _localization_hold_provider(slam_service_name: str):
 
     def _get():
         svc = get_slam_service(slam_service_name)
+        pose_sensor = getattr(svc, "pose_sensor_status", None)
+        if callable(pose_sensor):
+            # SLAM's trusted pose sensor (lidar-inertial odometry) stopped
+            # answering: the map pose is frozen, so do not drive on it.
+            ps = pose_sensor()
+            if isinstance(ps, dict) and ps.get("state") == "lost":
+                return {"status": "pose_sensor_lost", **ps}
         if svc is not None:
             for attr in ("_last_relocalize_check", "_last_revisit_check"):
                 check = getattr(svc, attr, None)

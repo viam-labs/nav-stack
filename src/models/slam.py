@@ -1920,6 +1920,19 @@ class SlamService(SLAM):
         fn = getattr(sensors, "lean_now", None)
         return fn() if callable(fn) else None
 
+    def pose_sensor_status(self) -> Optional[dict]:
+        """The trusted pose sensor's health (``movement_sensor_pose``), or ``None``.
+
+        ``state: lost`` means mapping holds painting and nav stops.
+        """
+        fn = getattr(self._builtin_sensors, "pose_sensor_status", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001 - a status read never fails a caller
+            return None
+
     def slam_mode(self) -> Optional[str]:
         """Current SLAM mode without a DoCommand round-trip."""
         cfg = self._cfg
@@ -2059,6 +2072,9 @@ class SlamService(SLAM):
                     status["lean"] = lean_debug()
                 except Exception:  # noqa: BLE001
                     pass
+            pose_sensor = self.pose_sensor_status()
+            if pose_sensor is not None:
+                status["pose_sensor"] = pose_sensor
             status["recording"] = self._recording_status()
             stamps = {}
             stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
