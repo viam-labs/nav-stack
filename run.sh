@@ -5,6 +5,16 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
+# setup.sh makes the venv as the module's first run, and viam-server records
+# that it ran beside this folder, not in it. When the folder is unpacked again,
+# after a reboot or a reload of the same package, the venv is gone but the
+# record is not, so setup.sh is not run again and we would fail here on every
+# start until someone deleted the record by hand.
+if [ ! -f .venv/bin/activate ]; then
+    echo "[nav-stack] .venv is missing, running setup.sh before starting" >&2
+    bash ./setup.sh
+fi
+
 # shellcheck disable=SC1091
 source .venv/bin/activate
 
