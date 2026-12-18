@@ -11,7 +11,7 @@ import pytest
 from src.config import SlamConfig
 from src.geom import conversions as conv
 from src.nav.stores.maps import MapStore
-from src.slam_builtin.engine import MODE_LOCALIZING, BuiltinSlamEngine
+from src.slam_builtin.engine import MODE_LOCALIZING, MODE_MAPPING, BuiltinSlamEngine
 
 from .test_fine_fit import FURNITURE, ROOM, _occupancy, _scan
 
@@ -262,3 +262,82 @@ def test_the_tracker_reports_how_many_of_its_recent_fits_held(tmp_path):
     assert engine.tracker_fit_health() is None
     off = _engine(tmp_path, fine_match=False)
     assert off.tracker_fit_health() is None
+
+
+def _turn_in_place_sigmas(engine) -> tuple:
+    start = conv.Pose2D(0.0, 0.0, 0.0)
+    with engine._lock:  # noqa: SLF001
+        engine._anchor_locked(start, seed=True)  # noqa: SLF001
+        engine._fk_P = np.diag([0.01**2, 0.01**2, math.radians(0.3) ** 2, 0.01**2])  # noqa: SLF001
+        before = start
+        for k in range(1, 19):  # 90 degrees in 5 degree steps
+            after = conv.Pose2D(0.0, 0.0, math.radians(5.0 * k))
+            engine._fk_predict(before, after)  # noqa: SLF001
+            before = after
+        P = engine._fk_P  # noqa: SLF001
+    return math.sqrt(max(P[0, 0], P[1, 1])), math.degrees(math.sqrt(P[2, 2]))
+
+
+def test_a_trusted_movement_sensor_pose_stays_sure_through_a_turn_in_place(tmp_path):
+    wheels = _engine(tmp_path, fine_match=True, fine_kalman=True)
+    lio = _engine(
+        tmp_path, fine_match=True, fine_kalman=True, movement_sensor_pose=True
+    )
+    wheels_m, wheels_deg = _turn_in_place_sigmas(wheels)
+    lio_m, lio_deg = _turn_in_place_sigmas(lio)
+    # Wheels skid turning in place: the pose is left over half a meter unsure,
+    # so the next scan fits are taken nearly whole.
+    assert wheels_m > 0.5
+    # The lidar-inertial odometry does not, and its heading stays surer too.
+    assert lio_m < 0.02
+    assert lio_deg < 0.35 < wheels_deg
+
+
+def _predict_sway(engine) -> float:
+    """Heading after a 30-degree odometry step between two reads. The test
+    engine ticks at 5 Hz, where wheels allow 24 degrees a tick."""
+    engine._pose = conv.Pose2D(0.0, 0.0, 0.0)  # noqa: SLF001
+    first = conv.OdomReading(0.0, 0.0, 0.0, pose=conv.Pose2D(2.0, 1.0, 0.5))
+    engine._predict(first, 100.0)  # noqa: SLF001
+    swayed = conv.OdomReading(
+        0.0, 0.0, 0.0, pose=conv.Pose2D(2.0, 1.0, 0.5 + math.radians(30.0))
+    )
+    return math.degrees(engine._predict(swayed, 100.05).theta)  # noqa: SLF001
+
+
+def test_a_trusted_movement_sensor_pose_keeps_a_fast_sway_step(tmp_path):
+    wheels = _engine(tmp_path, fine_match=True)
+    lio = _engine(tmp_path, fine_match=True, movement_sensor_pose=True)
+    # Wheels and a compass: a step the body cannot turn is a snap, refused.
+    assert abs(_predict_sway(wheels)) < 0.1
+    # Lidar-inertial odometry: the body did turn.
+    assert abs(_predict_sway(lio) - 30.0) < 0.1
+
+
+def _mapping_pull(engine) -> float:
+    """How far one well-scored scan match 5 cm and 2 degrees off moves a
+    mapping pose."""
+    engine._mode = MODE_MAPPING  # noqa: SLF001
+    predicted = conv.Pose2D(1.0, 2.0, 0.3)
+    matched = conv.Pose2D(1.05, 2.0, 0.3 + math.radians(2.0))
+    engine._pose = predicted  # noqa: SLF001
+    engine._last_prior_score = 0.9  # noqa: SLF001
+    engine._apply_match(predicted, matched, None)  # noqa: SLF001
+    return _off(engine.get_pose(), predicted)
+
+
+def test_mapping_on_a_trusted_movement_sensor_pose_is_not_pulled_by_matches(tmp_path):
+    """The map is drawn from the poses; a match against it compares them with
+    themselves. On two X2 walks the pulls walked the pose 1.8-2.8 m in all,
+    and the scans painted there fit their own map 67-75% of the time against
+    82-85% on the odometry alone."""
+    wheels = _engine(tmp_path)
+    lio = _engine(tmp_path, movement_sensor_pose=True)
+    # Wheels slip: a mapping pose follows its matches.
+    assert _mapping_pull(wheels) > 0.02
+    # A lidar-inertial odometry is the map's pose.
+    assert _mapping_pull(lio) == 0.0
+    # Localizing on it still takes fits, weighed (see above).
+    assert lio._mapping_on_trusted_pose() is True  # noqa: SLF001
+    lio._mode = MODE_LOCALIZING  # noqa: SLF001
+    assert lio._mapping_on_trusted_pose() is False  # noqa: SLF001

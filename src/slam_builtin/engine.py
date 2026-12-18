@@ -235,6 +235,8 @@ class BuiltinSlamEngine:
         self._fk_P: Optional[np.ndarray] = None
         self._fk_scale = 1.0
         self._fk_scale_under = 1.0
+        if bool(getattr(cfg, "movement_sensor_pose", False)):
+            self._fk_trust_motion_source()
         self._fine_info: Optional[np.ndarray] = None
         # Each fit attempt since the pose was last placed: when, and whether
         # the fit from the prediction held (``tracker_fit_health``).
@@ -350,6 +352,17 @@ class BuiltinSlamEngine:
         # applied): the odometry driven since carries the match forward.
         self._pending_from: Optional[conv.Pose2D] = None
         self._pending_count = 0
+        # A movement sensor whose pose SLAM takes as is (lidar-inertial
+        # odometry): its heading does not snap like a magnetometer's.
+        self._trust_motion_pose = bool(getattr(cfg, "movement_sensor_pose", False))
+        # That sensor's health as this engine sees it (``_watch_trusted_pose``):
+        # when its last pose came, when watching began, whether it is lost,
+        # and whether the first scans after it came back must fit the map
+        # before mapping paints again.
+        self._trusted_pose_seen_at: Optional[float] = None
+        self._trusted_pose_watch_from: Optional[float] = None
+        self._trusted_pose_lost = False
+        self._trusted_pose_recheck = False
         # Cached int16 occupancy grid for scan matching (invalidated on map edits).
         self._occ_cache: Optional[OccupancyMap] = None
         # The last match grid built, and the world boxes painted since; None
@@ -489,6 +502,9 @@ class BuiltinSlamEngine:
         # Lidar odometry (wheel-less carts): body velocity (forward, left) m/s
         # learned from successive scan matches.
         self._lo = LidarOdometry()
+        # Whether the last odometry sample called for lidar odometry (True
+        # until one arrives: a robot with no odometry at all).
+        self._lo_for_last_odom = True
         self._lo_vel = (0.0, 0.0)
         self._lo_last_at: Optional[float] = None
         self._lo_reset_pending = False
@@ -3405,6 +3421,9 @@ class BuiltinSlamEngine:
                     ),
                     "skips_turning": self._insert_skips_turning,
                     "skips_unmatched": self._insert_skips_unmatched,
+                    # With ``movement_sensor_pose``: whether its pose is
+                    # missing, or back and waiting for a scan to fit.
+                    "pose_sensor": self.trusted_pose_state(),
                     # Seconds and meters since a scan last fit the map, and
                     # what the position search has done about it.
                     **self.paint_hold(),
@@ -3621,6 +3640,8 @@ class BuiltinSlamEngine:
         odom_at = self._odom_taken_at() if odom is not None else None
         self._add_step("odom_read", perf_counter() - began)
         now = time.monotonic()
+        if self._trust_motion_pose:
+            self._watch_trusted_pose(odom, now)
         age_fn = getattr(self._sensors, "scan_age_s", None)
         if callable(age_fn):
             try:
@@ -3763,7 +3784,26 @@ class BuiltinSlamEngine:
             with self._turn_lock():
                 if self._pose_epoch != epoch:
                     return
-            if use_lo and not lo_ok and self._last_insert_pose is not None:
+            recheck_held = False
+            if self._trusted_pose_recheck and not self._trusted_pose_lost:
+                # The pose sensor came back. The body may have moved while it
+                # was gone, or the sensor restarted somewhere else: paint
+                # again only once a still scan lands on the map.
+                if not self._spinning(yaw_rate, lin_rate) and self._scan_fits_map(
+                    scan, scan_pose
+                ):
+                    self._trusted_pose_recheck = False
+                    self._log(
+                        "builtin SLAM: the pose sensor's pose fits the map again; "
+                        "painting again"
+                    )
+                else:
+                    recheck_held = True
+            if self._trusted_pose_lost:
+                self._note_paint("held_pose_sensor_lost", now)
+            elif recheck_held:
+                self._note_paint("held_pose_sensor_recheck", now, fit="miss")
+            elif use_lo and not lo_ok and self._last_insert_pose is not None:
                 # No scan match: the pose is a guess. Painting there doubles walls.
                 self._lo_inserts_held += 1
                 self._note_paint("held_lidar_odom", now)
@@ -3778,7 +3818,9 @@ class BuiltinSlamEngine:
                 self._note_paint("held_turning", now)
             elif self._spin_hold:
                 self._flush_spin_hold(scan, now, capture_motion)
-            elif not self._scan_fits_map(scan, scan_pose):
+            elif not self._mapping_on_trusted_pose() and not self._scan_fits_map(
+                scan, scan_pose
+            ):
                 # Pose often only slipped in yaw (skid / delayed match). A
                 # full-circle heading search can put the scan back on the
                 # walls so mapping keeps growing instead of freezing.
@@ -3822,16 +3864,81 @@ class BuiltinSlamEngine:
         return bool(getattr(self._cfg, "lidar_odometry", False))
 
     def _lidar_odom_active(self, odom: Optional[conv.OdomReading]) -> bool:
-        """Only for samples without wheel speed or an odom pose (not the Tracer)."""
+        """Only for samples without wheel speed or an odom pose (not the Tracer).
+
+        A tick with no sample is judged by the last sample. The odometry
+        sampler runs at its own rate, so a tick often finds no new reading;
+        taken as a robot without odometry, each such tick handed the pose to
+        the lidar matcher. On an X2 with lidar-inertial odometry that was
+        33 ticks a minute, and 2D matches of its narrow lidar overwrote the
+        odometry's pose 9 times in as many minutes while it mapped.
+        """
         if not self._lidar_odom_enabled():
             return False
+        if self._trust_motion_pose:
+            # The movement sensor's pose is the pose. When it stops answering
+            # the pose holds and SLAM says so (``_watch_trusted_pose``): 2D
+            # matches of an X2's narrow lidar that stood in for it walked
+            # the pose 20 cm in minutes while the robot stood still.
+            return False
         if odom is None:
-            return True
-        return (
+            return self._lo_for_last_odom
+        active = (
             odom.pose is None
             and abs(float(odom.vx)) <= 1e-3
             and abs(float(odom.vy)) <= 1e-3
         )
+        self._lo_for_last_odom = active
+        return active
+
+    # With ``movement_sensor_pose``: no pose sample for this long is a lost
+    # sensor (its sampler reads at 20 Hz; some ticks find no new sample).
+    _TRUSTED_POSE_LOST_S = 1.0
+
+    def _watch_trusted_pose(self, odom: Optional[conv.OdomReading], now: float) -> None:
+        """Track whether the trusted pose sensor answers; hold the pose while it does not."""
+        if odom is not None and odom.pose is not None:
+            if self._trusted_pose_lost:
+                self._trusted_pose_lost = False
+                self._trusted_pose_recheck = True
+                gone = (
+                    0.0
+                    if self._trusted_pose_seen_at is None
+                    else now - self._trusted_pose_seen_at
+                )
+                self._log(
+                    f"builtin SLAM: the pose sensor is back after {gone:.0f} s; "
+                    "mapping paints again once a scan fits the map"
+                )
+            self._trusted_pose_seen_at = now
+            return
+        if self._trusted_pose_watch_from is None:
+            self._trusted_pose_watch_from = now
+        ref = (
+            self._trusted_pose_seen_at
+            if self._trusted_pose_seen_at is not None
+            else self._trusted_pose_watch_from
+        )
+        if self._trusted_pose_lost or now - ref <= self._TRUSTED_POSE_LOST_S:
+            return
+        self._trusted_pose_lost = True
+        # The next pose that comes is a fresh start, not a step from the last
+        # one: a restarted odometry begins again at its own origin.
+        self._last_odom_pose = None
+        self._last_odom_pose_at = None
+        self._log(
+            f"builtin SLAM: no pose from the pose sensor for {now - ref:.1f} s; "
+            "holding the pose and mapping paint until it is back"
+        )
+
+    def trusted_pose_state(self) -> Optional[dict]:
+        """The engine's view of the trusted pose sensor; ``None`` without one."""
+        if not self._trust_motion_pose:
+            return None
+        return {
+            "lost": bool(self._trusted_pose_lost),
+            "recheck": bool(self._trusted_pose_recheck),
+        }
 
     def _lidar_odom_fresh(self, now: float) -> bool:
         return (
@@ -4229,7 +4336,10 @@ class BuiltinSlamEngine:
         """
         now = time.monotonic()
         with self._lock:
-            if self._mode != MODE_MAPPING:
+            if self._mode != MODE_MAPPING or self._mapping_on_trusted_pose():
+                # With a trusted movement sensor a run of misses is the map
+                # or the room, not the pose: on the X2 the search moved a
+                # right pose 0.96 m onto a wrong patch of map.
                 return None
             since = self._paint_miss_since
             if since is None or now - since < self._RECOVER_AFTER_S:
@@ -4710,6 +4820,55 @@ class BuiltinSlamEngine:
     _FK_SCALE_MIN = 0.8
     _FK_SCALE_MAX = 1.25
 
+    def _fk_trust_motion_source(self) -> None:
+        """Odometry noise for a movement sensor whose pose SLAM takes as is.
+
+        The figures above are wheels': they skid, most of all turning in
+        place. A lidar-inertial odometry does not: on a recorded X2 walk
+        (46 m, many turns in place) it ended 0.18 m and 4 degrees from where
+        it started. With the wheel figures, every turn in place left the
+        pose half a meter unsure and the next scan fits were taken nearly
+        whole, though the X2's 100-degree lidar's single scans often fit
+        two places: replaying an X2 walk localizing at the robot's 10 Hz,
+        the pose wandered up to 0.5 m and 6 degrees from the odometry. With
+        these (and the heading steps below kept), 0.17 m and 1.2 degrees:
+        fits correct the odometry's own slow drift over seconds.
+        """
+        self._FK_ALONG_PER_M = 0.005
+        self._FK_SIDE_PER_M = 0.005
+        self._FK_YAW_PER_RAD = 0.005
+        self._FK_YAW_PER_M = math.radians(0.05)
+        self._FK_PIVOT_M_PER_RAD = 0.0
+        self._FK_MIN_M = 0.003
+        self._FK_MIN_RAD = math.radians(0.05)
+        self._FK_SCALE_PRIOR = 0.01
+
+    def _mapping_on_trusted_pose(self) -> bool:
+        """Mapping where the movement sensor's pose is the map's.
+
+        The map is drawn from the poses, so matching a scan against it only
+        compares the poses with themselves, and every pull it makes is error
+        the next scans are drawn with. A lidar-inertial odometry drifts less
+        than that. On two recorded X2 walks, scans painted at the replayed
+        mapping poses landed on their own map 67-75% of the time; holding the
+        pose on the odometry (no scan pulls, no position search) gave 82-85%,
+        where the odometry alone scores 89%. The robot's own run scored 48%,
+        its pose stepping 0.5-1.3 m off the odometry four times. Loop
+        closures still bend the trajectory, and the revisit check still moves
+        a pose it confirms from two views.
+
+        Scans are painted without first having to fit the map: the check
+        guards the map against a pose that slipped, and this pose does not.
+        Live on an X2 it refused 1,700 scans to 320 painted, and every turn's
+        frames, because its narrow, swaying lidar puts a fifth of a scan in
+        empty space even at the true pose.
+        """
+        return self._trust_motion_pose and self._mode == MODE_MAPPING
+
+    # With a trusted movement sensor, a turn's held frames are painted at
+    # their odometry poses instead of only once a still scan fits the map.
+    _TRUSTED_PAINTS_TURNS = True
+
     def _fine_kalman_on(self) -> bool:
         return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
 
@@ -5177,6 +5336,8 @@ class BuiltinSlamEngine:
         reach = math.radians(
             float(getattr(self._cfg, "heading_recover_max_deg", 180.0))
         )
+        if reach <= 0.0:
+            return None, float("-inf")
         if len(votes) < 2:
             return scan_match.search_heading(
                 occ_map,
@@ -5251,11 +5412,14 @@ class BuiltinSlamEngine:
             math.hypot(found.x - scan_pose.x, found.y - scan_pose.y) > 1e-6
             or abs(conv.normalize_angle(found.theta - scan_pose.theta)) > 1e-9
         )
-        detail.update(
-            state="fit",
-            score=round(float(score), 3),
-            polish="moved" if moved else "kept",
-        )
+        if moved and not getattr(self._cfg, "paint_polish", True):
+            # A nearby pose fits, so the scan may paint, but where the pose
+            # says: ``paint_polish`` off.
+            moved = False
+            detail.update(polish="off")
+        else:
+            detail.update(polish="moved" if moved else "kept")
+        detail.update(state="fit", score=round(float(score), 3))
         self._paint_fit_detail = detail
         return ("moved", found) if moved else ("as_is", None)
 
@@ -5294,6 +5458,8 @@ class BuiltinSlamEngine:
         XY is left alone — translation slip needs revisit / loop closure.
         Returns True when a heading was applied and the caller should paint.
         """
+        if self._mapping_on_trusted_pose():
+            return False
         if now - self._last_heading_recover_at < self._HEADING_RECOVER_MIN_S:
             return False
         self._last_heading_recover_at = now
@@ -5339,9 +5505,18 @@ class BuiltinSlamEngine:
             )
         )
         end = pose
-        fit = self._scan_map_fit(scan, pose)
+        trusted = self._mapping_on_trusted_pose()
+        if trusted and self._TRUSTED_PAINTS_TURNS:
+            # The turn's frames are drawn where the odometry had them.
+            fit = "fit"
+        else:
+            fit = self._scan_map_fit(scan, pose)
         if fit == "miss":
-            found, found_score = self._search_heading_for_scan(scan, pose)
+            found, found_score = (
+                (None, float("-inf"))
+                if self._mapping_on_trusted_pose()
+                else self._search_heading_for_scan(scan, pose)
+            )
             if found is None:
                 self._insert_skips_unmatched += len(held)
                 self._note_paint("held_unmatched", now, fit="miss")
@@ -5649,11 +5824,15 @@ class BuiltinSlamEngine:
         # With lidars at more than one height, paint where the deciding
         # height's walls sit on the map, or not at all.
         kind, polished = self._paint_pose_by_heights(pose_snap)
-        if kind == "refuse":
+        if kind == "refuse" and not self._mapping_on_trusted_pose():
             self._insert_skips_unmatched += 1
             self._note_paint("held_unmatched", now, fit="miss")
             return
-        if kind == "moved" and polished is not None:
+        if (
+            kind == "moved"
+            and polished is not None
+            and not self._mapping_on_trusted_pose()
+        ):
             live = polished
             if capture_motion is not None:
                 live = conv.compose_poses(polished, capture_motion)
@@ -5959,6 +6138,8 @@ class BuiltinSlamEngine:
         even when the position along a corridor cannot be trusted.
         """
         del odom  # prediction is delta-based; no map->odom re-anchor needed
+        if self._mapping_on_trusted_pose():
+            return self._hold(predicted)
         driving = self._navigation_active()
         if self._apply_full_match(predicted, matched, driving):
             self._note_yaw_correction(predicted)
@@ -6233,6 +6414,9 @@ class BuiltinSlamEngine:
     # snap, not the body turning: 35° in 0.1 s is 350°/s.
     _MAX_BODY_YAW_RATE = math.radians(120.0)
     _YAW_STEP_WINDOW_S = 0.5
+    # With ``movement_sensor_pose``: the largest heading step one sample may
+    # carry (a step past it is the odometry restarting, not the body).
+    _TRUSTED_POSE_MAX_YAW_STEP = math.radians(45.0)
 
     # The update loop itself can fall behind while the reader keeps up, and
     # the step it then sees is real. On one robot the loop stalled 2.8 s in
@@ -6323,6 +6507,13 @@ class BuiltinSlamEngine:
             max_yaw = self._plausible_yaw_step(
                 gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_turn
             )
+            if self._trust_motion_pose:
+                # A lidar-inertial odometry's heading does not snap. A walking
+                # X2's torso sways 8-10 degrees in 50 ms (150-200 deg/s) and the
+                # odometry follows it; refused as a snap, each such step left
+                # the pose that much turned from the odometry for good (8.5
+                # degrees and 1 m in a replayed walk). Only a reset is refused.
+                max_yaw = max(max_yaw, self._TRUSTED_POSE_MAX_YAW_STEP)
             # Prefer dedicated heading_sensor deltas for yaw so velocity-only
             # wheel odom does not dead-reckon heading from gyro vtheta alone.
             # A step the body cannot have turned is a magnetometer snap; the

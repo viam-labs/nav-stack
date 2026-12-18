@@ -46,6 +46,7 @@ from src import runtime
 from src.config import MODE_LOCALIZING
 from src.geom import conversions as conv
 from src.nav.localize.global_localize import OccupancyMap
+from src.nav.localize.pose_jump_gate import PoseJumpGate
 from src.nav.stores.maps import MapStore
 from src.slam_builtin import occupancy as occ
 from src.slam_builtin import persistence
@@ -182,6 +183,8 @@ class _Service:
             module.LOGGER = self.log
         svc = slam_module.SlamService("slam")
         svc._cfg = cfg  # noqa: SLF001
+        # As the robot's reconfigure builds it from the settings.
+        svc._pose_jump_gate = PoseJumpGate.for_config(cfg)  # noqa: SLF001
         svc._map_store = store  # noqa: SLF001
         svc._engine = engine  # noqa: SLF001
         host = BuiltinSlamHost(engine)

@@ -24,13 +24,29 @@ class JumpDecision:
     large_jump: bool
     confirm_count: int
     confirm_needed: int
-    status: str  # apply_small | apply_confirmed | awaiting_confirm | forced
+    # apply_small | apply_confirmed | awaiting_confirm | awaiting_view | forced
+    status: str
     shift_m: float
     shift_deg: float
 
 
 class PoseJumpGate:
-    """Require N agreeing candidates before applying a large map jump."""
+    """Require N agreeing candidates before applying a large map jump.
+
+    With ``views`` (a movement sensor whose pose SLAM trusts, such as a
+    lidar-inertial odometry), the confirmations must also come from places
+    the robot has moved or turned between, and they agree when they ask for
+    the same correction of the odometry rather than the same map pose. A
+    narrow lidar's single scan can fit two places equally well (the X2's
+    100-degree view at 0.75-1.25 m fit a place 3.6 m away and 124 degrees
+    round better than where it stood), and a robot standing still sees the
+    same view at every check, so two checks agreeing from one spot proved
+    nothing. A look-alike stops fitting once the robot has walked or turned;
+    the right correction keeps fitting. While a jump waits for another view
+    its status is ``awaiting_view``, not ``awaiting_confirm``: the published
+    pose still holds, so navigation is not stopped, which would keep the
+    robot from ever reaching another view.
+    """
 
     def __init__(
         self,
@@ -40,17 +56,56 @@ class PoseJumpGate:
         agree_deg: float = 15.0,
         large_m: float = 0.75,
         large_deg: float = 25.0,
+        views: bool = False,
+        view_m: float = 0.5,
+        view_deg: float = 20.0,
     ):
         self.confirm_needed = max(1, int(confirm_count))
         self.agree_m = max(0.0, float(agree_m))
         self.agree_deg = max(0.0, float(agree_deg))
         self.large_m = max(0.0, float(large_m))
         self.large_deg = max(0.0, float(large_deg))
+        self.views = bool(views)
+        self.view_m = max(0.0, float(view_m))
+        self.view_deg = max(0.0, float(view_deg))
         self._pending: Optional[conv.Pose2D] = None
+        # With views: the robot's published pose at the latest confirmation
+        # (with ``_pending``, the correction asked for) and at each one.
+        self._pending_from: Optional[conv.Pose2D] = None
+        self._seen_from: list = []
         self._count = 0
+
+    # With views, a jump this large already needs confirming. The X2's
+    # periodic relocalize took a single 0.5 m / 10 degree look-alike as
+    # small and applied it at once.
+    VIEWS_LARGE_M = 0.5
+    VIEWS_LARGE_DEG = 10.0
+
+    @classmethod
+    def for_config(cls, cfg) -> "PoseJumpGate":
+        """The SLAM service's gate: with views when SLAM trusts the movement
+        sensor's pose (``movement_sensor_pose``)."""
+        views = bool(getattr(cfg, "movement_sensor_pose", False))
+        large_m = float(cfg.localize_jump_large_m)
+        large_deg = float(cfg.localize_jump_large_deg)
+        if views:
+            large_m = min(large_m, cls.VIEWS_LARGE_M)
+            large_deg = min(large_deg, cls.VIEWS_LARGE_DEG)
+        return cls(
+            confirm_count=cfg.localize_jump_confirm_count,
+            agree_m=cfg.localize_jump_agree_m,
+            agree_deg=cfg.localize_jump_agree_deg,
+            large_m=large_m,
+            large_deg=large_deg,
+            views=views,
+            view_m=float(getattr(cfg, "localize_jump_view_m", 0.5)),
+            view_deg=float(getattr(cfg, "localize_jump_view_deg", 20.0)),
+        )
 
     def clear(self) -> None:
         self._pending = None
+        self._pending_from = None
+        self._seen_from = []
         self._count = 0
 
     def snapshot(self) -> dict:
@@ -61,11 +116,14 @@ class PoseJumpGate:
                 "y": self._pending.y,
                 "theta": self._pending.theta,
             }
-        return {
+        out = {
             "confirm_count": self._count,
             "confirm_needed": self.confirm_needed,
             "pending": pending,
         }
+        if self.views:
+            out["confirm_views"] = len(self._seen_from)
+        return out
 
     def evaluate(
         self,
@@ -73,12 +131,18 @@ class PoseJumpGate:
         candidate: conv.Pose2D,
         *,
         force: bool = False,
+        views: Optional[bool] = None,
     ) -> JumpDecision:
+        """``views`` overrides the gate's own setting for this check (startup
+        localization, where the robot's pose is a guess, passes False)."""
         shift_m = math.hypot(candidate.x - current.x, candidate.y - current.y)
         shift_deg = abs(
             math.degrees(conv.normalize_angle(candidate.theta - current.theta))
         )
         large = shift_m >= self.large_m or shift_deg >= self.large_deg
+        use_views = self.views if views is None else bool(views)
+        if use_views and large and not force and self.confirm_needed > 1:
+            return self._evaluate_views(current, candidate, shift_m, shift_deg)
 
         if force:
             self.clear()
@@ -144,6 +208,58 @@ class PoseJumpGate:
             shift_m=shift_m,
             shift_deg=shift_deg,
         )
+
+    def _evaluate_views(
+        self,
+        current: conv.Pose2D,
+        candidate: conv.Pose2D,
+        shift_m: float,
+        shift_deg: float,
+    ) -> JumpDecision:
+        agrees = False
+        if self._pending is not None and self._pending_from is not None:
+            # The correction asked for before, carried to where the robot is now.
+            correction = conv.compose_poses(
+                self._pending, conv.invert_pose(self._pending_from)
+            )
+            agrees = self._poses_agree(
+                candidate, conv.compose_poses(correction, current)
+            )
+        if agrees:
+            if all(not self._same_view(current, seen) for seen in self._seen_from):
+                self._seen_from.append(current)
+                self._count += 1
+        else:
+            self._seen_from = [current]
+            self._count = 1
+        self._pending = candidate
+        self._pending_from = current
+        if self._count >= self.confirm_needed:
+            self.clear()
+            return JumpDecision(
+                should_apply=True,
+                large_jump=True,
+                confirm_count=self.confirm_needed,
+                confirm_needed=self.confirm_needed,
+                status="apply_confirmed",
+                shift_m=shift_m,
+                shift_deg=shift_deg,
+            )
+        return JumpDecision(
+            should_apply=False,
+            large_jump=True,
+            confirm_count=self._count,
+            confirm_needed=self.confirm_needed,
+            status="awaiting_view",
+            shift_m=shift_m,
+            shift_deg=shift_deg,
+        )
+
+    def _same_view(self, a: conv.Pose2D, b: conv.Pose2D) -> bool:
+        if math.hypot(a.x - b.x, a.y - b.y) >= self.view_m:
+            return False
+        dyaw = abs(math.degrees(conv.normalize_angle(a.theta - b.theta)))
+        return dyaw < self.view_deg
 
     def _poses_agree(self, a: conv.Pose2D, b: conv.Pose2D) -> bool:
         if math.hypot(a.x - b.x, a.y - b.y) > self.agree_m:

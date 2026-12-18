@@ -239,3 +239,14 @@ def test_searches_that_place_nothing_come_less_often_until_the_robot_moves(tmp_p
     engine._paint_miss_travel_m += 1.2  # noqa: SLF001
     assert engine.recover_position_if_held() is not None
     assert engine.paint_hold()["recover"]["attempts"] == 3
+
+
+def test_a_trusted_movement_sensor_pose_is_not_searched_for(tmp_path):
+    """X2, mapping on lidar-inertial odometry: after 4 s of misses the search
+    moved a right pose 0.96 m onto a wrong patch of map, and nav drove on it."""
+    engine, _merged = _held_engine(tmp_path, held_s=10.0)
+    engine._trust_motion_pose = True  # noqa: SLF001
+
+    assert engine.recover_position_if_held() is None
+    assert _far(engine.get_pose(), SLIPPED) < 1e-9
+    assert engine.paint_hold()["recover"]["attempts"] == 0

@@ -205,6 +205,14 @@ class SlamService(SLAM):
         self._framesystem_gen = 0
         self._framesystem_raw_attrs: Optional[Mapping] = None
         self._builtin_sensors: Optional[BuiltinSensors] = None
+        # Recording what SLAM reads (``record``, ``record_start`` / ``record_stop``):
+        # None follows the config's ``record``; True / False, a DoCommand's
+        # choice, kept across config changes until ``record`` itself changes.
+        # A restart of the module forgets it.
+        self._record_choice: Optional[bool] = None
+        self._record_cfg: Optional[bool] = None
+        # The last recording that ended, for ``get_status``.
+        self._last_recording: Optional[dict] = None
 
     # -- registration --------------------------------------------------------
     @classmethod
@@ -257,13 +265,7 @@ class SlamService(SLAM):
             self._localizer = LocalizeWorker(
                 enabled=bool(cfg.localize_subprocess), logger=LOGGER
             )
-        self._pose_jump_gate = PoseJumpGate(
-            confirm_count=cfg.localize_jump_confirm_count,
-            agree_m=cfg.localize_jump_agree_m,
-            agree_deg=cfg.localize_jump_agree_deg,
-            large_m=cfg.localize_jump_large_m,
-            large_deg=cfg.localize_jump_large_deg,
-        )
+        self._pose_jump_gate = PoseJumpGate.for_config(cfg)
 
         self._base = cast(Base, dependencies[Base.get_resource_name(cfg.base)])
         if cfg.uses_sim():
@@ -314,7 +316,9 @@ class SlamService(SLAM):
             self._manager = None
         self._engine = None
         if self._builtin_sensors is not None:
+            self._end_recording(self._builtin_sensors)
             self._builtin_sensors.close()
+        record = self._want_recording(cfg)
 
         loop = asyncio.get_event_loop()
         sim_sensors = None
@@ -339,6 +343,7 @@ class SlamService(SLAM):
                 scan_max_age_s=float(cfg.scan_max_age_s or 2.0),
                 odom_reader=odom_reader,
                 lean_sensor=self._lean_sensor,
+                recorder=self._make_recorder(cfg) if record else None,
             )
             self._builtin_sensors = sensors
             if self._lidars_need_framesystem(attrs) and get_parent_robot() is not None:
@@ -885,11 +890,18 @@ class SlamService(SLAM):
         candidate: conv.Pose2D,
         *,
         force: bool = False,
+        views: Optional[bool] = None,
     ) -> JumpDecision:
-        """Shared gate for automatic large map jumps (manual / force bypasses)."""
+        """Shared gate for automatic large map jumps (manual / force bypasses).
+
+        ``views=False``: confirmations need not come from different places
+        (startup localization, where the robot's pose is only a guess).
+        """
         if current is None:
             current = conv.Pose2D(0.0, 0.0, 0.0)
-        return self._pose_jump_gate.evaluate(current, candidate, force=force)
+        return self._pose_jump_gate.evaluate(
+            current, candidate, force=force, views=views
+        )
 
     def _should_refuse_mid_nav_jump(
         self,
@@ -1411,7 +1423,11 @@ class SlamService(SLAM):
                 )
                 return False
             candidate = self._pose_from_mapping(pose_map)
-            decision = self._confirm_pose_jump(current, candidate, force=False)
+            # At startup the restored pose is a guess and the robot stands
+            # still: confirming from the same place is all there is.
+            decision = self._confirm_pose_jump(
+                current, candidate, force=False, views=False
+            )
             if not decision.should_apply:
                 LOGGER.info(
                     "startup parked refine: %.2f m / %.1f deg awaiting confirm %d/%d",
@@ -1481,6 +1497,84 @@ class SlamService(SLAM):
             post_apply_refine_options=post_apply_refine_options,
         )
 
+    @staticmethod
+    def _make_recorder(cfg):
+        """A ``SlamRecorder`` under ``record_dir``, or None when its folder cannot be made."""
+        from ..slam_builtin.recorder import SlamRecorder
+
+        root = cfg.recordings_dir()
+        try:
+            return SlamRecorder(
+                root,
+                config=cfg,
+                max_gb=cfg.record_max_gb,
+                min_free_gb=cfg.record_min_free_gb,
+                log=LOGGER.info,
+            )
+        except Exception as exc:  # noqa: BLE001 - SLAM runs without it
+            LOGGER.warning(f"not recording: could not start in {root}: {exc}")
+            return None
+
+    def _want_recording(self, cfg) -> bool:
+        """Whether SLAM records once configured with ``cfg``.
+
+        A ``record_start`` / ``record_stop`` holds across config changes, so
+        a setting changed mid-drive does not end the recording, until
+        ``record`` itself changes: then the config decides again.
+        """
+        if self._record_cfg is not None and bool(cfg.record) != self._record_cfg:
+            self._record_choice = None
+        self._record_cfg = bool(cfg.record)
+        if self._record_choice is not None:
+            return self._record_choice
+        return bool(cfg.record)
+
+    def _end_recording(self, sensors) -> Optional[dict]:
+        """Stop ``sensors``' recording, if any: its final status (kept for ``get_status``)."""
+        recorder = getattr(sensors, "recorder", None)
+        if recorder is None:
+            return None
+        sensors.recorder = None
+        recorder.close()
+        self._last_recording = recorder.status()
+        return self._last_recording
+
+    def _recording_status(self) -> dict:
+        recorder = getattr(self._builtin_sensors, "recorder", None)
+        if recorder is not None:
+            return recorder.status()
+        out = dict(self._last_recording or {"active": False})
+        out["active"] = False
+        return out
+
+    async def _cmd_record_start(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Record what SLAM reads, to a new folder under ``record_dir``, until ``record_stop``
+        or the module restarts."""
+        sensors = self._builtin_sensors
+        if sensors is None or self._cfg is None:
+            raise RuntimeError("record_start: no robot sensors to record (simulation?)")
+        self._record_choice = True
+        if getattr(sensors, "recorder", None) is None:
+            recorder = await asyncio.to_thread(self._make_recorder, self._cfg)
+            if recorder is None:
+                raise RuntimeError(
+                    f"record_start: could not record to {self._cfg.recordings_dir()}"
+                )
+            sensors.recorder = recorder
+        return {"recording": self._recording_status()}
+
+    async def _cmd_record_stop(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Stop recording; its folder and what it holds come back."""
+        self._record_choice = False
+        sensors = self._builtin_sensors
+        if sensors is not None and getattr(sensors, "recorder", None) is not None:
+            await asyncio.to_thread(self._end_recording, sensors)
+        return {"recording": self._recording_status()}
+
     def _make_typed_odom_reader(self):
         """Portable GetLinearVelocity / GetAngularVelocity reader for wheel odom."""
         if self._movement_sensor is None:
@@ -1494,6 +1588,7 @@ class SlamService(SLAM):
                 velocity_convention=self._cfg.base_velocity_convention,
                 sensor_velocity_convention=self._cfg.movement_sensor_velocity_convention,
                 still_gyro=bool(getattr(self._cfg, "gyro_still_bias", True)),
+                trust_pose=bool(getattr(self._cfg, "movement_sensor_pose", False)),
             ),
             logger=LOGGER,
         )
@@ -1825,6 +1920,19 @@ class SlamService(SLAM):
         fn = getattr(sensors, "lean_now", None)
         return fn() if callable(fn) else None
 
+    def pose_sensor_status(self) -> Optional[dict]:
+        """The trusted pose sensor's health (``movement_sensor_pose``), or ``None``.
+
+        ``state: lost`` means mapping holds painting and nav stops.
+        """
+        fn = getattr(self._builtin_sensors, "pose_sensor_status", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn()
+        except Exception:  # noqa: BLE001 - a status read never fails a caller
+            return None
+
     def slam_mode(self) -> Optional[str]:
         """Current SLAM mode without a DoCommand round-trip."""
         cfg = self._cfg
@@ -1889,6 +1997,8 @@ class SlamService(SLAM):
             "check_registry_access": self._cmd_check_registry_access,
             "set_map_registry": self._cmd_set_map_registry,
             "vision_status": self._cmd_vision_status,
+            "record_start": self._cmd_record_start,
+            "record_stop": self._cmd_record_stop,
         }
 
     async def do_command(
@@ -1962,6 +2072,10 @@ class SlamService(SLAM):
                     status["lean"] = lean_debug()
                 except Exception:  # noqa: BLE001
                     pass
+            pose_sensor = self.pose_sensor_status()
+            if pose_sensor is not None:
+                status["pose_sensor"] = pose_sensor
+            status["recording"] = self._recording_status()
             stamps = {}
             stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
             if callable(stamp_debug):
@@ -3460,6 +3574,7 @@ class SlamService(SLAM):
             self._manager.shutdown()
             self._manager = None
         if self._builtin_sensors is not None:
+            self._end_recording(self._builtin_sensors)
             self._builtin_sensors.close()
             self._builtin_sensors = None
 
