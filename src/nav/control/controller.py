@@ -77,6 +77,9 @@ class FollowerConfig:
     # slow tight arc, and a 45° trigger turned every corner into stop-spin-go.
     rotate_in_place_rad: float = math.radians(60.0)
     rotate_exit_rad: float = math.radians(25.0)
+    # Turn to the goal heading anywhere inside the XY tolerance, without
+    # creeping closer to the point first.
+    goal_spin_in_tolerance: bool = False
     rotate_vel_rad_s: float = 0.6
     # Curvature regulation: below this turn radius, scale v by r / r_min so the
     # robot slows into corners instead of carving them at cruise.
@@ -147,6 +150,7 @@ def _near_goal_command(
     bearing: float,
     dist: float,
     motion: SimpleMotionConfig,
+    spin_in_tolerance: bool = False,
 ) -> DriveCommand:
     """Hold / crawl near the goal without bearing-RIP oscillation.
 
@@ -168,6 +172,12 @@ def _near_goal_command(
     Inside ``xy_tolerance``, never pure-spin to face the *point* (that flip-flops
     with final-yaw spin). Soft-crawl or, when already close enough, spin for
     goal θ only.
+
+    ``spin_in_tolerance`` skips the soft crawl: anywhere inside ``xy_tolerance``
+    with the heading still off, spin for goal θ. The soft crawl needs a base
+    that can hold a few cm/s. One that lurches when it starts passes the point
+    on every crawl, so the bearing flips between ahead and behind and it
+    shuttles forward and back until the yaw align timeout, never turning.
     """
     xy_tol = motion.xy_tolerance_m
     yaw_tol = motion.yaw_tolerance_rad
@@ -254,7 +264,9 @@ def _near_goal_command(
     # Inside acceptance ball: soft-close XY, or hand off to final yaw once
     # close enough that another face-point spin would start the end wiggle.
     if dist <= xy_tol:
-        if abs(yaw_err) > yaw_tol and dist <= final_yaw_hand_off_m:
+        if abs(yaw_err) > yaw_tol and (
+            spin_in_tolerance or dist <= final_yaw_hand_off_m
+        ):
             return _spin_yaw()
         return _close_xy(soft=True)
 
@@ -630,6 +642,7 @@ def compute_follow_command(
             bearing=bearing,
             dist=dist,
             motion=motion,
+            spin_in_tolerance=cfg.goal_spin_in_tolerance,
         )
 
     # Intermediate pursuit target reached — not navigation complete.

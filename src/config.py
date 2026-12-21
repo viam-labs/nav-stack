@@ -678,6 +678,13 @@ class BuiltinNavConfig:
     # drives straight and turns again.
     rotate_in_place_rad: float = math.radians(60.0)
     rotate_exit_rad: float = math.radians(25.0)
+    # At the goal, turn to the goal heading as soon as the robot is inside
+    # ``xy_goal_tolerance``. Off, the robot first creeps to within half the
+    # tolerance of the point, forward or in reverse, and only then turns. A
+    # base that cannot hold a slow creep overshoots the point each way and
+    # shuttles back and forth without ever turning, so turn this on for one.
+    # The robot then stops wherever inside the tolerance it arrived.
+    goal_spin_in_tolerance: bool = False
     # Post-process global plans (shortcut + resample) before following.
     # Coarser densify: cell-scale jogs feed pure-pursuit κ flicker on straights.
     smooth_path: bool = True

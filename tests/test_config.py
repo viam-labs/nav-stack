@@ -693,6 +693,19 @@ def test_builtin_recovery_wait_defaults():
     assert tuned.builtin.recovery_wait_duration_s == pytest.approx(3.5)
 
 
+def test_builtin_goal_spin_in_tolerance():
+    cfg = NavConfig.from_dict({"slam_service": "slam", "base": "b"})
+    assert cfg.builtin.goal_spin_in_tolerance is False
+    tuned = NavConfig.from_dict(
+        {
+            "slam_service": "slam",
+            "base": "b",
+            "builtin": {"goal_spin_in_tolerance": True},
+        }
+    )
+    assert tuned.builtin.goal_spin_in_tolerance is True
+
+
 def test_builtin_rotate_in_place_thresholds():
     cfg = NavConfig.from_dict({"slam_service": "slam", "base": "b"})
     assert cfg.builtin.rotate_in_place_rad == pytest.approx(math.radians(60.0))

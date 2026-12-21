@@ -439,6 +439,13 @@ path ahead bears more than `builtin.rotate_in_place_rad` off the heading
 lower both, for example to 0.26 and 0.09, and it turns, drives straight and
 turns again.
 
+At the goal the robot creeps to within half of `xy_goal_tolerance` of the point,
+forward or in reverse, before it turns to the goal heading. A base that cannot
+hold a creep of a few cm/s passes the point each time and shuttles back and
+forth without turning. Set `builtin.goal_spin_in_tolerance` to `true` for such a
+base: it then turns to the goal heading as soon as it is inside
+`xy_goal_tolerance`, and stops wherever inside it it arrived.
+
 #### Bases that move sideways
 
 `kinematics` says which velocity commands the base accepts, not what its
