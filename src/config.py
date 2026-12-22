@@ -88,11 +88,27 @@ def _lean_sensor_mount(value) -> Optional[Tuple[float, float, float]]:
 
 
 def _heading_recover_max_deg(value) -> float:
-    """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
+    """``heading_recover_max_deg`` in [0, 180]; 180 searches the whole circle, 0 is off."""
     deg = float(value)
-    if not 0.0 < deg <= 180.0:
-        raise ValueError("heading_recover_max_deg must be above 0 and at most 180")
+    if not 0.0 <= deg <= 180.0:
+        raise ValueError("heading_recover_max_deg must be from 0 to 180")
     return deg
+
+
+def _record_dir(value) -> Optional[str]:
+    """``record_dir``: a folder path, or None (empty means none)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("record_dir must be a folder path")
+    return value.strip() or None
+
+
+def _record_gb(name: str, value, *, above_zero: bool = False) -> float:
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0 or (above_zero and out == 0.0):
+        raise ValueError(f"{name} must be {'above' if above_zero else 'at least'} 0")
+    return out
 
 
 def default_lidar_shm_name(component_name: str) -> str:
@@ -1017,12 +1033,31 @@ class SlamConfig:
     # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
     # of degrees off after a spin. Lower it for a narrow lidar on a robot with
     # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
-    # away and mapping never recovered.
+    # away and mapping never recovered. 0 turns heading recovery off.
     heading_recover_max_deg: float = 180.0
+    # With lidars at more than one height (or one 3D lidar cut into bands),
+    # nudge each painted scan a few centimeters to where its best height's
+    # walls sit on the map. Off: paint where the pose says (a scan whose walls
+    # miss the map is still refused). Turn it off when lidar odometry tracks
+    # well and the map is thin: on an AgiBot X2 recording (100-degree view)
+    # the nudges fit sparse walls to the wrong place and smeared the map.
+    paint_polish: bool = True
     # Ask polled lidars for when each cloud was measured (GetPointCloud
     # ``extra.stamp``) and time scans by it instead of by the read. Drivers
     # that do not stamp are unaffected.
     lidar_capture_stamps: bool = True
+    # Record what SLAM reads (each lidar's clouds as sent, odometry, the lean
+    # sensor, SLAM's pose), to replay the drive later
+    # (``slam_builtin/recorder.py``, ``tools/navstack_recording.py``):
+    # ``record`` true records whenever SLAM runs; the ``record_start`` /
+    # ``record_stop`` DoCommands turn it on or off until the module restarts.
+    # Each recording is a new folder under ``record_dir`` (default:
+    # ``recordings`` beside ``maps_dir``). It stops by itself at
+    # ``record_max_gb`` or when the disk has under ``record_min_free_gb`` free.
+    record: bool = False
+    record_dir: Optional[str] = None
+    record_max_gb: float = 20.0
+    record_min_free_gb: float = 5.0
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -1173,6 +1208,11 @@ class SlamConfig:
     # base's (an AgiBot X2's leg odometry reports +x forward; its base drives on
     # linear.y). Empty: the same as ``base_velocity_convention``.
     movement_sensor_velocity_convention: str = ""
+    # Take the movement sensor's own pose (GetPosition, its latitude/longitude
+    # carrying map y/x, and GetOrientation's heading) instead of adding up its
+    # velocities: for a sensor that is odometry already, such as lidar-inertial
+    # odometry (viam:agibot:x2-lio). Off: velocities, as for wheels and legs.
+    movement_sensor_pose: bool = False
     map: MapSettings = field(default_factory=MapSettings)
     slam_params: Mapping = field(default_factory=dict)
     # Automatically run global_localize shortly after starting in localizing mode.
@@ -1274,6 +1314,12 @@ class SlamConfig:
     localize_jump_agree_deg: float = 15.0
     localize_jump_large_m: float = 0.75
     localize_jump_large_deg: float = 25.0
+    # With ``movement_sensor_pose``: a jump from the periodic relocalize or
+    # the mapping revisit check counts its confirmations only from places at
+    # least this far apart or turned this much from each other (and a jump
+    # needs confirming from 0.5 m / 10 degrees, below the large_* above).
+    localize_jump_view_m: float = 0.5
+    localize_jump_view_deg: float = 20.0
     # While a goal is active, never apply (even with ``apply: true``) a jump
     # past this size. Matches ``nav_loc_refine_apply_max_*`` — hallway-scale
     # snaps stay ``refused_large`` so nav can stop / refine / abort instead.
@@ -1687,7 +1733,16 @@ class SlamConfig:
             "heading_recover_max_deg": _heading_recover_max_deg(
                 d.get("heading_recover_max_deg", 180.0)
             ),
+            "paint_polish": bool(d.get("paint_polish", True)),
             "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
+            "record": bool(d.get("record", False)),
+            "record_dir": _record_dir(d.get("record_dir")),
+            "record_max_gb": _record_gb(
+                "record_max_gb", d.get("record_max_gb", 20.0), above_zero=True
+            ),
+            "record_min_free_gb": _record_gb(
+                "record_min_free_gb", d.get("record_min_free_gb", 5.0)
+            ),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,
@@ -1701,6 +1756,7 @@ class SlamConfig:
             "map_health_auto_clear": map_health_auto_clear,
             "base_velocity_convention": convention,
             "movement_sensor_velocity_convention": sensor_convention,
+            "movement_sensor_pose": bool(d.get("movement_sensor_pose", False)),
             "map": MapSettings.from_dict(stb_raw),
             "slam_params": slam_params_raw,
             # Sim seeds SLAM pose from sim.seed_*; startup global_localize is
@@ -1778,6 +1834,15 @@ class SlamConfig:
 
     def uses_sim(self) -> bool:
         return bool(self.sim.enabled)
+
+    def recordings_dir(self) -> str:
+        """Where recordings go: ``record_dir``, else ``recordings`` beside ``maps_dir``."""
+        if self.record_dir:
+            return self.record_dir
+        import os
+
+        maps = os.path.normpath(os.path.expanduser(self.maps_dir))
+        return os.path.join(os.path.dirname(maps), "recordings")
 
     def slam_lidars(self) -> List[LidarConfig]:
         """Lidars used for SLAM matching/mapping (excludes ``obstacles_only``)."""

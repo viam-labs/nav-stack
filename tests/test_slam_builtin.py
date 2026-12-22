@@ -2027,6 +2027,59 @@ def test_mapping_does_not_paint_a_scan_that_misses_every_heading(
     assert engine._heading_recovers == 0  # noqa: SLF001
 
 
+def test_mapping_on_a_trusted_movement_sensor_pose_paints_a_scan_that_misses(
+    tmp_path: Path, monkeypatch
+):
+    """The fit check guards the map against a pose that slipped. A lidar-inertial
+    odometry's does not, and on an X2 the check refused 1,700 scans to 320
+    painted: its narrow, swaying lidar puts a fifth of each scan in empty space
+    even at the true pose."""
+    import src.slam_builtin.engine as engine_mod
+
+    cfg = SlamConfig.from_dict(
+        {
+            "base": "b",
+            "lidar": "front",
+            "maps_dir": str(tmp_path),
+            "mode": "mapping",
+            "movement_sensor_pose": True,
+        }
+    )
+    clock = {"t": 100.0}
+    monkeypatch.setattr(engine_mod.time, "monotonic", lambda: clock["t"])
+    pose = {"p": conv.Pose2D(0.0, 0.0, 0.0)}
+    use_junk = {"v": False}
+
+    class _Sensors(_FakeSensors):
+        def get_scan(self, max_age_s: float = 2.0, *, fresh: bool = False):
+            if use_junk["v"]:
+                n = 72
+                return conv.LaserScan2D(
+                    ranges=np.full(n, 0.35, dtype=float),
+                    angle_min=-math.pi,
+                    angle_increment=2 * math.pi / n,
+                    range_min=0.1,
+                    range_max=10.0,
+                )
+            return _room_scan(pose["p"])
+
+        def get_odom(self):
+            p = pose["p"]
+            return conv.OdomReading(0.0, 0.0, 0.0, pose=p, heading_rad=p.theta)
+
+    engine = BuiltinSlamEngine(cfg, _Sensors(), MapStore(str(tmp_path)), rate_hz=10.0)  # type: ignore[arg-type]
+    engine._tick()  # noqa: SLF001
+    assert engine._updates == 1  # noqa: SLF001
+    clock["t"] += 10.0
+    pose["p"] = conv.Pose2D(0.4, 0.0, 0.0)
+    use_junk["v"] = True
+    engine._tick()  # noqa: SLF001
+    # The same scan the test above refuses is painted, where the odometry has it.
+    assert engine._updates == 2  # noqa: SLF001
+    assert engine._insert_skips_unmatched == 0  # noqa: SLF001
+    assert engine.get_pose() == conv.Pose2D(0.4, 0.0, 0.0)
+
+
 def test_spin_is_painted_at_the_heading_that_matches(tmp_path: Path):
     cfg = SlamConfig.from_dict(
         {"base": "b", "lidar": "front", "maps_dir": str(tmp_path), "mode": "mapping"}

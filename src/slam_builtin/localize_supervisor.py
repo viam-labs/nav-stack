@@ -29,6 +29,18 @@ from ..nav.localize.pose_jump_gate import (
 LOGGER = getLogger(__name__)
 
 
+def _awaiting_status(decision) -> str:
+    """The check's status while a jump waits: awaiting_view keeps the pose
+    trusted (see PoseJumpGate)."""
+    return "awaiting_view" if decision.status == "awaiting_view" else "awaiting_confirm"
+
+
+def _awaiting_words(decision) -> str:
+    if decision.status == "awaiting_view":
+        return "awaiting a confirmation from another view"
+    return "awaiting confirm"
+
+
 class LocalizeSupervisor:
     """Refine / recover / global-localize cycles for one SlamService host."""
 
@@ -405,13 +417,14 @@ class LocalizeSupervisor:
             )
             out.update(self.host._jump_decision_dict(decision))
             if not decision.should_apply:
-                out["status"] = "awaiting_confirm"
+                out["status"] = _awaiting_status(decision)
                 out["corrected"] = False
                 LOGGER.info(
-                    "mapping revisit: large jump %.2f m / %.1f deg awaiting "
-                    "confirm %d/%d (score=%.2f)",
+                    "mapping revisit: large jump %.2f m / %.1f deg %s %d/%d "
+                    "(score=%.2f)",
                     decision.shift_m,
                     decision.shift_deg,
+                    _awaiting_words(decision),
                     decision.confirm_count,
                     decision.confirm_needed,
                     score,
@@ -1325,13 +1338,14 @@ class LocalizeSupervisor:
             )
             result.update(self.host._jump_decision_dict(decision))
             if not decision.should_apply:
-                result["status"] = "awaiting_confirm"
+                result["status"] = _awaiting_status(decision)
                 result["corrected"] = False
                 LOGGER.info(
-                    "periodic relocalize: large jump %.2f m / %.1f deg awaiting "
-                    "confirm %d/%d (score=%.2f prior=%s)",
+                    "periodic relocalize: large jump %.2f m / %.1f deg %s "
+                    "%d/%d (score=%.2f prior=%s)",
                     decision.shift_m,
                     decision.shift_deg,
+                    _awaiting_words(decision),
                     decision.confirm_count,
                     decision.confirm_needed,
                     score,
@@ -1545,7 +1559,11 @@ class LocalizeSupervisor:
             mgr = self.host._manager
             current = mgr.get_pose_in_map() if mgr is not None else None
             candidate = self.host._pose_from_mapping(pose_map)
-            decision = self.host._confirm_pose_jump(current, candidate, force=False)
+            # The pose before startup localization is a guess: confirmations
+            # from the same place are all there is.
+            decision = self.host._confirm_pose_jump(
+                current, candidate, force=False, views=False
+            )
             if not decision.should_apply:
                 LOGGER.info(
                     "startup global_localize: large jump %.2f m awaiting confirm %d/%d",

@@ -86,6 +86,25 @@ def _ov_roll_pitch(oz: float, theta_rad: float) -> Tuple[float, float]:
     return math.atan2(r21, ca), -math.asin(max(-1.0, min(1.0, r20)))
 
 
+def _ov_yaw(ox: float, oy: float, oz: float, theta_rad: float) -> float:
+    """Yaw (Z-Y-X Euler, radians) of a unit Viam orientation vector.
+
+    The heading of ``Rz(lon) Ry(lat) Rz(theta)``: about ``lon + theta`` for a
+    small tilt, not ``theta``. ``theta`` alone is the heading only for a level
+    pose; on an AgiBot X2 leaning 7° toward ``lon`` = 130°, its lidar-inertial
+    odometry's 159° heading read as 29°. Viam takes ``lon`` as 0 within 1e-4
+    of straight up (rdk ``OrientationVector.ToQuat``), and so does this.
+    """
+    lat = math.acos(max(-1.0, min(1.0, oz)))
+    lon = math.atan2(oy, ox) if 1.0 - abs(oz) > 1e-4 else 0.0
+    cl, sl = math.cos(lon), math.sin(lon)
+    ct, st = math.cos(theta_rad), math.sin(theta_rad)
+    clat = math.cos(lat)
+    r00 = cl * clat * ct - sl * st
+    r10 = sl * clat * ct + cl * st
+    return math.atan2(r10, r00)
+
+
 def orientation_vector_to_rpy(
     o_x: float,
     o_y: float,
@@ -108,14 +127,13 @@ def orientation_vector_to_rpy(
     oz_n = oz / axis_norm
     lateral = math.sqrt(ox * ox + oy * oy) / axis_norm
     if abs(oz_n) >= 0.9 and lateral <= 0.35:
-        yaw = theta_rad if oz_n >= 0.0 else -theta_rad
         if oz_n < 0.0:
             # Upside down: ``apply_sensor_upside_down`` corrects the rest.
-            return 0.0, 0.0, normalize_angle(yaw)
+            return 0.0, 0.0, normalize_angle(-theta_rad)
         # The tilt is real, though: an AgiBot X2 stands 5° nose-down, and a
         # zero here left it unleveled and gravity in its IMU's accel.
         roll, pitch = _ov_roll_pitch(oz_n, theta_rad)
-        return roll, pitch, normalize_angle(yaw)
+        return roll, pitch, _ov_yaw(ox / axis_norm, oy / axis_norm, oz_n, theta_rad)
 
     from viam.proto.common import Orientation
     from viam.spatialmath import OrientationVector
