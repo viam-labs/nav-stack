@@ -70,7 +70,7 @@ async def read_point_cloud(
         return await cam.get_point_cloud(timeout=timeout)
     try:
         data = await cam.get_point_cloud(timeout=timeout, extra=extra)
-    except (asyncio.CancelledError, TimeoutError):
+    except (asyncio.CancelledError, asyncio.TimeoutError, TimeoutError):
         raise
     except Exception as exc:  # noqa: BLE001
         data = await cam.get_point_cloud(timeout=timeout)
