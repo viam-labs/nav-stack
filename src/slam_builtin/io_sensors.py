@@ -236,7 +236,7 @@ class BuiltinSensors:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return fut.result(timeout=timeout)
-        except TimeoutError:
+        except concurrent.futures.TimeoutError:
             fut.cancel()
             raise
 
@@ -672,7 +672,7 @@ class BuiltinSensors:
         )
         try:
             return fut.result(timeout=self._LIDAR_PROBE_WAIT_S)
-        except TimeoutError:
+        except concurrent.futures.TimeoutError:
             _abandon_future(fut)
             return None
         except Exception:  # noqa: BLE001
@@ -724,7 +724,11 @@ class BuiltinSensors:
             return got
         try:
             fut.result(timeout=self._LIDAR_RPC_WAIT_S)
-        except TimeoutError:
+        except concurrent.futures.TimeoutError:
+            # Not the builtin TimeoutError before Python 3.11. Caught as that
+            # on a D2 Max (Python 3.10), this timeout fell to the branch
+            # below: the read was forgotten, each turn sent another, and no
+            # scan ever arrived.
             self._lidar_pending.update(names)
             return {}
         except Exception:  # noqa: BLE001

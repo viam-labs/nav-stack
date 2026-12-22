@@ -286,7 +286,7 @@ class ViamWorldIO:
         fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
         try:
             return fut.result(timeout=timeout)
-        except TimeoutError as exc:
+        except concurrent.futures.TimeoutError as exc:
             fut.cancel()
             # concurrent.futures.TimeoutError has empty str(); make it actionable.
             raise TimeoutError(f"Viam IO timed out after {timeout:.1f}s") from exc
@@ -1120,7 +1120,7 @@ class ViamWorldIO:
             return
         try:
             fut.result(timeout=self._LIDAR_RPC_WAIT_S)
-        except TimeoutError:
+        except concurrent.futures.TimeoutError:
             return
         except Exception:  # noqa: BLE001
             self._lidar_read = None
