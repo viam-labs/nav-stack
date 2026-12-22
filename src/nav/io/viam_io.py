@@ -156,6 +156,13 @@ class ViamWorldIO:
         # The robot's arms and attachments past the base (``robot_body``), set
         # by the navigation service; the guard reads its parts every tick.
         self.robot_body = None
+        # ``(vx, vy, vtheta) -> (vx, vy, vtheta)``: the twist as the safety
+        # sensor's arc allows it (``safety_arc_deg``), set by the navigation
+        # service. None: no such limit.
+        self.safety_limit: Optional[
+            Callable[[float, float, float], Tuple[float, float, float]]
+        ] = None
+        self._safety_limit_failed = False
         # Prefer in-process SLAM engine reads over gRPC GetPosition/get_grid.
         # Same-module dependency RPCs share the module event loop with the nav
         # worker's run_coroutine_threadsafe waits and can return the SLAM API's
@@ -1293,6 +1300,48 @@ class ViamWorldIO:
         span = self._POSE_STALE_STOP_S - self._POSE_STALE_SLOW_S
         return max(0.0, (self._POSE_STALE_STOP_S - age) / span), age
 
+    def limit_to_safety_arc(
+        self, vx: float, vy: float, vtheta: float
+    ) -> Tuple[float, float, float]:
+        """The twist as the safety sensor's arc allows it; as given without one.
+
+        A limit that cannot be worked out stops the robot: driving on without
+        it would be driving unlimited.
+        """
+        limit = self.safety_limit
+        if limit is None or (vx, vy, vtheta) == (0.0, 0.0, 0.0):
+            return vx, vy, vtheta
+        try:
+            out = limit(vx, vy, vtheta)
+            self._safety_limit_failed = False
+            return out
+        except Exception as exc:  # noqa: BLE001 - stop instead of driving unlimited
+            if not self._safety_limit_failed:
+                self._safety_limit_failed = True
+                self._log(
+                    "safety arc limit failed, stopping the base: "
+                    f"{str(exc).strip() or type(exc).__name__}"
+                )
+            return 0.0, 0.0, 0.0
+
+    def _safety_limited(
+        self, vx: float, vy: float, vtheta: float
+    ) -> Tuple[float, float, float]:
+        """The last word before the base: the arc's limit on what will be sent.
+
+        Slowing a command can drop part of it under the base's deadband, and
+        what the sanitizer then makes of it (a spin, a straight drive) moves
+        the body differently, so that is limited again. The limit is always
+        the last step.
+        """
+        out = self.limit_to_safety_arc(vx, vy, vtheta)
+        if out == (vx, vy, vtheta):
+            return out
+        snapped = _sanitize_base_cmd(*out, min_turn_radius_m=self._min_turn_radius_m)
+        if snapped != out:
+            out = self.limit_to_safety_arc(*snapped)
+        return out
+
     def set_velocity(self, vx: float, vy: float, vtheta: float) -> None:
         with self._drive_lock:
             self._set_velocity_locked(vx, vy, vtheta)
@@ -1311,6 +1360,9 @@ class ViamWorldIO:
         scale, pose_age = self._stale_pose_scale()
         if scale < 1.0:
             vx, vy, vtheta = vx * scale, vy * scale, vtheta * scale
+        wanted = (vx, vy, vtheta)
+        vx, vy, vtheta = self._safety_limited(vx, vy, vtheta)
+        arc_limited = (vx, vy, vtheta) != wanted
         self._note_command(moves=(vx, vy, vtheta) != (0.0, 0.0, 0.0))
         lx_mm, ly_mm, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, self._convention
@@ -1330,6 +1382,8 @@ class ViamWorldIO:
             intent["pose_age_s"] = round(float(pose_age), 3)
         if scale < 1.0:
             intent["stale_pose_scale"] = round(scale, 3)
+        if arc_limited:
+            intent["safety_arc_limited"] = True
         desired = (vx, vy, vtheta)
         now = time.monotonic()
         if (
@@ -1358,23 +1412,33 @@ class ViamWorldIO:
                 except Exception as exc:  # noqa: BLE001
                     if not _is_near_zero_rpm_error(exc):
                         raise
+                # A retry drives a different twist, so the safety arc's limit
+                # is taken again on it.
                 if vx > 0.0 and abs(vtheta) >= 0.08:
-                    vx_retry = max(vx, 0.06 + 0.32 * abs(vtheta))
-                    lx_mm_r, ly_mm_r, _ = body_twist_to_viam_set_velocity(
-                        vx_retry, vy, vtheta, self._convention
+                    vx_retry, vy_r, vtheta_r = self.limit_to_safety_arc(
+                        max(vx, 0.06 + 0.32 * abs(vtheta)), vy, vtheta
+                    )
+                    lx_mm_r, ly_mm_r, ang_deg_s_r = body_twist_to_viam_set_velocity(
+                        vx_retry, vy_r, vtheta_r, self._convention
                     )
                     intent["retry"] = {"kind": "widen_arc", "body_vx_mps": vx_retry}
                     intent["viam_linear_x_mm_s"] = lx_mm_r
                     intent["viam_linear_y_mm_s"] = ly_mm_r
+                    intent["viam_angular_z_deg_s"] = ang_deg_s_r
                     await self._base.set_velocity(
                         linear=Vector3(x=lx_mm_r, y=ly_mm_r, z=0.0),
-                        angular=Vector3(x=0.0, y=0.0, z=ang_deg_s),
+                        angular=Vector3(x=0.0, y=0.0, z=ang_deg_s_r),
                     )
                 elif vx == 0.0 and abs(vtheta) >= 0.15:
+                    _, _, vtheta_r = self.limit_to_safety_arc(0.0, 0.0, vtheta)
+                    ang_deg_s_r = body_twist_to_viam_set_velocity(
+                        0.0, 0.0, vtheta_r, self._convention
+                    )[2]
                     intent["retry"] = {"kind": "spin"}
+                    intent["viam_angular_z_deg_s"] = ang_deg_s_r
                     await self._base.set_velocity(
                         linear=Vector3(x=0.0, y=0.0, z=0.0),
-                        angular=Vector3(x=0.0, y=0.0, z=ang_deg_s),
+                        angular=Vector3(x=0.0, y=0.0, z=ang_deg_s_r),
                     )
                 else:
                     intent["retry"] = {"kind": "stop"}

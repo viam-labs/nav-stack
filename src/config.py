@@ -478,6 +478,36 @@ def _optional_positive(value) -> Optional[float]:
     return parsed if parsed > 0.0 else None
 
 
+def _safety_arc_overrides(d: Mapping) -> Dict[str, Any]:
+    """Parse the ``safety_arc_*`` attributes; a bad one is refused, never ignored.
+
+    A limit that quietly fell back to "off" would let the robot reverse at
+    full speed with nobody the wiser.
+    """
+    out: Dict[str, Any] = {}
+    ranges = {
+        "safety_arc_deg": (0.0, 360.0, "0 to 360 degrees"),
+        "safety_arc_center_deg": (-180.0, 180.0, "-180 to 180 degrees"),
+        "safety_arc_outside_max_velocity": (0.0, math.inf, ">= 0 m/s"),
+    }
+    for key, (low, high, wanted) in ranges.items():
+        raw = d.get(key)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = math.nan
+        if (
+            isinstance(raw, bool)
+            or not math.isfinite(value)
+            or not low <= value <= high
+        ):
+            raise ValueError(f"{key} must be {wanted}, got {raw!r}")
+        out[key] = value
+    return out
+
+
 @dataclass(frozen=True)
 class Footprint:
     """Robot body on the floor (metres, +X forward). Unknown sides are ``None``."""
@@ -1872,6 +1902,16 @@ class NavConfig:
     # a goal pose is parked on precisely. 0 turns sliding off.
     slide_max_m: float = 1.0
     max_vel_theta: float = 1.5  # rad/s
+    # A certified safety sensor covers an arc of travel directions this wide
+    # (degrees), centered ``safety_arc_center_deg`` from straight ahead
+    # (positive to the left). Any point of the body, arms included, that moves
+    # in a direction outside the arc is held to
+    # ``safety_arc_outside_max_velocity`` (m/s): reversing, sliding sideways
+    # and the corners' swing in a turn (``nav/motion/safety_arc``). Unset, there
+    # is no such limit; ``0`` means no direction is covered.
+    safety_arc_deg: Optional[float] = None
+    safety_arc_center_deg: float = 0.0
+    safety_arc_outside_max_velocity: float = 0.3
     acc_lim_x: float = 1.0
     acc_lim_theta: float = 2.0
     # Soft-inflation band width *past* the hard clearance (additive).
@@ -2003,11 +2043,24 @@ class NavConfig:
                     f"got {d['cmd_vel_timeout']!r}"
                 )
             overrides["cmd_vel_timeout"] = timeout
+        overrides.update(_safety_arc_overrides(d))
         return _dataclass_from_dict(cls, d, overrides=overrides)
 
     def moves_sideways(self) -> bool:
         """Whether nav may command this base sideways (``crab`` or ``omni``)."""
         return self.kinematics in SIDEWAYS_KINEMATICS and self.max_vel_y > 0.0
+
+    def safety_arc(self):
+        """The safety sensor's arc and the limit outside it; None when not set."""
+        if self.safety_arc_deg is None:
+            return None
+        from .nav.motion.safety_arc import SafetyArc
+
+        return SafetyArc(
+            width_deg=float(self.safety_arc_deg),
+            center_deg=float(self.safety_arc_center_deg),
+            outside_max_mps=float(self.safety_arc_outside_max_velocity),
+        )
 
     def inscribed_radius_m(self) -> float:
         """Body half-width (or ``robot_radius``): the physical driving radius."""

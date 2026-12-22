@@ -276,6 +276,7 @@ were at the table's height.
 | `max_linear_velocity` | Nav | Forward/backward speed cap in m/s (default `0.6`). This is along the base's forward axis whatever its frame convention — Viam `linear.y` on a standard Y-forward base. Every navigation command, including backups and the simple `go_to_*` commands, is clamped to it. Legacy name `max_vel_x` is still accepted; `max_linear_velocity` wins if both are set |
 | `robot_radius`, `max_vel_theta`, … | Nav | Top-level footprint / velocity limits. Without a rectangular footprint, `robot_radius` sizes the collision guard's body (a `2 × robot_radius` square), and the live "path blocked" check samples a 0.10 m band around the route |
 | `kinematics`, `max_vel_y`, `slide_max_m`, `min_turning_radius_m` | Nav | How the base moves: `differential` (default), `crab`, `omni` or `ackermann`, with the sideways speed cap, how far from the goal a sideways base slides instead of turning, and a car's tightest turn. See [Bases that move sideways](#bases-that-move-sideways) |
+| `safety_arc_deg`, `safety_arc_center_deg`, `safety_arc_outside_max_velocity` | Nav | For a robot whose certified safety sensor covers only part of the way around it: the width of the arc of travel directions the sensor covers, where the arc's center points, and the top speed (default `0.3` m/s) of any part of the body moving in a direction outside the arc. Unset, there is no such limit. See [Speed outside a safety sensor's arc](#speed-outside-a-safety-sensors-arc) |
 | `clearance_m` | Nav | **Hard buffer past the body, on each side** (default `0.2` m). Same inscribed radius for the global planner costmap and the local costmap: half-width (or `robot_radius`) + `clearance_m`. Soft inflation, if any, starts outside this. Set `0` for a body-only hard disk |
 | `inflation_margin_m` | Nav | Optional soft-cost band **past the hard clearance** (additive). E.g. a 0.295 m half-width with `clearance_m: 0.2` and `inflation_margin_m: 0.05` is hard out to 0.495 m and soft out to 0.545 m |
 | `local_inflation_margin_m` | Nav | Extra soft band past the hard clearance for **live scan hits** in the rolling local costmap (additive). Unset means live hits are hard-clearance only |
@@ -476,6 +477,53 @@ A `crab` or `omni` base uses sideways motion in two places:
 The collision guard checks every slide against the full footprint, including
 arms and other parts that reach past the base. Nav sends sideways velocity as
 Viam `linear.x`, positive to the robot's right.
+
+#### Speed outside a safety sensor's arc
+
+A robot certified with a personnel-detection sensor may move at full speed
+only toward what that sensor covers. A sensor rated to detect a person within
+80° of straight ahead covers a 160° arc; reversing, sliding sideways and
+whatever swings out in a turn are outside it and have to stay slow. Three
+attributes tell nav about the arc:
+
+| Attribute | Meaning | Default |
+|---|---|---|
+| `safety_arc_deg` | Width, in degrees, of the arc of travel directions the sensor covers (`0` to `360`; `0` means no direction is covered) | unset: no limit |
+| `safety_arc_center_deg` | Where the middle of the arc points, in degrees from straight ahead, positive to the left (`-180` to `180`) | `0` |
+| `safety_arc_outside_max_velocity` | Top speed, in m/s, of any part of the body moving in a direction outside the arc | `0.3` |
+
+```json
+"safety_arc_deg": 160
+```
+
+With that setting:
+
+- **Inside the arc** (straight ahead and up to 80° to either side) speed is
+  capped by `max_linear_velocity` as before. Set that to the speed the safety
+  system was validated for.
+- **Reversing and sliding sideways** are held to 0.3 m/s.
+- **Turning is limited by the body's size.** In a turn each point of the
+  body's outline moves its own way, and some move in directions outside the
+  arc: in a turn in place one front corner swings forward, the other
+  backward. The turn rate is held so the fastest such point stays at
+  0.3 m/s. A 0.6 × 0.5 m base, whose corners are 0.39 m from its center,
+  turns in place at up to 0.77 rad/s. Arms and attachments that reach past
+  the base count too, and slow a turn more. At startup the service logs the
+  turn-in-place limit for the base alone.
+- **A command over the limit is slowed as a whole** (forward, sideways and
+  turn together), so the robot follows the same path more slowly.
+
+The limit applies to every command nav sends the base: navigation, including
+backups, recoveries and slides, the simple `go_to_*` commands and
+`test_drive`. While it is slowing navigation, the status `progress` carries
+`safety_arc_limited: true`. A setting nav cannot read is a configuration
+error, never a missing limit, and a limit that cannot be worked out stops
+the base.
+
+Take the arc's width and the speed from the robot's own safety assessment.
+This keeps nav inside the safety system's limits so that system does not have
+to stop the robot; nav itself is not safety-rated, and the certified system
+must still enforce its limits.
 
 ### Navigation with an external SLAM service
 

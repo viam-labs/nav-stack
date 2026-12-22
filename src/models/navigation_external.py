@@ -190,6 +190,8 @@ class ExternalNavigationService(NavServiceBase):
             cmd_timeout_s=float(ext.nav.cmd_vel_timeout),
             logger=lambda m: LOGGER.info(m),
         )
+        world.safety_limit = self._limit_to_safety_arc
+        self._log_safety_arc(ext.nav)
         navigator = make_builtin_navigator(
             world, ext.nav, logger=lambda m: LOGGER.info(m)
         )

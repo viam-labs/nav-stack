@@ -301,6 +301,8 @@ class NavigationService(NavServiceBase):
             logger=lambda m: LOGGER.info(m),
         )
         self._attach_robot_body(cfg, attrs, world, slam_rt, loop)
+        world.safety_limit = self._limit_to_safety_arc
+        self._log_safety_arc(cfg)
         navigator = make_builtin_navigator(world, cfg, logger=lambda m: LOGGER.info(m))
         host = BuiltinNavHost(navigator, world, viz, nav_cfg=cfg)
         self._nav_host = host

@@ -17,7 +17,7 @@ import math
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from google.protobuf.timestamp_pb2 import Timestamp
 from grpclib.const import Status
@@ -53,6 +53,7 @@ from ..config import NavConfig, body_twist_to_viam_set_velocity
 from ..geom import conversions as conv
 from ..nav.motion.base_envelope import limit_to_turn_radius
 from ..nav.motion.motion_summary import summarize_nav_motion
+from ..nav.motion.safety_arc import body_rects, limit_twist, turn_in_place_max_rad_s
 from ..nav.motion.simple_motion import (
     ObstacleConfig,
     SimpleMotionCanceled,
@@ -2190,6 +2191,46 @@ class NavServiceBase(NavigationApi, Navigation):
         if was_active:
             self._simple_nav_status = {"state": "canceled", "motion": "simple"}
 
+    def _limit_to_safety_arc(
+        self, vx: float, vy: float, vtheta: float
+    ) -> Tuple[float, float, float]:
+        """The twist as the safety sensor's arc allows it (``safety_arc_deg``).
+
+        Every command this service sends the base passes through here: the
+        navigator's (as the world's ``safety_limit``), simple ``go_to_*``
+        motion and ``test_drive``. The body is read as it is now, so a
+        footprint from the frame system and an arm that has moved both count.
+        """
+        cfg = self._cfg
+        arc = cfg.safety_arc() if cfg is not None else None
+        if arc is None:
+            return vx, vy, vtheta
+        rects = body_rects(
+            cfg.nose_offset_m(),
+            cfg.inscribed_radius_m(),
+            getattr(self, "_robot_body", None),
+        )
+        return limit_twist(vx, vy, vtheta, arc, rects)
+
+    def _log_safety_arc(self, cfg: NavConfig) -> None:
+        """Say once, at configure time, what the arc's limit means for this body."""
+        arc = cfg.safety_arc()
+        if arc is None:
+            return
+        turn = turn_in_place_max_rad_s(
+            arc, body_rects(cfg.nose_offset_m(), cfg.inscribed_radius_m())
+        )
+        LOGGER.info(
+            "safety arc: %.0f deg wide, centered %.0f deg from straight ahead; "
+            "at most %.2f m/s outside it%s",
+            arc.width_deg,
+            arc.center_deg,
+            arc.outside_max_mps,
+            ""
+            if turn is None
+            else f" (a turn in place at most {turn:.2f} rad/s for the base alone)",
+        )
+
     async def _stop_base(self) -> None:
         base = self._base
         if base is None:
@@ -2225,6 +2266,7 @@ class NavServiceBase(NavigationApi, Navigation):
         duration_s = max(0.1, min(float(command.get("duration_s", 1.5)), 5.0))
         radius = self._cfg.min_turning_radius_m if self._cfg is not None else None
         vx, vy, vtheta = limit_to_turn_radius(vx, vy, vtheta, min_turn_radius_m=radius)
+        vx, vy, vtheta = self._limit_to_safety_arc(vx, vy, vtheta)
 
         lx, ly, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, runtime.slam_cfg.base_velocity_convention
@@ -2335,6 +2377,7 @@ class NavServiceBase(NavigationApi, Navigation):
             vx, vy, vtheta = limit_to_turn_radius(
                 vx, vy, vtheta, min_turn_radius_m=cfg.min_turning_radius_m
             )
+            vx, vy, vtheta = self._limit_to_safety_arc(vx, vy, vtheta)
             node = getattr(runtime.manager, "node", None)
             if node is not None:
                 node.record_cmd_vel(vx, vy, vtheta, source="simple")
