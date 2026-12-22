@@ -315,6 +315,8 @@ class SlamService(SLAM):
         self._map_store = MapStore(cfg.maps_dir)
         active = cfg.active_map or self._map_store.get_active_map_name() or "default"
         self._copy_configured_maps(cfg, active)
+        if cfg.mode == MODE_LOCALIZING:
+            self._require_saved_map(active)
         self._map_store.get_or_create_map(active)
         self._map_store.set_active_map(active)
 
@@ -2953,6 +2955,26 @@ class SlamService(SLAM):
             )
             for note in result["notes"]:
                 LOGGER.info("map %r: %s", entry.name, note)
+
+    def _require_saved_map(self, name: str) -> None:
+        """Fail the config when there is no saved map ``name`` to localize on.
+
+        viam-server builds a failed service again every few seconds, so this
+        comes before the engine's process starts (a failed build would leave it
+        running) and before a folder is made under the missing map's name (which
+        would stop a ``maps`` entry from copying that map in later).
+        """
+        store = self._map_store
+        assert store is not None
+        handle = store.handle(name)
+        if load_occupancy_from_map_dir(handle.root) is not None:
+            return
+        saved = [m["name"] for m in store.list_maps() if m["has_occupancy"]]
+        raise ValueError(
+            f"cannot localize: no saved map {name!r} (no map.yaml/map.pgm in "
+            f"{handle.root}). Saved maps: {', '.join(saved) or 'none'}. Set "
+            "'active_map' to a saved map, or 'mode' to 'mapping' to make this one"
+        )
 
     def _resolve_pose(self, command: Mapping[str, ValueTypes]) -> conv.Pose2D:
         if "location" in command:

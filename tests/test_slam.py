@@ -2313,3 +2313,72 @@ def test_framesystem_mounts_fall_back_visibly_when_retries_run_out(
         "attempts": 3,
         "error": "Connection lost",
     }
+
+
+def _new_slam(attrs: dict) -> SlamService:
+    """Build the service as viam-server does, without starting an engine."""
+    from viam.components.base import Base
+    from viam.components.camera import Camera
+    from viam.proto.app.robot import ServiceConfig
+    from viam.utils import dict_to_struct
+
+    config = ServiceConfig(
+        name="slam", attributes=dict_to_struct({"base": "b", "lidar": "l", **attrs})
+    )
+    dependencies = {
+        Base.get_resource_name("b"): MagicMock(),
+        Camera.get_resource_name("l"): MagicMock(),
+    }
+    return SlamService.new(config, dependencies)
+
+
+@pytest.mark.parametrize("empty_folder", [False, True])
+@pytest.mark.asyncio
+async def test_localizing_on_a_missing_map_says_so_and_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch, empty_folder
+):
+    from src.models import slam as slam_module
+    from src.slam_builtin import occupancy as occ
+    from src.slam_builtin import persistence
+
+    engine = MagicMock()
+    monkeypatch.setattr(slam_module, "RemoteEngine", engine)
+    store = MapStore(str(tmp_path))
+    persistence.save_occupancy(
+        store.create_map("lab").root, occ.empty_grid(resolution=0.05, size_m=2.0)
+    )
+    if empty_folder:  # as builds before this check left one
+        store.create_map("office")
+    before = sorted(p.name for p in tmp_path.iterdir())
+
+    attrs = {"maps_dir": str(tmp_path), "mode": "localizing", "active_map": "office"}
+    for _ in range(3):  # viam-server keeps building a failed service again
+        with pytest.raises(ValueError, match="no saved map 'office'.*Saved maps: lab"):
+            _new_slam(attrs)
+
+    engine.assert_not_called()  # each engine is a process nothing would stop
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+@pytest.mark.asyncio
+async def test_localizing_on_a_saved_map_and_mapping_a_new_one_still_start(
+    tmp_path: Path, monkeypatch
+):
+    from src.models import slam as slam_module
+    from src.slam_builtin import occupancy as occ
+    from src.slam_builtin import persistence
+
+    engine = MagicMock()
+    monkeypatch.setattr(slam_module, "RemoteEngine", engine)
+    store = MapStore(str(tmp_path))
+    persistence.save_occupancy(
+        store.create_map("lab").root, occ.empty_grid(resolution=0.05, size_m=2.0)
+    )
+
+    for mode, name in (("localizing", "lab"), ("mapping", "office")):
+        slam = _new_slam({"maps_dir": str(tmp_path), "mode": mode, "active_map": name})
+        try:
+            engine.return_value.configure_mode.assert_called_with(mode, tmp_path / name)
+            assert store.get_active_map_name() == name
+        finally:
+            await slam.close()
