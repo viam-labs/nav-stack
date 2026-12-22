@@ -97,8 +97,16 @@ still wins. A failed frame-system read (for example "Connection lost" while a
 frame change rebuilds the base and SLAM together) is retried for about 15 s,
 with scans held, before SLAM falls back to the config mounts. SLAM `get_status`
 reports the outcome as `framesystem_mounts` (`state`: `resolving`, `retrying`, `resolved`,
-`fallback` or `not_needed`, with `attempts` and the last `error`). Example
-depth camera for avoidance only:
+`fallback` or `not_needed`, with `attempts` and the last `error`). It also
+gives each lidar SLAM reads a `coverage`: the arc its returns have come from,
+about its mount, measured from the scans themselves (`center_deg`: 0 is
+straight ahead, positive to the left; `width_deg`: 360 is all round; `scans`:
+how many were counted). A viewer can then draw a lidar that looks one way as
+what it is: the dome lidar on an AgiBot D2 Max reads as the 180° ahead of it,
+where the mount alone does not say which way it sees. `coverage` is `null`
+for the first 30 scans, and an all-round lidar that has only ever faced open
+space beyond its range on one side reads narrower until something there
+comes into range. Example depth camera for avoidance only:
 
 ```json
 {

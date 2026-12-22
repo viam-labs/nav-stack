@@ -26,6 +26,7 @@ from ..sensors import lidar_feed
 from ..sensors.point_cloud_read import read_point_cloud
 from ..shm import imushm, pcshm
 from .odom_samples import sample_at as _sample_at
+from .scan_coverage import ScanCoverage
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -198,6 +199,8 @@ class BuiltinSensors:
         self._stamp_stats: dict[str, deque] = {}
         self._stamp_used: set[str] = set()
         self._stamp_rejected: set[str] = set()
+        # The arc each SLAM lidar's returns have come from (``coverage_debug``).
+        self._coverage: dict[str, ScanCoverage] = {}
         self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
         self._sample_seq = 0
         self._sample_taken_seq = 0
@@ -299,6 +302,7 @@ class BuiltinSensors:
             scan = None if lidar.obstacles_only else scans.get(lidar.name)
             if scan is None:
                 continue
+            self._note_coverage(lidar, scan)
             frames.append((lidar, scan))
             captured.append(self._read_captured_at.get(lidar.name, now))
             if lidar.cloud_frame != CLOUD_FRAME_CAMERA_OPTICAL:
@@ -465,6 +469,33 @@ class BuiltinSensors:
                 "max_age_ms": round(float(ms.max()), 1),
                 "used": bool(lo * 1000.0 <= ms[-1] <= hi * 1000.0),
             }
+        return out
+
+    def _note_coverage(self, lidar: LidarConfig, scan: conv.LaserScan2D) -> None:
+        """Count where this scan's returns lie about the lidar's mount."""
+        try:
+            pts = scan.cloud_xy if scan.cloud_xy is not None else scan.to_points()
+            coverage = self._coverage.get(lidar.name)
+            if coverage is None:
+                coverage = self._coverage[lidar.name] = ScanCoverage()
+            coverage.add(
+                pts,
+                (lidar.x, lidar.y, lidar.z, lidar.theta, lidar.pitch, lidar.roll),
+            )
+        except Exception:  # noqa: BLE001
+            # Only a status figure: never let it cost SLAM a scan.
+            pass
+
+    def coverage_debug(self) -> dict:
+        """Per lidar: the arc its returns have come from (``ScanCoverage.arc``).
+
+        A lidar is left out until enough scans have come to tell.
+        """
+        out = {}
+        for name, coverage in list(self._coverage.items()):
+            arc = coverage.arc()
+            if arc is not None:
+                out[name] = arc
         return out
 
     async def _read_lean_safely(self) -> Optional[Tuple[float, float]]:
