@@ -704,11 +704,13 @@ class NavServiceBase(NavigationApi, Navigation):
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
         new_name = command.get("new_name")
+        # ``pose`` or top-level fields, as in ``add_location``.
+        pose = require(command, "pose", Mapping, default=command)
         loc = self._locations().update(
             str(command["name"]),
-            x=command.get("x"),
-            y=command.get("y"),
-            theta=command.get("theta"),
+            x=pose.get("x"),
+            y=pose.get("y"),
+            theta=pose.get("theta"),
             new_name=None if new_name is None else str(new_name),
         )
         return {"location": loc.to_dict()}

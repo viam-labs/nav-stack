@@ -36,7 +36,7 @@ Named poses stored per active map.
 | `add_location`                        | `**name**`. Pose via `**pose**` `{x,y,theta?}` or top-level `**x`/`y`/`theta?**`. Omit pose → current map pose. | `{ "location": {...} }`   |
 | `get_location`                        | `**name**`                                                                                                      | `{ "location": {...} }`   |
 | `list_locations`                      | —                                                                                                               | `{ "locations": [...] }`  |
-| `update_location`                     | `**name**`; optional `x`, `y`, `theta`, `new_name`                                                              | `{ "location": {...} }`   |
+| `update_location`                     | `**name**`; optional `new_name`, and `pose` `{x?,y?,theta?}` or top-level `x`, `y`, `theta`. Fields left out keep their value. | `{ "location": {...} }`   |
 | `delete_location` / `remove_location` | `**name**`                                                                                                      | `{ "status": "deleted" }` |
 | `delete_all_locations`                | —                                                                                                               | `{ "status": "deleted" }` |
 
@@ -49,6 +49,9 @@ await nav.do_command(
         "name": "dock",
         "pose": {"x": 1.0, "y": 2.0, "theta": 0.0},
     }
+)
+await nav.do_command(
+    {"command": "update_location", "name": "dock", "pose": {"x": 1.5, "y": 2.0}}
 )
 await nav.do_command({"command": "list_locations"})
 ```
