@@ -2142,6 +2142,13 @@ class SlamService(SLAM):
                     stamps = stamp_debug()
                 except Exception:  # noqa: BLE001
                     stamps = {}
+            coverage = {}
+            coverage_debug = getattr(self._builtin_sensors, "coverage_debug", None)
+            if callable(coverage_debug):
+                try:
+                    coverage = coverage_debug()
+                except Exception:  # noqa: BLE001
+                    coverage = {}
             status["lidars"] = [
                 {
                     "name": lidar.name,
@@ -2163,6 +2170,9 @@ class SlamService(SLAM):
                     "obstacles_only": bool(lidar.obstacles_only),
                     # How old the driver's capture stamps said its scans were.
                     "capture_stamp": stamps.get(lidar.name),
+                    # The arc its returns have come from, about its mount
+                    # (``ScanCoverage.arc``); None until enough scans came.
+                    "coverage": coverage.get(lidar.name),
                 }
                 for lidar in self._cfg.lidars
             ]
