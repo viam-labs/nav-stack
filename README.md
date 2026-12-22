@@ -13,6 +13,7 @@ This module (`viam-labs:nav-stack`) provides:
 | `viam-labs:nav-stack:nav-camera` | `rdk:component:camera` | Renders costmap + plan(s), pose, footprint and goal as a live camera image. |
 | `viam-labs:nav-stack:sim-base` | `rdk:component:base` | Simulated base for hardware-free mapping / nav (`SetVelocity` → raycast world). |
 | `viam-labs:nav-stack:explore` | `rdk:service:generic` | Autonomous mapping drive: goes to the edges of the map until nothing reachable is unexplored, then saves the map and returns home. |
+| `viam-labs:nav-stack:explore-view` | `rdk:component:camera` | The `nav-camera` image with the explore run's status on top: phase, time, area mapped, goals, frontiers left. |
 | `viam-labs:nav-stack:rplidar` / `wit-imu` / `shm-pointcloud` | camera / movement_sensor | Optional sensor helpers with POSIX shm for low-latency reads. |
 
 ## How it works
@@ -812,6 +813,38 @@ Until a costmap is available, the camera returns a placeholder frame.
 `DoCommand`:
 - `{"command": "legend"}` — the colour key as a printable string in `legend`, so you can read the map without guessing colours.
 - `{"command": "stats"}` (or any other command) — a text summary: whether the bridge/costmap is present, plan point counts, current goal/pose. Handy for verifying without a video stream.
+
+### Watching an explore run (explore-view)
+
+`viam-labs:nav-stack:explore-view` is a read-only `rdk:component:camera` that renders the same image as `nav-camera` (above) with a status panel in the top-left corner for the run of the [explore service](#explore-service-autonomous-mapping-drive):
+
+- **Phase** — `idle`, `waiting_for_pose`, `exploring`, `relocating`, `finishing` or `done`, each in its own colour;
+- **Time** — elapsed, plus the budget and a progress bar when `start` was given a `duration_s`;
+- **Mapped** — the known area of the SLAM map in m² and its cell count;
+- **Fidelity** — keyframes used;
+- **Goals** — sent and failed;
+- **Frontier** — frontiers still open, and how many were marked unreachable.
+
+```json
+{
+  "name": "explore-view",
+  "api": "rdk:component:camera",
+  "model": "viam-labs:nav-stack:explore-view",
+  "attributes": {
+    "navigation": "navigation",
+    "explore": "explore"
+  }
+}
+```
+
+- `navigation` (**required**) — the name of the `navigation` / `navigation-external` service to visualize, as for `nav-camera`.
+- `explore` (**required**) — the name of the `explore` service whose `status` fills the panel. Both are declared as dependencies so they start first.
+- Optional: `status_timeout_s` (longest wait for the explore service's `status` per image, default `0.5`), and every optional `nav-camera` attribute, with the same defaults: `max_dim`, `plan_history_len`, `robot_radius_m`, the `show_*` toggles and the `window_*` settings.
+
+When the explore service does not answer in time, the panel reads "no explore run" and the rest of the image still renders. Until the navigation service is running, the camera returns a placeholder frame.
+
+`DoCommand`:
+- `{"command": "stats"}` — `mapped_m2`, `known_cells`, `grid_shape`, `grid_resolution_m` and the explore service's own `status` (`null` when it did not answer). Any other command returns `{"error": "unknown command"}`; for the colour key, ask a `nav-camera` for its `legend`.
 
 ## Workflows
 
