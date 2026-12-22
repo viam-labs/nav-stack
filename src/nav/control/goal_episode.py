@@ -51,6 +51,11 @@ class GoalEpisode:
     # Only validate the next few metres — full-path static checks on long
     # goals trip on far unknown/inflation and abort immediately.
     path_block_horizon_m: float = 5.0
+    # A live obstacle the saved map lacks sits on the route: since when, and how
+    # many replans around it have found nothing better.
+    live_route_blocked_since: Optional[float] = None
+    live_route_replan_fails: int = 0
+    last_live_route_replan_at: float = 0.0
     # Abort only when the route stays blocked and lidar is not clear.
     static_replan_fail_limit: int = 5
     # Parked and stopped-goal checks apply up to 1 m.

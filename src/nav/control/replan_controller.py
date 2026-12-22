@@ -184,10 +184,12 @@ def apply_periodic_replan(
     static_blocked: bool,
     pose_jumped: bool,
     oscillating: bool,
+    live_blocked: bool = False,
 ) -> ReplanOutcome:
     """Periodic / pose-jump / osc static replan."""
     _trig = (
         f"periodic static_blocked={static_blocked} "
+        f"live_blocked={live_blocked} "
         f"pose_jumped={pose_jumped} "
         f"oscillating={oscillating}"
     )
