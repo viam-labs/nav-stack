@@ -216,7 +216,7 @@ were at the table's height.
 
 | Attribute | Service | Description |
 | --- | --- | --- |
-| `mode` | SLAM | `mapping` or `localizing` — selects builtin SLAM node and sets its mode |
+| `mode` | SLAM | `mapping` or `localizing` — selects builtin SLAM node and sets its mode. `localizing` needs a saved map under `active_map`: without one the service fails to start, naming the missing map and the saved ones, and starts by itself once the map is there |
 | `global_localize_on_start` | SLAM | When `true` in `localizing` mode, run `global_localize` automatically after startup (default `true`) |
 | `global_localize_on_start_delay_s` | SLAM | Delay before startup auto-localize (default `4.0`) |
 | `global_localize_on_start_options` | SLAM | Optional args merged into startup `global_localize` command; defaults prefer robust boot localization (`full_map: true`, `map_source: live`, finer coarse grid / stronger ray weight) |
