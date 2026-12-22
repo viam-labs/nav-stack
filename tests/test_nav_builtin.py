@@ -1215,6 +1215,58 @@ def test_supervisor_takes_rotate_thresholds_from_config():
     assert rotating and cmd.vx == 0.0 and cmd.vtheta > 0.0
 
 
+def test_goal_spin_in_tolerance_turns_without_creeping_to_the_point():
+    """Inside the XY tolerance with the heading off, the default creeps and the option spins."""
+    from src.config import NavConfig
+    from src.nav.control.controller import compute_follow_command
+    from src.nav.control.supervisor import NavSupervisor
+
+    def _follower(builtin: dict) -> FollowerConfig:
+        cfg = NavConfig.from_dict(
+            {
+                "slam_service": "slam",
+                "base": "b",
+                "xy_goal_tolerance": 0.25,
+                "builtin": builtin,
+            }
+        )
+        sup = NavSupervisor(_FakeWorld(Pose2D(1.0, 1.0, 0.0), _empty_map()), cfg)
+        return sup._follower
+
+    goal_yaw = math.radians(90.0)
+    current = Pose2D(0.0, 0.0, 0.0)
+    # 0.2 m from the point: inside the 0.25 m tolerance, outside half of it.
+    ahead = Pose2D(0.2, 0.0, goal_yaw)
+    behind = Pose2D(-0.2, 0.0, goal_yaw)
+
+    creeping = _follower({})
+    assert not creeping.goal_spin_in_tolerance
+    fwd = compute_follow_command(current, ahead, cfg=creeping, final_yaw=goal_yaw)
+    rev = compute_follow_command(current, behind, cfg=creeping, final_yaw=goal_yaw)
+    # The point passing from ahead to behind flips the creep, which is the
+    # shuttle a base that overshoots a slow creep gets stuck in.
+    assert fwd.vx > 0.0 and rev.vx < 0.0
+
+    spinning = _follower({"goal_spin_in_tolerance": True})
+    assert spinning.goal_spin_in_tolerance
+    for point in (ahead, behind):
+        cmd = compute_follow_command(current, point, cfg=spinning, final_yaw=goal_yaw)
+        assert cmd.vx == 0.0 and cmd.vy == 0.0 and cmd.vtheta > 0.0
+    # Outside the tolerance it still drives to the point first.
+    far = Pose2D(0.4, 0.0, goal_yaw)
+    assert (
+        compute_follow_command(current, far, cfg=spinning, final_yaw=goal_yaw).vx > 0.0
+    )
+    # With the heading already right there is nothing left to do.
+    done = compute_follow_command(
+        Pose2D(0.0, 0.0, goal_yaw),
+        Pose2D(0.0, 0.2, goal_yaw),
+        cfg=spinning,
+        final_yaw=goal_yaw,
+    )
+    assert done.vx == 0.0 and done.vtheta == 0.0
+
+
 def test_keep_arc_drivable_preserves_curvature_at_crawl():
     from src.nav.control.controller import DriveCommand, keep_arc_drivable
 
