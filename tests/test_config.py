@@ -486,37 +486,11 @@ def test_loop_rate_hz_config():
         SlamConfig.from_dict({"base": "b", "lidar": "f", "scan_rate_hz": -1})
 
 
-def test_nav_config_nav_backend_nav2_rejected():
-    with pytest.raises(ValueError, match="pre-ros-removal|nav2|no longer supported"):
+def test_nav_config_unknown_nav_backend_rejected():
+    with pytest.raises(ValueError, match="nav_backend must be"):
         NavConfig.from_dict(
-            {"slam_service": "slam", "base": "b", "nav_backend": "nav2"}
+            {"slam_service": "slam", "base": "b", "nav_backend": "other"}
         )
-
-
-def test_nav_config_legacy_nav2_block_alias():
-    """Older machine configs used ``nav2`` for what is now ``builtin``."""
-    cfg = NavConfig.from_dict(
-        {
-            "slam_service": "slam",
-            "base": "b",
-            "nav2": {
-                "xy_goal_tolerance": 0.25,
-                "yaw_goal_tolerance": 0.5,
-            },
-        }
-    )
-    assert cfg.builtin.xy_goal_tolerance == pytest.approx(0.25)
-    assert cfg.builtin.yaw_goal_tolerance == pytest.approx(0.5)
-    # Explicit ``builtin`` wins over legacy ``nav2``.
-    prefer = NavConfig.from_dict(
-        {
-            "slam_service": "slam",
-            "base": "b",
-            "builtin": {"yaw_goal_tolerance": 0.4},
-            "nav2": {"yaw_goal_tolerance": 0.9},
-        }
-    )
-    assert prefer.builtin.yaw_goal_tolerance == pytest.approx(0.4)
 
 
 def test_nav_config_top_level_goal_tolerances():
@@ -706,29 +680,6 @@ def test_slam_config_top_level_resolution():
     assert nested.map.resolution == pytest.approx(0.05)
 
 
-def test_slam_config_legacy_slam_toolbox_block_alias():
-    """Older machine configs used ``slam_toolbox`` for what is now ``map``."""
-    cfg = SlamConfig.from_dict(
-        {
-            "base": "b",
-            "lidar": "front",
-            "mode": "localizing",
-            "slam_toolbox": {"resolution": 0.08},
-        }
-    )
-    assert cfg.map.resolution == pytest.approx(0.08)
-    prefer = SlamConfig.from_dict(
-        {
-            "base": "b",
-            "lidar": "front",
-            "mode": "localizing",
-            "map": {"resolution": 0.05},
-            "slam_toolbox": {"resolution": 0.2},
-        }
-    )
-    assert prefer.map.resolution == pytest.approx(0.05)
-
-
 def test_builtin_recovery_wait_defaults():
     cfg = NavConfig.from_dict({"slam_service": "slam", "base": "b"})
     assert cfg.builtin.recovery_wait_duration_s == pytest.approx(2.0)
@@ -740,6 +691,29 @@ def test_builtin_recovery_wait_defaults():
         }
     )
     assert tuned.builtin.recovery_wait_duration_s == pytest.approx(3.5)
+
+
+def test_builtin_rotate_in_place_thresholds():
+    cfg = NavConfig.from_dict({"slam_service": "slam", "base": "b"})
+    assert cfg.builtin.rotate_in_place_rad == pytest.approx(math.radians(60.0))
+    assert cfg.builtin.rotate_exit_rad == pytest.approx(math.radians(25.0))
+    tuned = NavConfig.from_dict(
+        {
+            "slam_service": "slam",
+            "base": "b",
+            "builtin": {"rotate_in_place_rad": 0.26, "rotate_exit_rad": 0.09},
+        }
+    )
+    assert tuned.builtin.rotate_in_place_rad == pytest.approx(0.26)
+    assert tuned.builtin.rotate_exit_rad == pytest.approx(0.09)
+    # An exit above the entry would never let the spin start and stay.
+    for bad in (
+        {"rotate_in_place_rad": 0.2, "rotate_exit_rad": 0.3},
+        {"rotate_exit_rad": 0.0},
+        {"rotate_in_place_rad": 0.1},
+    ):
+        with pytest.raises(ValueError, match="rotate_exit_rad"):
+            NavConfig.from_dict({"slam_service": "slam", "base": "b", "builtin": bad})
 
 
 def test_builtin_follower_snake_defaults():
@@ -810,19 +784,10 @@ def test_map_settings_from_attributes():
 def test_base_velocity_convention_viam_default():
     cfg = SlamConfig.from_dict({"base": "b", "lidar": "f"})
     assert cfg.base_velocity_convention == "viam"
+    # Body 0.1 m/s to the right (vy = -0.1) is Viam linear.x positive.
     lx, ly = body_linear_to_viam_mm_s(0.5, -0.1, cfg.base_velocity_convention)
-    assert lx == pytest.approx(-100.0)
+    assert lx == pytest.approx(100.0)
     assert ly == pytest.approx(500.0)
-
-
-def test_base_velocity_convention_ros_alias_normalizes_to_x_forward():
-    cfg = SlamConfig.from_dict(
-        {"base": "b", "lidar": "f", "base_velocity_convention": "ros"}
-    )
-    assert cfg.base_velocity_convention == "x_forward"
-    lx, ly = body_linear_to_viam_mm_s(0.5, -0.1, cfg.base_velocity_convention)
-    assert lx == pytest.approx(500.0)
-    assert ly == pytest.approx(-100.0)
 
 
 def test_base_velocity_convention_x_forward():
@@ -840,9 +805,45 @@ def test_base_velocity_convention_mir_alias_normalizes_to_viam():
         {"base": "b", "lidar": "f", "base_velocity_convention": "mir"}
     )
     assert cfg.base_velocity_convention == "viam"
+    # Body 0.1 m/s to the right (vy = -0.1) is Viam linear.x positive.
     lx, ly = body_linear_to_viam_mm_s(0.5, -0.1, cfg.base_velocity_convention)
-    assert lx == pytest.approx(-100.0)
+    assert lx == pytest.approx(100.0)
     assert ly == pytest.approx(500.0)
+
+
+@pytest.mark.parametrize(
+    "given, kept",
+    [(None, ""), ("x_forward", "x_forward"), ("viam", "viam"), ("mir", "viam")],
+)
+def test_movement_sensor_velocity_convention(given, kept):
+    raw = {"base": "b", "lidar": "f"}
+    if given is not None:
+        raw["movement_sensor_velocity_convention"] = given
+    cfg = SlamConfig.from_dict(raw)
+    assert cfg.movement_sensor_velocity_convention == kept
+    assert cfg.base_velocity_convention == "viam"
+
+
+def test_movement_sensor_velocity_convention_rejects_unknown_axes():
+    with pytest.raises(ValueError, match="movement_sensor_velocity_convention"):
+        SlamConfig.from_dict(
+            {"base": "b", "lidar": "f", "movement_sensor_velocity_convention": "z_up"}
+        )
+
+
+def test_twist_between_conventions_round_trips():
+    from src.config import twist_between_conventions
+
+    # X-forward 0.5 forward, 0.1 left -> Viam: 0.1 left is x -0.1, forward on y.
+    assert twist_between_conventions(0.5, 0.1, "x_forward", "viam") == (
+        pytest.approx(-0.1),
+        pytest.approx(0.5),
+    )
+    assert twist_between_conventions(-0.1, 0.5, "viam", "x_forward") == (
+        pytest.approx(0.5),
+        pytest.approx(0.1),
+    )
+    assert twist_between_conventions(0.3, -0.2, "viam", "viam") == (0.3, -0.2)
 
 
 def test_body_vtheta_to_viam_angular_is_degrees():
@@ -856,14 +857,33 @@ def test_body_vtheta_to_viam_angular_is_degrees():
     assert az == pytest.approx(-math.degrees(1.0))
 
 
+def test_sideways_command_and_sensor_agree_on_which_way_is_left():
+    """A base that slides the way it is told reports it on the same Viam axes.
+
+    Viam linear.x is to the right for both. On an AgiBot G2 (2026-12-11) a
+    body-left command went out as linear.x positive and the robot slid 3.8 cm
+    to its right, while its movement sensor read the slide as rightward.
+    """
+    for convention in ("viam", "x_forward"):
+        for vx, vy in ((0.0, 0.05), (0.0, -0.05), (0.3, 0.1)):
+            lx_mm, ly_mm = body_linear_to_viam_mm_s(vx, vy, convention)
+            back = sensor_twist_to_body(lx_mm / 1000.0, ly_mm / 1000.0, convention)
+            assert back == pytest.approx((vx, vy))
+    # Body left is Viam linear.x negative; a stop has no stray minus sign.
+    lx, ly, _ = body_twist_to_viam_set_velocity(0.0, 0.05, 0.0, "viam")
+    assert (lx, ly) == pytest.approx((-50.0, 0.0))
+    lx, ly, _ = body_twist_to_viam_set_velocity(0.0, 0.0, 0.0, "viam")
+    assert str(lx) == "0.0" and str(ly) == "0.0"
+
+
 def test_sensor_twist_to_body_viam_y_forward():
-    # Sensor: forward on y=0.019, no lateral → ROS forward on vx.
-    ros_vx, ros_vy = sensor_twist_to_body(0.0, 0.019, "viam")
-    assert ros_vx == pytest.approx(0.019)
-    assert ros_vy == pytest.approx(0.0)
-    ros_vx, ros_vy = sensor_twist_to_body(0.5, -0.1, "ros")
-    assert ros_vx == pytest.approx(0.5)
-    assert ros_vy == pytest.approx(-0.1)
+    # Sensor: forward on y=0.019, no lateral → body forward on vx.
+    body_vx, body_vy = sensor_twist_to_body(0.0, 0.019, "viam")
+    assert body_vx == pytest.approx(0.019)
+    assert body_vy == pytest.approx(0.0)
+    body_vx, body_vy = sensor_twist_to_body(0.5, -0.1, "x_forward")
+    assert body_vx == pytest.approx(0.5)
+    assert body_vy == pytest.approx(-0.1)
 
 
 def test_min_cmd_vel_defaults_and_legacy_alias():

@@ -1,4 +1,4 @@
-"""Unit tests for ROS-free builtin costmap + A* planner."""
+"""Unit tests for the builtin costmap + A* planner."""
 
 from __future__ import annotations
 
@@ -16,10 +16,12 @@ from src.nav.control.controller import (
 from src.nav.control.navigator import BuiltinNavigator
 from src.nav.control.supervisor import NavSupervisor, yaw_align_give_up
 from src.nav.planning.costmap import (
+    _FAR_CELLS,
     FREE,
     HARD_BUFFER,
     INSCRIBED,
     LETHAL,
+    _limited_cell_distance,
     build_costmap,
     footprint_traversable,
     is_hard,
@@ -256,26 +258,18 @@ def test_mark_path_ahead_keeps_robot_footprint_free():
     assert paths_meaningfully_differ(baseline.path, replanned.path)
 
 
-def test_mapping_costmap_matches_localizing_rings():
-    """Fast mapping inflation must not change the costs localization uses."""
-    occ = OccupancyGrid(
-        grid=np.zeros((41, 41), dtype=np.int16),
-        resolution=0.05,
-        origin_x=0.0,
-        origin_y=0.0,
-    )
-    occ.grid[20, 20] = 100
-    occ.grid[8, 30] = 100
-    kwargs = dict(
-        inflation_radius_m=0.40,
-        robot_radius_m=0.22,
-        body_radius_m=0.18,
-        cost_scaling_factor=4.0,
-        clearance_preference_m=0.35,
-    )
-    slow = build_costmap(occ, **kwargs, mapping=False)
-    fast = build_costmap(occ, **kwargs, mapping=True)
-    assert np.array_equal(slow, fast)
+def test_inflation_distance_is_the_exact_distance_to_the_nearest_wall():
+    """Centre-to-centre, in cells, up to the radius; farther cells read far."""
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        seed = rng.random((23, 31)) < 0.03
+        seed[11, 15] = True
+        r = int(rng.integers(1, 12))
+        got = _limited_cell_distance(seed, r)
+        walls = np.argwhere(seed)
+        for (y, x), d in np.ndenumerate(got):
+            nearest = math.sqrt(((walls - (y, x)) ** 2).sum(axis=1).min())
+            assert d == (nearest if nearest <= r else _FAR_CELLS)
 
 
 def test_build_costmap_inflates_obstacles():
@@ -954,6 +948,46 @@ def test_plan_with_scan_does_not_seal_mapped_corridor():
     assert result.feasible
 
 
+def _doorway_of_scan_hits(gap_m: float):
+    """6 x 6 m free map; a wall of live scan hits across y=3 with one gap."""
+    res = 0.05
+    m = {
+        "grid": np.zeros((120, 120), dtype=np.int16),
+        "resolution": res,
+        "origin_x": 0.0,
+        "origin_y": 0.0,
+    }
+    start = Pose2D(3.0, 1.0, 0.0)
+    xa, xb = 3.0 - gap_m / 2.0, 3.0 + gap_m / 2.0
+    xs = np.concatenate(
+        [np.arange(0.0, xa + 1e-9, res / 2), np.arange(xb, 6.0, res / 2)]
+    )
+    rel = np.column_stack([xs - start.x, np.full_like(xs, 3.0 - start.y)])
+    scan = conv.points_to_scan(rel, num_bins=4096, range_min=0.0, range_max=10.0)
+    return m, start, Pose2D(3.0, 5.0, 0.0), scan
+
+
+def test_live_hits_inflate_once_like_mapped_walls():
+    """A lidar return is the obstacle's surface; only build_costmap inflates it.
+
+    With a 0.12 m hit disc on top of the robot radius, a doorway between live
+    hits had to be 1.10 m wide (tracer2a: 0.365 m radius) while the same
+    mapped doorway passed at 0.80 m.
+    """
+    robot_r = 0.295 + 0.07
+    kw = dict(
+        inflation_radius_m=robot_r,
+        robot_radius_m=robot_r,
+        body_radius_m=0.295,
+        clearance_preference_m=0.25,
+        dynamic_obstacle_radius_m=0.12,
+    )
+    m, start, goal, scan = _doorway_of_scan_hits(0.85)
+    assert plan_path(m, start, goal, scan=scan, scan_pose=start, **kw).feasible
+    m, start, goal, scan = _doorway_of_scan_hits(0.70)
+    assert not plan_path(m, start, goal, scan=scan, scan_pose=start, **kw).feasible
+
+
 def test_lookahead_advances_along_path():
     path = Path2D(points=((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)), goal_theta=0.0)
     pose = Pose2D(0.0, 0.0, 0.0)
@@ -1151,6 +1185,34 @@ def test_pursuit_rotate_to_heading_has_hysteresis():
     close = _at(math.degrees(cfg.rotate_exit_rad) - 10.0)
     cmd_exit, done_rot = pursuit_command(current, close, cfg=cfg, rotate_active=True)
     assert not done_rot and cmd_exit.vx > 0.0
+
+
+def test_supervisor_takes_rotate_thresholds_from_config():
+    """A 30 degree bend is an arc by default and a spin once the entry is lowered."""
+    from src.config import NavConfig
+    from src.nav.control.controller import pursuit_command
+    from src.nav.control.supervisor import NavSupervisor
+
+    def _follower(builtin: dict) -> FollowerConfig:
+        cfg = NavConfig.from_dict(
+            {"slam_service": "slam", "base": "b", "builtin": builtin}
+        )
+        sup = NavSupervisor(_FakeWorld(Pose2D(1.0, 1.0, 0.0), _empty_map()), cfg)
+        return sup._follower
+
+    current = Pose2D(0.0, 0.0, 0.0)
+    bend = Pose2D(
+        0.6 * math.cos(math.radians(30.0)), 0.6 * math.sin(math.radians(30.0)), 0.0
+    )
+
+    cmd, rotating = pursuit_command(current, bend, cfg=_follower({}))
+    assert not rotating and cmd.vx > 0.0
+
+    tight = _follower({"rotate_in_place_rad": 0.26, "rotate_exit_rad": 0.09})
+    assert tight.rotate_in_place_rad == pytest.approx(0.26)
+    assert tight.rotate_exit_rad == pytest.approx(0.09)
+    cmd, rotating = pursuit_command(current, bend, cfg=tight)
+    assert rotating and cmd.vx == 0.0 and cmd.vtheta > 0.0
 
 
 def test_keep_arc_drivable_preserves_curvature_at_crawl():
@@ -1653,10 +1715,11 @@ def test_try_replan_falls_back_to_scan_plan_and_records_reason():
     goal = Pose2D(5.0, 1.5, 0.0)
     base = sup.plan(goal, start=world.pose)
     assert base.feasible
-    # Bin 0.8 m ahead, offset toward the +y wall, seen by the scan.
+    # Bin 0.8 m ahead, just off the centerline toward the +y wall, seen by the
+    # scan. It has to block the straight route once inflated a single time.
     n = 72
     ranges = np.full(n, np.inf)
-    ranges[n // 2 + 2] = math.hypot(0.8, 0.15)  # beam at +10 deg -> (1.8, 1.65)
+    ranges[n // 2 + 1] = 0.8  # beam at +5 deg -> (1.80, 1.57)
     scan = conv.LaserScan2D(
         ranges,
         angle_min=-math.pi,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# First-run setup for the nav-stack module (builtin SLAM + nav; no ROS).
+# First-run setup for the nav-stack module (builtin SLAM + nav).
 #
 # Installs the module's own Python with uv, so the module does not depend on
 # the Python the OS ships (Ubuntu 20.04 has 3.8; viam-sdk needs 3.10+), then

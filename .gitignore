@@ -150,8 +150,6 @@ activemq-data/
 # Environments
 .env
 .envrc
-.ros_env
-.ros_domain_id
 .venv
 env/
 venv/
@@ -232,3 +230,9 @@ scripts/watch_describe_motion.py
 # Local sim bring-up artifacts
 sample_configs/.local_sim.generated.json
 .local/
+
+# superpowers scratch
+.superpowers/
+
+# viam module reload archive
+.VIAM_RELOAD_ARCHIVE.tar.gz

@@ -1,11 +1,10 @@
 """Pure-Python geometry and format conversions.
 
-This module deliberately has no ROS dependency so it can be unit-tested without a
-ROS2 installation. It handles:
+Pure numpy, so it unit-tests without a robot. It handles:
 
-* unit conversion between Viam (millimeters, degrees) and ROS (meters, radians)
+* unit conversion between Viam (millimeters, degrees) and nav-stack (meters, radians)
 * 2D yaw <-> quaternion conversion
-* occupancy-grid (Nav2 ``OccupancyGrid``) -> PCD point cloud (Viam SLAM API)
+* occupancy grid -> PCD point cloud (Viam SLAM API)
 * multi-lidar LaserScan merging (scans -> common-frame XY points -> single scan)
 * depth/3D point cloud -> 2D LaserScan ranges
 """
@@ -13,7 +12,7 @@ ROS2 installation. It handles:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -71,6 +70,22 @@ def euler_from_orientation_vector(
     return orientation_vector_to_rpy(o_x, o_y, o_z, theta_deg)
 
 
+def _ov_roll_pitch(oz: float, theta_rad: float) -> Tuple[float, float]:
+    """Roll and pitch (Z-Y-X Euler, radians) of a unit Viam orientation vector.
+
+    Viam's definition (rdk ``OrientationVector.ToQuat``): the rotation is
+    ``Rz(lon) Ry(lat) Rz(theta)`` with ``lat = acos(oz)`` and
+    ``lon = atan2(oy, ox)``. Matches ``viam.spatialmath`` without needing it.
+    Roll and pitch come from the matrix's bottom row, ``(-sin(lat) cos(theta),
+    sin(lat) sin(theta), cos(lat))``, which ``lon`` does not enter.
+    """
+    lat = math.acos(max(-1.0, min(1.0, oz)))
+    sa, ca = math.sin(lat), math.cos(lat)
+    r20 = -sa * math.cos(theta_rad)
+    r21 = sa * math.sin(theta_rad)
+    return math.atan2(r21, ca), -math.asin(max(-1.0, min(1.0, r20)))
+
+
 def orientation_vector_to_rpy(
     o_x: float,
     o_y: float,
@@ -94,7 +109,13 @@ def orientation_vector_to_rpy(
     lateral = math.sqrt(ox * ox + oy * oy) / axis_norm
     if abs(oz_n) >= 0.9 and lateral <= 0.35:
         yaw = theta_rad if oz_n >= 0.0 else -theta_rad
-        return 0.0, 0.0, normalize_angle(yaw)
+        if oz_n < 0.0:
+            # Upside down: ``apply_sensor_upside_down`` corrects the rest.
+            return 0.0, 0.0, normalize_angle(yaw)
+        # The tilt is real, though: an AgiBot X2 stands 5° nose-down, and a
+        # zero here left it unleveled and gravity in its IMU's accel.
+        roll, pitch = _ov_roll_pitch(oz_n, theta_rad)
+        return roll, pitch, normalize_angle(yaw)
 
     from viam.proto.common import Orientation
     from viam.spatialmath import OrientationVector
@@ -190,7 +211,7 @@ def costmap_frame_to_map(cm: dict, frame_to_map: Pose2D) -> dict:
     """Re-rasterize an axis-aligned occupancy grid into the map frame.
 
     ``frame_to_map`` is the transform from the costmap's source frame (e.g.
-    odom for Nav2 ``local_costmap``) into map: ``map_xy = frame_to_map ∘ src_xy``.
+    odom for a local costmap) into map: ``map_xy = frame_to_map ∘ src_xy``.
     """
     grid = np.asarray(cm["grid"])
     if grid.ndim != 2 or grid.size == 0:
@@ -236,8 +257,8 @@ def costmap_frame_to_map(cm: dict, frame_to_map: Pose2D) -> dict:
 class OdomReading:
     """Body-frame twist plus optional pose/heading hints from the sensor."""
 
-    vx: float  # m/s, ROS forward
-    vy: float  # m/s, ROS lateral
+    vx: float  # m/s, body forward (+X)
+    vy: float  # m/s, body left (+Y)
     vtheta: float  # rad/s about +Z
     pose: Optional[Pose2D] = None  # full odom-frame pose; replaces integration
     heading_rad: Optional[float] = None  # snap yaw while integrating x/y (MiR-style)
@@ -245,6 +266,14 @@ class OdomReading:
         None  # body-frame horizontal linear accel, gravity removed (m/s^2)
     )
     ay: Optional[float] = None
+    # Gyro yaw summed by the background odometry sampler (rad, unbounded): the
+    # turn between two samples is the change in this, integrated at the
+    # sampler's rate, not vtheta times however long the SLAM tick took.
+    yaw_integrated: Optional[float] = None
+    # The body's roll and pitch (rad) where the sensor reports its orientation:
+    # how far the robot leans, on a ramp. Lidar odometry levels its frames by it.
+    roll: Optional[float] = None
+    pitch: Optional[float] = None
 
 
 def _angle_to_rad(value: float) -> float:
@@ -269,8 +298,8 @@ def _yaw_from_quaternion(x: float, y: float, z: float, w: float) -> float:
     return quaternion_to_yaw(float(x), float(y), float(z), float(w))
 
 
-def _parse_ros_odom_pose_block(readings: Mapping) -> Optional[Pose2D]:
-    """Parse a nested ROS ``nav_msgs/Odometry``-style pose from readings."""
+def _parse_nested_odom_pose_block(readings: Mapping) -> Optional[Pose2D]:
+    """Parse a nested ``pose.pose.position`` / ``orientation`` odometry pose."""
     pose_block = readings.get("pose")
     if not isinstance(pose_block, Mapping):
         return None
@@ -519,7 +548,7 @@ def parse_odom_twist_from_readings(readings: Mapping) -> Tuple[float, float, flo
 
     # rdk:builtin:wheeled-odometry (identified by its position_meters_X/Y
     # readings) uses a compass-style body frame: forward velocity is reported
-    # on +Y and X stays zero. Rotate into ROS base_link (x forward, y left)
+    # on +Y and X stays zero. Rotate into base_link (x forward, y left)
     # and take yaw rate from angular_velocity (deg/s, CCW positive).
     if "position_meters_X" in readings and "position_meters_Y" in readings:
         lin_xyz = _xyz_from_reading(readings.get("linear_velocity"))
@@ -546,16 +575,16 @@ def parse_odom_twist_from_readings(readings: Mapping) -> Tuple[float, float, flo
 def parse_odom_pose_from_readings(readings: Mapping) -> Optional[Pose2D]:
     """Extract a full odom-frame 2D pose from movement-sensor ``get_readings`` data.
 
-    Supports nested ROS odometry messages, flat ``x``/``y``/``theta`` keys, and
+    Supports nested odometry messages (``pose.pose``), flat ``x``/``y``/``theta`` keys, and
     ``odom_x``/``odom_y`` aliases. Does **not** treat ``viam-labs:mir-base``
     ``position_x_m``/``position_y_m`` as odom position (those are map-frame).
     """
     if not readings:
         return None
 
-    ros_pose = _parse_ros_odom_pose_block(readings)
-    if ros_pose is not None:
-        return ros_pose
+    nested_pose = _parse_nested_odom_pose_block(readings)
+    if nested_pose is not None:
+        return nested_pose
 
     flat: dict = dict(readings)
     pose_block = readings.get("pose")
@@ -618,15 +647,8 @@ def merge_odom_heading(reading: OdomReading, heading_rad: float) -> OdomReading:
     pose = reading.pose
     if pose is not None:
         pose = Pose2D(pose.x, pose.y, heading_rad)
-    return OdomReading(
-        reading.vx,
-        reading.vy,
-        reading.vtheta,
-        pose=pose,
-        heading_rad=heading_rad,
-        ax=reading.ax,
-        ay=reading.ay,
-    )
+    # replace() keeps every other field (the sampler's yaw_integrated too).
+    return replace(reading, pose=pose, heading_rad=heading_rad)
 
 
 def apply_sensor_upside_down(reading: OdomReading) -> OdomReading:
@@ -678,6 +700,11 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
     pose = reading.pose
     if pose is not None:
         pose = Pose2D(pose.x, pose.y, normalize_angle(pose.theta - mount_yaw_rad))
+    # A lean is a small turn about an axis in the floor plane: it rotates
+    # with the mount like any other vector.
+    roll, pitch = reading.roll, reading.pitch
+    if roll is not None and pitch is not None:
+        roll, pitch = c * roll - s * pitch, s * roll + c * pitch
     return OdomReading(
         vx,
         vy,
@@ -686,6 +713,8 @@ def apply_sensor_mount_yaw(reading: OdomReading, mount_yaw_rad: float) -> OdomRe
         heading_rad=heading,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 
@@ -700,6 +729,11 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
     ax = ay = None
     if body_xy is not None:
         ax, ay = body_xy
+    # A yaw-only orientation reads as exactly level: no lean is known then.
+    rpy = _parse_euler_rpy_rad(readings)
+    roll = pitch = None
+    if rpy is not None and (rpy[0] != 0.0 or rpy[1] != 0.0):
+        roll, pitch = float(rpy[0]), float(rpy[1])
     return OdomReading(
         vx,
         vy,
@@ -708,11 +742,13 @@ def parse_odom_from_readings(readings: Mapping) -> OdomReading:
         heading_rad=heading_rad,
         ax=ax,
         ay=ay,
+        roll=roll,
+        pitch=pitch,
     )
 
 
 def viam_pose_to_pose2d(x_mm: float, y_mm: float, theta_deg: float) -> Pose2D:
-    """Convert a Viam SLAM ``Pose`` (mm, degrees) into a ROS-style ``Pose2D``."""
+    """Convert a Viam SLAM ``Pose`` (mm, degrees) into a ``Pose2D`` (m, rad)."""
     return Pose2D(mm_to_m(x_mm), mm_to_m(y_mm), math.radians(theta_deg))
 
 
@@ -734,7 +770,7 @@ def pose2d_to_viam_slam_pose(
     Uses the planar OV convention (``o_z=1``, yaw in ``theta``) that RDK /
     cartographer use. ``yaw_offset_deg`` is added to the reported yaw only —
     useful when the App arrow is a fixed angular bias relative to the map PCD
-    while internal ROS TF is already consistent.
+    while the internal transforms are already consistent.
     """
     x_mm, y_mm, theta_deg = pose2d_to_viam_pose(pose)
     return (
@@ -758,10 +794,10 @@ def occupancy_grid_to_pcd(
     origin_y: float,
     occupied_threshold: int = 65,
 ) -> bytes:
-    """Convert a Nav2 occupancy grid into a binary PCD point cloud.
+    """Convert an occupancy grid into a binary PCD point cloud.
 
     Args:
-        grid: 2D int array (row-major, shape ``(height, width)``) using the ROS
+        grid: 2D int array (row-major, shape ``(height, width)``) using the
             occupancy convention: -1 unknown, 0 free, 100 fully occupied.
         resolution: meters per cell.
         origin_x/origin_y: world coordinates (meters) of cell (0, 0)'s lower-left
@@ -813,7 +849,7 @@ def chunk_bytes(data: bytes, chunk_size: int = 1 << 20) -> List[bytes]:
 
 
 def path_msg_to_points(path_msg, *, max_points: int = 400) -> List[Dict[str, float]]:
-    """Convert a ``nav_msgs/Path``-like object into ``[{x,y,theta}, ...]``.
+    """Convert a path object (``poses[i].pose``) into ``[{x,y,theta}, ...]``.
 
     Downsamples evenly when longer than ``max_points``, keeping endpoints.
     Coordinates are meters / radians in the path's frame (normally ``map``).
@@ -883,7 +919,7 @@ class LidarPoints:
 
 @dataclass
 class LaserScan2D:
-    """A minimal, ROS-agnostic representation of a 2D laser scan."""
+    """A minimal representation of a 2D laser scan."""
 
     ranges: np.ndarray  # shape (N,), meters; inf/nan for no return
     angle_min: float  # radians
@@ -900,6 +936,11 @@ class LaserScan2D:
     cloud_xy: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
     # Same points with height, so mapping can raytrace each Z band alone.
     cloud_xyz: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
+    # The cloud was turned level by the robot's lean (``prepare_lidar_point_cloud``'s ``level``).
+    leveled: bool = field(default=False, repr=False, compare=False)
+    # When the middle of the sweep was measured (``time.monotonic``), from the
+    # driver's own stamp; None when the read time stands in for it.
+    captured_at: Optional[float] = field(default=None, repr=False, compare=False)
 
     def to_points(self) -> np.ndarray:
         """Return valid scan returns as ``(M, 2)`` XY points in the target frame."""
@@ -1223,7 +1264,7 @@ def merge_lidar_and_depth_scans(
 def camera_optical_to_sensor_frame(points: np.ndarray) -> np.ndarray:
     """Map camera optical coordinates into the lidar/sensor body frame.
 
-    Optical (RealSense / OpenCV / ROS ``_optical_frame``):
+    Optical (RealSense / OpenCV camera frame):
       X right, Y down, Z forward (into the scene).
 
     Sensor / ``base_link``-style body axes used by mount + z filtering:
@@ -1300,6 +1341,45 @@ def _planar_scan(points: np.ndarray) -> bool:
     return float(np.max(z) - np.min(z)) < 0.01
 
 
+def cloud_is_planar(points: np.ndarray) -> bool:
+    """True for a 2D lidar's cloud in its own frame: no point has height. Such a cloud is not leveled."""
+    pts = np.asarray(points, dtype=float)
+    return pts.ndim != 2 or pts.shape[0] == 0 or _planar_scan(pts)
+
+
+# A robot leaning past LEVEL_FROM_RAD has its 3D clouds leveled until its lean
+# is back under LEVEL_UNTIL_RAD. Below that an IMU's lean is mostly its own
+# wobble: on IILABS's level floor (about 0.5 +- 0.3 deg) leveling by it moved
+# the height band's edges from frame to frame and SLAM's error grew by 1-2 cm,
+# while a ramp or a humanoid standing 5 degrees nose-down is well past it.
+LEVEL_FROM_RAD = math.radians(1.5)
+LEVEL_UNTIL_RAD = math.radians(1.0)
+
+
+def keeps_leveling(leveling: bool, roll: float, pitch: float) -> bool:
+    """Whether to level by ``(roll, pitch)``, given whether the last lean was leveled by."""
+    return math.hypot(roll, pitch) >= (LEVEL_UNTIL_RAD if leveling else LEVEL_FROM_RAD)
+
+
+def level_points(points: np.ndarray, roll: float, pitch: float) -> np.ndarray:
+    """base_link points turned by the robot's roll, then its pitch, so up is up.
+
+    ``roll`` and ``pitch`` (radians) are the robot's lean as a movement sensor
+    reports it: about its forward axis, then about its left axis. The frame
+    that comes out keeps the robot's heading and origin but lies level, so a
+    height band cut in it is the same height above the floor ahead as beside.
+    """
+    pts = np.asarray(points, dtype=float)
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y = cr * pts[:, 1] - sr * pts[:, 2]
+    z = sr * pts[:, 1] + cr * pts[:, 2]
+    out = np.column_stack([cp * pts[:, 0] + sp * z, y, -sp * pts[:, 0] + cp * z])
+    if pts.shape[1] > 3:
+        out = np.column_stack([out, pts[:, 3:]])
+    return out
+
+
 def prepare_lidar_point_cloud(
     points: np.ndarray,
     *,
@@ -1319,14 +1399,24 @@ def prepare_lidar_point_cloud(
     footprint_length_m: float = 0.0,
     footprint_width_m: float = 0.0,
     footprint_radius_m: float = 0.0,
+    self_filter=None,
+    level: Optional[Tuple[float, float]] = None,
 ) -> np.ndarray:
-    """Optical remap → mount → height band (returns base_link XYZ).
+    """Optical remap → mount → level → height band (returns base_link XYZ).
+
+    ``level`` is the robot's ``(roll, pitch)`` lean: a cloud with height is
+    turned by it (``level_points``) before the height band, so a robot that
+    leans does not cut the floor ahead into the band. A 2D lidar's flat cloud
+    (``cloud_is_planar``) is left as it is.
 
     Downsample runs **last** (after height / range gates) so a fixed point
     budget is spent on in-band obstacle hits — not empty/far pixels. For
     ``camera_optical`` clouds, an optional ``range_max`` also crops by optical
     depth (Z) *before* the mount transform to keep gRPC depth paths cheap
     without POSIX shm.
+
+    ``self_filter`` (base_link ``(N, 3)`` points -> bool mask) marks returns
+    from the robot's own parts beyond the base box: an arm, a gripper.
     """
     pts = np.asarray(points, dtype=float)
     if pts.ndim == 2 and pts.size:
@@ -1359,17 +1449,22 @@ def prepare_lidar_point_cloud(
             return np.empty((0, 3))
 
     if points_in_base_link:
+        if level is not None and not _planar_scan(pts):
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
     else:
         if cloud_frame == "camera_optical":
             pts = camera_optical_to_sensor_frame(pts)
         # A 2D graze smears along the ray. Collapse that tail before the
         # footprint crop, or the far end survives as a phantom beside the body.
-        if _planar_scan(pts):
+        planar = _planar_scan(pts)
+        if planar:
             pts = drop_shadowed_planar_returns(pts)
         pts = transform_lidar_mount_to_base_link(
             pts, x=x, y=y, z=z, theta=theta, pitch=pitch, roll=roll
         )
+        if level is not None and not planar:
+            pts = level_points(pts, float(level[0]), float(level[1]))
         pts = filter_points_by_z(pts, z_min, z_max)
 
     # Body rectangle in base_link (+X forward, +Y left). A radial min_range
@@ -1385,6 +1480,13 @@ def prepare_lidar_point_cloud(
             inside = np.hypot(pts[:, 0], pts[:, 1]) <= fr
         if inside.any():
             pts = pts[~inside]
+
+    # The rest of the body, in 3D: an arm reaching past the bumper is seen by
+    # the lidars and would read as a wall in front of the robot.
+    if self_filter is not None and pts.size and pts.shape[1] >= 3:
+        own = np.asarray(self_filter(pts), dtype=bool)
+        if own.shape == (pts.shape[0],) and own.any():
+            pts = pts[~own]
 
     if range_max > 0.0 and pts.size and pts.shape[1] >= 2:
         radial = np.hypot(pts[:, 0], pts[:, 1])
@@ -1754,12 +1856,13 @@ def scan_has_returns(scan: LaserScan2D) -> bool:
     return bool(np.any(np.isfinite(r) & (r >= scan.range_min) & (r <= scan.range_max)))
 
 
-# MiR250 laser mounts (meters, radians) — keep in sync with viam-mir-base mir_rosbridge.py.
+# MiR250 laser mounts (meters, radians) — keep in sync with viam-mir-base.
 _MIR250_FRONT_MOUNT = Pose2D(0.315 - 0.004485, 0.205, 0.25 * math.pi)
 _MIR250_BACK_MOUNT = Pose2D(-0.315 - 0.004485, -0.205, -0.75 * math.pi)
 
 
-def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
+def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Optional[Pose2D]:
+    """The MiR250 laser's mount for this frame or topic; None for any other lidar."""
     normalized = (frame_id or "").strip().lower()
     if "front" in normalized and "laser" in normalized:
         return _MIR250_FRONT_MOUNT
@@ -1770,7 +1873,19 @@ def _mir_mount_for_scan(frame_id: str, topic: str = "") -> Pose2D:
         return _MIR250_FRONT_MOUNT
     if key in {"b_raw_scan", "b_scan"}:
         return _MIR250_BACK_MOUNT
-    return Pose2D(0.0, 0.0, 0.0)
+    return None
+
+
+def _is_base_frame(frame_id: str) -> bool:
+    """A scan already in the robot's base frame, such as a merged ``/scan``.
+
+    Nothing places it further: a lidar mount applied to it would offset it a
+    second time. The same rule as ``viam-labs:mir-base``'s ``is_base_frame``.
+    """
+    normalized = (frame_id or "").strip().lower()
+    return normalized in {"base_link", "base_footprint", "base"} or normalized.endswith(
+        ("/base_link", "/base_footprint")
+    )
 
 
 def _transform_xy(points_xy: np.ndarray, mount: Pose2D) -> np.ndarray:
@@ -1788,8 +1903,11 @@ def _laser_scan_dict_to_points(
     scan: Mapping,
     *,
     topic: str = "",
+    mount: Optional[Pose2D] = None,
 ) -> LidarPoints:
-    """Convert a MiR/rosbridge LaserScan dict into sensor- and base-frame points."""
+    """Convert a LaserScan dict into sensor- and base-frame points: a MiR250
+    laser's frame by its known mount, a scan already in the base frame as it
+    is, and any other lidar's by ``mount``."""
     ranges = scan.get("ranges") or []
     if not ranges:
         return LidarPoints(sensor=np.empty((0, 3)), base_link=np.empty((0, 3)))
@@ -1800,7 +1918,10 @@ def _laser_scan_dict_to_points(
     range_max = float(scan.get("range_max", 25.0))
     header = scan.get("header") or {}
     frame_id = str(header.get("frame_id") or "")
-    mount = _mir_mount_for_scan(frame_id, topic)
+    if _is_base_frame(frame_id):
+        mount = Pose2D(0.0, 0.0, 0.0)
+    else:
+        mount = _mir_mount_for_scan(frame_id, topic) or mount or Pose2D(0.0, 0.0, 0.0)
 
     sensor_xy: List[Tuple[float, float]] = []
     for index, raw_range in enumerate(ranges):
@@ -1830,7 +1951,7 @@ def _laser_scan_dict_to_points(
 
 
 def mir_laser_scan_message_to_scan2d(scan: Mapping) -> LaserScan2D:
-    """Convert a rosbridge LaserScan dict to ``LaserScan2D`` (keeps native angles)."""
+    """Convert a MiR LaserScan dict to ``LaserScan2D`` (keeps native angles)."""
     raw_ranges = scan.get("ranges") or []
     n = len(raw_ranges)
     ranges = np.full(n, np.inf, dtype=float)
@@ -1914,7 +2035,7 @@ def merge_accumulated_rotation_only(
 
 
 def _mount_rotation(theta: float, pitch: float = 0.0, roll: float = 0.0) -> np.ndarray:
-    """Sensor->base rotation ``Rz(yaw) @ Ry(pitch) @ Rx(roll)`` (ROS convention).
+    """Sensor->base rotation ``Rz(yaw) @ Ry(pitch) @ Rx(roll)``.
 
     Positive pitch tilts the sensor's forward (+x) axis downward.
     """
@@ -2011,8 +2132,20 @@ def base_link_cloud_to_lidar_scan(
     return points_to_scan(xy, **scan_kwargs)
 
 
-def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
-    """Parse ``viam-labs:mir-base:lidar`` ``get_laser_scan`` output into points."""
+def points_from_mir_laser_scan_payload(
+    payload: Mapping, *, mount: Optional[Pose2D] = None
+) -> LidarPoints:
+    """Parse ``get_laser_scan`` output (``viam-labs:mir-base:lidar``, or any
+    lidar serving its shape) into points.
+
+    ``mount`` is the lidar's configured (or framesystem) mount on the base. It
+    places scans whose frame is not a MiR250 laser; those keep their known
+    mounts, and a scan already in the base frame (``base_link``,
+    ``base_footprint``, ``base``) is used as it is. A scan placed off the base
+    origin offers no ``sensor_scan`` (its angles are the sensor's, not the
+    base's), so callers use ``base_link``.
+    """
+    offset = mount is not None and bool(mount.x or mount.y or mount.theta)
     sensor_chunks: List[np.ndarray] = []
     base_chunks: List[np.ndarray] = []
     sensor_scan: Optional[LaserScan2D] = None
@@ -2027,11 +2160,17 @@ def points_from_mir_laser_scan_payload(payload: Mapping) -> LidarPoints:
         entry_age = _coerce_optional_float(entry.get("age_s"))
         if entry_age is not None:
             ages.append(entry_age)
-        if sensor_scan is None:
+        frame_id = str((msg.get("header") or {}).get("frame_id") or "")
+        native = (
+            not offset
+            or _is_base_frame(frame_id)
+            or _mir_mount_for_scan(frame_id, topic) is not None
+        )
+        if sensor_scan is None and native:
             candidate = mir_laser_scan_message_to_scan2d(msg)
             if scan_has_returns(candidate):
                 sensor_scan = candidate
-        chunk = _laser_scan_dict_to_points(msg, topic=topic)
+        chunk = _laser_scan_dict_to_points(msg, topic=topic, mount=mount)
         if chunk.sensor.size:
             sensor_chunks.append(chunk.sensor)
         if chunk.base_link.size:
@@ -2068,12 +2207,38 @@ def parse_pcd(raw: bytes) -> np.ndarray:
     Supports ASCII and uncompressed little-endian binary PCDs with at least x/y/z
     fields. Extra fields (e.g. rgb, intensity) are skipped.
     """
-    if not raw:
+    head = _pcd_head(raw)
+    if head is None:
         return np.empty((0, 3))
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+
+    if not fields or not {"x", "y", "z"} <= set(fields):
+        return np.empty((0, 3))
+
+    if data_fmt == "ascii":
+        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
+        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
+        col = {f: i for i, f in enumerate(fields)}
+        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
+            return np.empty((0, 3))
+        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+
+    structured = _pcd_records(body, fields, sizes, types, counts, npoints)
+    if structured is None or not {"x", "y", "z"} <= set(structured.dtype.names or ()):
+        return np.empty((0, 3))
+    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
+        float
+    )
+
+
+def _pcd_head(raw: bytes):
+    """``(header_text, data_fmt, body, fields, sizes, types, counts, npoints)``, or None."""
+    if not raw:
+        return None
     # Split header (ASCII) from data.
     idx = raw.find(b"DATA ")
     if idx < 0:
-        return np.empty((0, 3))
+        return None
     nl = raw.find(b"\n", idx)
     header_text = raw[:nl].decode("ascii", errors="replace")
     data_fmt = raw[idx + 5 : nl].decode("ascii").strip()
@@ -2104,19 +2269,54 @@ def parse_pcd(raw: bytes) -> np.ndarray:
 
     if not counts:
         counts = [1] * len(fields)
+    return header_text, data_fmt, body, fields, sizes, types, counts, npoints
 
-    if not fields or not {"x", "y", "z"} <= set(fields):
-        return np.empty((0, 3))
 
-    if data_fmt == "ascii":
-        rows = [r.split() for r in body.decode("ascii").splitlines() if r.strip()]
-        arr = np.array(rows, dtype=float) if rows else np.empty((0, len(fields)))
-        col = {f: i for i, f in enumerate(fields)}
-        if not {"x", "y", "z"} <= set(col) or arr.size == 0:
-            return np.empty((0, 3))
-        return arr[:, [col["x"], col["y"], col["z"]]].astype(float)
+def pcd_sweep_middle_s(raw: bytes) -> Optional[float]:
+    """When the middle of a cloud's sweep was measured, in seconds on the sender's clock.
 
-    # Binary: build a numpy structured dtype matching the PCD record layout.
+    From a header comment ``# stamp_ns <n>``, nanoseconds since the epoch at
+    the cloud's first point (``viam:agibot:x2-lidar`` writes it when
+    ``GetPointCloud``'s ``extra`` has ``"stamp": true``), plus the mean of a
+    ``time`` field (seconds after the first point) when the cloud has one.
+    ``None`` without the comment.
+    """
+    head = _pcd_head(raw)
+    if head is None:
+        return None
+    header_text, data_fmt, body, fields, sizes, types, counts, npoints = head
+    stamp_ns = None
+    for line in header_text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "#" and parts[1] == "stamp_ns":
+            try:
+                stamp_ns = int(parts[2])
+            except ValueError:
+                return None
+            break
+    if stamp_ns is None:
+        return None
+    middle = 0.0
+    if "time" in fields:
+        if data_fmt == "ascii":
+            col = fields.index("time")
+            times = [
+                float(r.split()[col])
+                for r in body.decode("ascii").splitlines()
+                if len(r.split()) > col
+            ]
+            middle = float(np.mean(times)) if times else 0.0
+        else:
+            records = _pcd_records(body, fields, sizes, types, counts, npoints)
+            if records is not None and len(records) and "time" in records.dtype.names:
+                times = records["time"].astype(float)
+                times = times[np.isfinite(times)]
+                middle = float(np.mean(times)) if times.size else 0.0
+    return stamp_ns * 1e-9 + middle
+
+
+def _pcd_records(body, fields, sizes, types, counts, npoints) -> Optional[np.ndarray]:
+    """A binary PCD body as a structured array, or None."""
     type_map = {
         ("F", 4): "f4",
         ("F", 8): "f8",
@@ -2134,16 +2334,11 @@ def parse_pcd(raw: bytes) -> np.ndarray:
             name = f if c == 1 else f"{f}_{k}"
             dtype_fields.append((name, np.dtype(np_t)))
     if not dtype_fields:
-        return np.empty((0, 3))
+        return None
     record = np.dtype(dtype_fields)
     record_size = record.itemsize
     if record_size == 0:
-        return np.empty((0, 3))
+        return None
     if npoints == 0:
         npoints = len(body) // record_size
-    structured = np.frombuffer(body[: npoints * record.itemsize], dtype=record)
-    if not {"x", "y", "z"} <= set(structured.dtype.names or ()):
-        return np.empty((0, 3))
-    return np.stack([structured["x"], structured["y"], structured["z"]], axis=1).astype(
-        float
-    )
+    return np.frombuffer(body[: npoints * record.itemsize], dtype=record)

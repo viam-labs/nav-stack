@@ -1,4 +1,4 @@
-"""Inflated costmap from an occupancy grid (pure numpy, no ROS)."""
+"""Inflated costmap from an occupancy grid (pure numpy)."""
 
 from __future__ import annotations
 
@@ -61,7 +61,8 @@ def mark_points_on_occupancy(
             origin_x=occ.origin_x,
             origin_y=occ.origin_y,
         )
-    cells = max(1, int(math.ceil(float(radius_m) / occ.resolution)))
+    # Radius 0 marks only the point's own cell.
+    cells = max(0, int(math.ceil(float(radius_m) / occ.resolution)))
     dy, dx = _disk_offsets(cells)
     for wx, wy in points:
         row, col = occ.world_to_cell(float(wx), float(wy))
@@ -355,8 +356,9 @@ def _limited_cell_distance(seed: np.ndarray, max_r: int) -> np.ndarray:
     rounded up to whole cells, kept up to one extra cell of keep-out on each
     wall and closed gaps 10 cm narrower than the configured footprint.
     The passes are numpy ufuncs, so a full-map rebuild does not hold the GIL
-    the way a Python ring loop does — that stall was hitching the nav loop
-    every time mapping bumped the costmap.
+    the way a Python ring loop over offsets did: that stall hitched the nav
+    loop every time mapping bumped the costmap. The ring loop gave the same
+    distances while localizing, 15-20 times slower on the 10 Hz local costmap.
     """
     seed = np.asarray(seed, dtype=bool)
     h, w = seed.shape
@@ -385,40 +387,6 @@ def _limited_cell_distance(seed: np.ndarray, max_r: int) -> np.ndarray:
     return dist
 
 
-def _ring_cell_distance(seed: np.ndarray, max_r: int) -> np.ndarray:
-    """Same distances as ``_limited_cell_distance``, walked in Python.
-
-    This is the localization path. Mapping uses the numpy field so a full-map
-    rebuild does not freeze the control loop.
-    """
-    seed = np.asarray(seed, dtype=bool)
-    h, w = seed.shape
-    dist = np.full((h, w), _FAR_CELLS, dtype=np.float64)
-    seed_y, seed_x = np.nonzero(seed)
-    if seed_y.size:
-        dist[seed_y, seed_x] = 0.0
-    if max_r <= 0 or seed_y.size == 0:
-        return dist
-    r = int(max_r)
-    cap = r * r
-    offsets = [
-        (dy * dy + dx * dx, dy, dx)
-        for dy in range(-r, r + 1)
-        for dx in range(-r, r + 1)
-        if 0 < dy * dy + dx * dx <= cap
-    ]
-    offsets.sort()
-    for d2, dy, dx in offsets:
-        d = math.sqrt(d2)
-        yy = seed_y + dy
-        xx = seed_x + dx
-        valid = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
-        yy, xx = yy[valid], xx[valid]
-        closer = dist[yy, xx] > d
-        dist[yy[closer], xx[closer]] = d
-    return dist
-
-
 # Soft costs at/above this are shown as inflation in nav-camera / UI.
 # Lower costs are planner-only clearance preference (invisible halo).
 _VIZ_SOFT_MIN = 50
@@ -438,7 +406,6 @@ def build_costmap(
     occupied_threshold: int = 50,
     cost_scaling_factor: float = 4.0,
     clearance_preference_m: float = 0.35,
-    mapping: bool = False,
 ) -> np.ndarray:
     """Return (H, W) uint8 costmap.
 
@@ -449,7 +416,7 @@ def build_costmap(
     the disk → inscribed (hidden so corridors read as workspace). Both stay
     blocked for planning. Between the hard disk and
     ``max(inflation_radius_m, robot_radius_m)`` soft costs decay with clearance
-    past the hard radius (Nav2-style).
+    past the hard radius.
 
     Soft outer radius matches configured ``inflation_radius_m`` (clamped to at
     least the hard disk) — that is what UIs show. An additional low-cost
@@ -495,11 +462,7 @@ def build_costmap(
         return costs
 
     max_r = max(prefer_cells, inflate_cells, inscribed_cells)
-    # Numpy field only while mapping. Localization keeps the ring dilation.
-    if mapping:
-        dist = _limited_cell_distance(seed.astype(bool), max_r)
-    else:
-        dist = _ring_cell_distance(seed, max_r)
+    dist = _limited_cell_distance(seed.astype(bool), max_r)
 
     # Apply inflation costs on free cells (vectorized). Distances are compared
     # in metres against the configured radii, not in rounded-up cells.
@@ -524,7 +487,7 @@ def build_costmap(
         soft = within_soft & ~hard
         if soft.any():
             dist_m = dist_all_m[soft]
-            # Nav2-style: decay with clearance past the hard radius so the
+            # Decay with clearance past the hard radius so the
             # outer soft edge stays meaningful and paths prefer open space.
             clearance_m = np.maximum(0.0, dist_m - inscribed_m)
             soft_costs = np.rint(
@@ -575,7 +538,7 @@ _VIZ_SOFT_MAX = 80
 def costs_to_occupancy_viz(costs: np.ndarray) -> np.ndarray:
     """Convert layered uint8 costs to OccupancyGrid-style int16 for nav-camera.
 
-    Nav2 / nav_view colouring expects: -1 unknown, 0 free, 1..80 optional soft
+    nav_view colouring expects: -1 unknown, 0 free, 1..80 optional soft
     inflation, 90 hard clearance (workspace keep-out next to walls), 99
     inscribed (only when the hard disk was not split), 100 lethal.
 

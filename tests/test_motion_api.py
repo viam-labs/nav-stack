@@ -369,7 +369,7 @@ def test_navigate_route_from_saved_route(monkeypatch, tmp_path):
 
     nav, mgr = _configured_nav()
     _stub_locations(nav, {"a": (0.0, 0.0, 0.0), "b": (2.0, 0.0, 0.0)})
-    store = RouteStore(tmp_path / "routes.json")
+    store = RouteStore(tmp_path)
     store.add("patrol", ["a", "b"])
     nav._routes = MagicMock(return_value=store)  # type: ignore[method-assign]
     _route_status_queue(mgr)

@@ -1,4 +1,4 @@
-"""Tests for ViamWorldIO + get_grid encode/decode (ROS-free nav I/O)."""
+"""Tests for ViamWorldIO + get_grid encode/decode (nav I/O)."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ async def test_viam_world_io_map_pose_drive():
     await asyncio.to_thread(world.set_velocity, 0.2, 0.0, -1.0)
     base.set_velocity.assert_awaited()
     args = base.set_velocity.await_args
-    # viam convention: ROS vx -> Viam linear.y; angular is deg/s not rad/s
+    # viam convention: body vx -> Viam linear.y; angular is deg/s not rad/s
     assert args.kwargs["linear"].y == pytest.approx(200.0)
     assert args.kwargs["angular"].z == pytest.approx(-math.degrees(1.0))
     drive = world.last_drive()
@@ -520,7 +520,7 @@ async def test_near_zero_rpm_retry_widens_arc_instead_of_spinning():
     await asyncio.to_thread(world.set_velocity, 0.15, 0.0, 0.6)
     assert base.set_velocity.await_count == 2
     retry = base.set_velocity.await_args_list[1].kwargs
-    # Still translating (viam convention: ROS vx → linear.y), faster than asked.
+    # Still translating (viam convention: body vx → linear.y), faster than asked.
     assert retry["linear"].y > 150.0
     assert retry["angular"].z == pytest.approx(math.degrees(0.6))
     drive = world.last_drive()
@@ -894,3 +894,91 @@ def test_get_scan_drops_cache_when_no_lidars_configured():
     # max_age_s <= 0 asks not to expire, matching a missed lidar read.
     world._scan_cache_at = time.monotonic() - 10.0  # noqa: SLF001
     assert world.get_scan(0.0) is first
+
+
+def test_slam_mode_comes_from_the_in_process_provider_not_the_client_stub():
+    # Under viam-server the slam dependency is a gRPC client stub with no
+    # ``slam_mode``. Nav then never knew SLAM was mapping, and ran its
+    # mid-drive localization check every 0.75 s (tracer2a's 1 deg/s turns).
+    class Stub:  # like viam.services.slam.client.SLAMClient: no slam_mode
+        pass
+
+    def make(**kw):
+        return ViamWorldIO(
+            slam=Stub(),
+            base=MagicMock(),
+            loop=asyncio.new_event_loop(),
+            cameras={},
+            lidars=[],
+            base_velocity_convention="viam",
+            viz=NavVizStore(),
+            **kw,
+        )
+
+    assert make().slam_mode() is None
+    assert make(slam_mode_provider=lambda: "mapping").slam_mode() == "mapping"
+    assert make(slam_mode_provider=lambda: None).slam_mode() is None
+
+    def boom():
+        raise RuntimeError("registry gone")
+
+    assert make(slam_mode_provider=boom).slam_mode() is None
+
+
+def test_navigation_wires_slam_mode_to_the_registered_slam_service():
+    from src import runtime
+    from src.models.navigation import _slam_mode_provider
+
+    class Svc:
+        def slam_mode(self):
+            return "mapping"
+
+    runtime.register_slam_service("mode-test-slam", Svc())
+    try:
+        assert _slam_mode_provider("mode-test-slam")() == "mapping"
+    finally:
+        runtime.unregister_slam_service("mode-test-slam")
+    assert _slam_mode_provider("mode-test-slam")() is None
+
+
+@pytest.mark.asyncio
+async def test_get_laser_scan_places_a_plain_lidar_by_its_mount():
+    """ViamWorldIO passes the lidar's mount when parsing get_laser_scan."""
+    from src.config import LidarConfig
+
+    # A wall 1 m along the sensor's +X; lidar 0.25 m forward, +X to the base's right.
+    payload = {
+        "scans": [
+            {
+                "topic": "lidar",
+                "message": {
+                    "header": {"frame_id": "lidar"},
+                    "angle_min": 0.0,
+                    "angle_increment": math.pi / 2,
+                    "range_min": 0.1,
+                    "range_max": 10.0,
+                    "ranges": [1.0, None, None, None],
+                },
+            }
+        ]
+    }
+    cam = MagicMock()
+    cam.do_command = AsyncMock(return_value=payload)
+    lidar = LidarConfig(
+        name="lidar", x=0.25, theta=-math.pi / 2, scan_source="get_laser_scan"
+    )
+    world = ViamWorldIO(
+        slam=MagicMock(),
+        base=MagicMock(),
+        loop=asyncio.get_running_loop(),
+        cameras={"lidar": cam},
+        lidars=[lidar],
+    )
+    scan = await world._read_lidar_scan_grpc(cam, lidar)  # noqa: SLF001
+    assert scan is not None
+    hits = np.flatnonzero(np.isfinite(scan.ranges))
+    angles = scan.angle_min + hits * scan.angle_increment
+    xy = np.column_stack(
+        [scan.ranges[hits] * np.cos(angles), scan.ranges[hits] * np.sin(angles)]
+    )
+    assert xy.mean(axis=0) == pytest.approx([0.25, -1.0], abs=0.03)

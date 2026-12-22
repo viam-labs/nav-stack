@@ -130,6 +130,11 @@ class NavSupervisor:
         footprint_guard = bool(overrides.pop("footprint_guard", True))
         self._cfg = resolve_nav_cfg(nav_cfg, **overrides)
         cfg = self._cfg
+        radius = cfg.min_turning_radius_m
+        if radius is not None and not footprint_guard:
+            # Without the guard there is no maneuver search, so nothing could
+            # turn a car-like base around.
+            raise ValueError("kinematics 'ackermann' needs the footprint guard")
         b = cfg.builtin
 
         self._loc_refine_tries = 0
@@ -171,15 +176,31 @@ class NavSupervisor:
         body_radius_m = cfg.inscribed_radius_m()
 
         # Rectangular collision guard: exact body; clearance_m sets keep-out pad.
+        # Arms, grippers and attachments that reach past the base come from
+        # the robot body the world tracks (``robot_body``), live.
         self._guard: Optional[FootprintGuard] = None
         if footprint_guard:
             clearance = max(0.0, float(robot_radius_m) - float(body_radius_m))
+            padding = min(max(clearance, 0.04), 0.15)
+            if radius is not None:
+                # Arcs are modelled about the body center, but a car turns
+                # about its rear axle (~a quarter length back). The center then
+                # runs on a circle d²/2R wider than modelled.
+                # ponytail: d is a guess; make it config if tight turns clip.
+                d_axle = nose_offset / 2.0
+                padding += d_axle * d_axle / (2.0 * float(radius))
             self._guard = FootprintGuard(
                 GuardConfig(
                     length_m=2.0 * nose_offset,
                     width_m=2.0 * float(body_radius_m),
-                    padding_m=min(max(clearance, 0.04), 0.15),
-                )
+                    padding_m=padding,
+                    min_turn_radius_m=radius,
+                    goal_xy_tol_m=b.xy_goal_tolerance,
+                    goal_yaw_tol_rad=b.yaw_goal_tolerance,
+                    sideways=cfg.moves_sideways(),
+                    max_vel_y=float(cfg.max_vel_y) if cfg.moves_sideways() else 0.0,
+                ),
+                body=getattr(world, "robot_body", None),
             )
         self._depth_memory = DepthObstacleMemory(
             length_m=2.0 * nose_offset, width_m=2.0 * float(body_radius_m)
@@ -211,9 +232,12 @@ class NavSupervisor:
                     width_m=b.local_costmap_width_m,
                     height_m=b.local_costmap_height_m,
                     resolution=b.local_costmap_resolution,
-                    inflation_radius_m=cfg.effective_local_inflation_radius_m(),
-                    robot_radius_m=robot_radius_m,
-                    body_radius_m=body_radius_m,
+                    # Wider by what reaches past the base to the side, as the
+                    # body stands when the goal starts.
+                    inflation_radius_m=cfg.effective_local_inflation_radius_m()
+                    + self._body_wider_m,
+                    robot_radius_m=robot_radius_m + self._body_wider_m,
+                    body_radius_m=body_radius_m + self._body_wider_m,
                     cost_scaling_factor=b.cost_scaling_factor,
                 )
             )
@@ -273,10 +297,14 @@ class NavSupervisor:
 
         stop_m = max(float(cfg.simple_stop_distance), nose_offset + NOSE_STOP_MARGIN_M)
         self._follower = FollowerConfig(
+            min_turn_radius_m=radius,
+            ackermann=radius is not None,
             lookahead_m=b.lookahead_m,
             min_lookahead_m=b.min_lookahead_m,
             max_lookahead_m=b.max_lookahead_m,
             approach_dist_m=b.approach_dist_m,
+            rotate_in_place_rad=b.rotate_in_place_rad,
+            rotate_exit_rad=b.rotate_exit_rad,
             waypoint_tolerance_m=max(0.1, b.xy_goal_tolerance),
             # Keeps translating arcs above the base's inner-wheel "nearly 0 RPM"
             # rejection. From the footprint width when configured, else ≈0.6·r.
@@ -284,6 +312,9 @@ class NavSupervisor:
             max_linear_accel_mps2=b.max_linear_accel_mps2,
             max_linear_decel_mps2=b.max_linear_decel_mps2,
             max_angular_accel_rad_s2=b.max_angular_accel_rad_s2,
+            kinematics=cfg.kinematics,
+            max_vel_y=float(cfg.max_vel_y) if cfg.moves_sideways() else 0.0,
+            slide_max_m=float(cfg.slide_max_m),
             motion=SimpleMotionConfig(
                 poll_interval_s=cfg.control_period_s(),
                 xy_tolerance_m=b.xy_goal_tolerance,
@@ -318,23 +349,39 @@ class NavSupervisor:
 
     # -- Config accessors (read ``self._cfg``; no kwargs copy) ----------------
     @property
+    def _body_wider_m(self) -> float:
+        """How much farther to either side the body reaches than the base.
+
+        Planning keeps the base's center this much farther from walls, so an
+        arm held out to the side fits through the gaps it plans for. What
+        reaches ahead or behind is left to the guard, as the base's own length
+        is.
+        """
+        guard = self._guard
+        if guard is None or not len(guard.parts):
+            return 0.0
+        return max(0.0, guard.half_width_m - guard._hw)  # noqa: SLF001
+
+    @property
     def _inflation(self) -> float:
-        return self._cfg.effective_inflation_radius_m()
+        return self._cfg.effective_inflation_radius_m() + self._body_wider_m
 
     @property
     def _robot_radius(self) -> float:
-        return self._cfg.hard_clearance_radius_m()
+        return self._cfg.hard_clearance_radius_m() + self._body_wider_m
 
     @property
     def _body_radius(self) -> float:
-        return self._cfg.inscribed_radius_m()
+        return self._cfg.inscribed_radius_m() + self._body_wider_m
 
     @property
     def _spin_radius(self) -> float:
-        return max(
-            self._cfg.hard_clearance_radius_m(),
-            self._cfg.circumscribed_radius_m(),
-        )
+        spin = max(self._robot_radius, self._cfg.circumscribed_radius_m())
+        guard = self._guard
+        if guard is not None and len(guard.parts):
+            # An arm held out sweeps its own circle when the robot turns.
+            spin = max(spin, guard.reach_m)
+        return spin
 
     @property
     def _cost_scaling(self) -> float:
@@ -641,7 +688,6 @@ class NavSupervisor:
                     body_radius_m=self._body_radius,
                     cost_scaling_factor=self._cost_scaling,
                     clearance_preference_m=self._clearance_preference_m,
-                    mapping=self._slam_is_mapping(),
                 )
                 with self._global_cache_lock:
                     self._global_occ_cache = occ
@@ -716,6 +762,9 @@ class NavSupervisor:
             cmd,
             forward_clearance_m=forward_clearance_m,
             body_length_m=body_len,
+            min_turn_radius_m=guard.cfg.min_turn_radius_m
+            if guard is not None
+            else None,
         )
         if lifted is not cmd:
             self._last_sent_cmd = lifted
@@ -733,6 +782,21 @@ class NavSupervisor:
             pct,
             max_linear_mps=self._max_vel_x,
         )
+        return DriveCommand(vx, vy, vtheta, cmd.done)
+
+    def _apply_safety_arc(self, cmd: DriveCommand) -> DriveCommand:
+        """Slow the command to what the safety sensor's arc allows.
+
+        The world takes the limit again on what it sends (``safety_arc_deg``);
+        taking it here too lets the status, the speed estimate and the next
+        tick see the command as it is driven.
+        """
+        limit = getattr(self._world, "limit_to_safety_arc", None)
+        if limit is None or cmd.done:
+            return cmd
+        vx, vy, vtheta = limit(cmd.vx, cmd.vy, cmd.vtheta)
+        if (vx, vy, vtheta) == (cmd.vx, cmd.vy, cmd.vtheta):
+            return cmd
         return DriveCommand(vx, vy, vtheta, cmd.done)
 
     def plan(
@@ -756,7 +820,6 @@ class NavSupervisor:
             return PlanResult(
                 feasible=False, error_code=6, error_msg="occupancy map unavailable"
             )
-        mapping = self._slam_is_mapping()
         masks = self._zone_masks(map_data)
         keepout = None if masks is None else masks.keepout
         result = plan_path(
@@ -777,7 +840,6 @@ class NavSupervisor:
             paint_corridor=paint_corridor,
             dynamic_obstacle_radius_m=max(0.05, min(self._robot_radius, 0.12)),
             max_goal_snap_m=self._max_goal_snap_m,
-            mapping=mapping,
             keepout_mask=keepout,
         )
         if result.feasible:
@@ -794,7 +856,6 @@ class NavSupervisor:
                 xy_tolerance_m=self._follower.motion.xy_tolerance_m,
                 scan=scan,
                 local_view=local_view,
-                mapping=mapping,
                 keepout_mask=keepout,
             )
         if result.feasible and self._smooth_path:
@@ -820,7 +881,6 @@ class NavSupervisor:
                     clearance_preference_m=self._clearance_preference_m,
                     enabled=True,
                     sample_spacing_m=self._smooth_spacing,
-                    mapping=mapping,
                     keepout_mask=keepout,
                 )
             result.path = smoothed
@@ -1622,8 +1682,8 @@ class NavSupervisor:
             bearing = self._corridor_prefer_rad(pose, goal, path)
         yaw = open_corridor_yaw(
             body,
-            half_length_m=guard._hl,
-            half_width_m=guard._hw + guard.cfg.padding_m,
+            half_length_m=guard.front_m,
+            half_width_m=guard.half_width_m + guard.cfg.padding_m,
             prefer_rad=bearing,
             min_travel_m=CORRIDOR_MIN_TRAVEL_M,
             max_yaw_rad=CORRIDOR_MAX_YAW_RAD,
@@ -1678,8 +1738,8 @@ class NavSupervisor:
     ) -> tuple[DriveCommand, str]:
         """Twist that takes the scan corridor without a full stop when it can.
 
-        A few degrees is a creep with yaw, the way Nav2 regulated pure
-        pursuit closes a carrot bearing under ~45°. The arc is checked on
+        A few degrees is a creep with yaw, the way regulated pure pursuit
+        closes a carrot bearing under ~45°. The arc is checked on
         the raw scan; if the nose is already touching, fall back to an
         in-place spin so the guard does not zero the command.
         """
@@ -1719,8 +1779,8 @@ class NavSupervisor:
     ) -> bool:
         """Skip a blocking global replan the scan can already drive through.
 
-        Nav2's controller keeps publishing velocity while ComputePathToPose
-        fails. An inscribed centerline stays ``static_blocked`` for a whole
+        A path follower should keep driving while a global replan fails.
+        An inscribed centerline stays ``static_blocked`` for a whole
         corridor, and zeroing the base for that search every second is the
         start/stop. Still replan on a pose jump, a rock, or a real stuck
         nose with no scan opening.

@@ -125,8 +125,8 @@ def test_wheel_path_uses_linear_velocity_and_skips_accel():
         lv=(0.5, 0.0, 0.0),
         la=(1.0, 1.0, 9.81),
     )
-    # Explicit ROS convention: +x forward (legacy test fixture).
-    reading, _ = _read(s, TypedOdomConfig(velocity_convention="ros"))
+    # Explicit X-forward convention.
+    reading, _ = _read(s, TypedOdomConfig(velocity_convention="x_forward"))
     assert reading.vx == pytest.approx(0.5)
     assert reading.vy == pytest.approx(0.0)
     assert reading.vtheta == pytest.approx(math.radians(10.0))
@@ -158,8 +158,8 @@ def test_viam_y_forward_keeps_forward_on_vy():
     assert dbg["velocity_convention"] == "viam"
 
 
-def test_viam_twist_integrator_moves_forward_in_ros_world():
-    """Y-forward body vy integrates to +X in the ROS world (theta=0)."""
+def test_viam_twist_integrator_moves_forward_along_world_x():
+    """Y-forward body vy integrates to +X in the world (theta=0)."""
     s = FakeMovementSensor(
         angular_velocity=True,
         linear_velocity=True,
@@ -344,8 +344,9 @@ def test_planar_ov_theta_is_yaw_not_axis_atan2():
 
     # 90° about +Z must yield yaw=90°, even with slight axis tilt noise.
     r, p, y = conv.orientation_vector_to_rpy(0.02, -0.01, 0.999, 90.0, theta_unit="deg")
-    assert r == pytest.approx(0.0)
-    assert p == pytest.approx(0.0)
+    # The tilt itself is reported (about 1.3° here), not zeroed.
+    tilt = math.acos(0.999 / math.sqrt(0.02**2 + 0.01**2 + 0.999**2))
+    assert math.cos(r) * math.cos(p) == pytest.approx(math.cos(tilt))
     assert y == pytest.approx(math.radians(90.0))
 
 
@@ -364,3 +365,135 @@ def test_sync_heading_aligns_twist_integrator():
     assert second.pose is not None
     assert second.pose.x == pytest.approx(0.0, abs=1e-9)
     assert second.pose.y == pytest.approx(0.1)
+
+
+# -- a movement sensor whose axes differ from the base's -------------------------
+
+
+def test_x_forward_leg_odometry_on_a_y_forward_base_reads_forward_on_vy():
+    # AgiBot X2: leg odometry reports +x forward, +y left; the base drives on
+    # Viam linear.y. Readings come out in the base's axes, so every consumer
+    # that converts with base_velocity_convention gets forward right.
+    s = FakeMovementSensor(
+        angular_velocity=True, linear_velocity=True, lv=(0.5, 0.1, 0.0)
+    )
+    times = iter([100.0, 100.2])
+    reader = TypedMovementSensorOdom(
+        s,
+        TypedOdomConfig(
+            velocity_convention="viam", sensor_velocity_convention="x_forward"
+        ),
+        clock=lambda: next(times),
+    )
+    first = asyncio.run(reader.read())
+    second = asyncio.run(reader.read())
+    # Viam axes: +y forward, +x right; 0.1 m/s left is -0.1 on x.
+    assert first.vy == pytest.approx(0.5)
+    assert first.vx == pytest.approx(-0.1)
+    # Dead reckoning: forward is world +X, left is world +Y.
+    assert second.pose.x == pytest.approx(0.1)
+    assert second.pose.y == pytest.approx(0.02)
+    dbg = reader.debug_dict()
+    assert dbg["remapped"] is True
+    assert (dbg["raw_lv_x"], dbg["raw_lv_y"]) == (
+        pytest.approx(0.5),
+        pytest.approx(0.1),
+    )
+
+
+@pytest.mark.parametrize(
+    "base, sensor, lv, expected",
+    [
+        ("viam", "", (0.1, 0.5), (0.1, 0.5)),
+        ("viam", "viam", (0.1, 0.5), (0.1, 0.5)),
+        ("viam", "mir", (0.1, 0.5), (0.1, 0.5)),
+        ("x_forward", "x_forward", (0.5, 0.1), (0.5, 0.1)),
+        # A Y-forward sensor on an X-forward base: forward 0.5, right 0.1.
+        ("x_forward", "viam", (0.1, 0.5), (0.5, -0.1)),
+    ],
+)
+def test_sensor_axes_convert_only_when_they_differ(base, sensor, lv, expected):
+    s = FakeMovementSensor(linear_velocity=True, lv=(*lv, 0.0))
+    reading, reader = _read(
+        s,
+        TypedOdomConfig(velocity_convention=base, sensor_velocity_convention=sensor),
+    )
+    assert (reading.vx, reading.vy) == (
+        pytest.approx(expected[0]),
+        pytest.approx(expected[1]),
+    )
+    assert reader.debug_dict()["remapped"] is (lv != expected)
+
+
+def test_wheel_odometry_reads_the_lean_only_once_asked():
+    # Wheel/leg odometry needs no orientation for its twist, so the reader
+    # skips it; leveling 3D clouds needs the lean.
+    s = FakeMovementSensor(
+        angular_velocity=True, linear_velocity=True, orientation=True
+    )
+    reader = TypedMovementSensorOdom(s, TypedOdomConfig())
+    plain = asyncio.run(reader.read())
+    assert plain.roll is None and plain.pitch is None
+    assert "get_orientation" not in s.calls
+    reader.want_lean()
+    leaning = asyncio.run(reader.read())
+    assert leaning.roll == pytest.approx(0.0) and leaning.pitch == pytest.approx(0.0)
+    assert s.calls["get_orientation"] == 1
+    # Without orientation support, asking changes nothing.
+    bare = FakeMovementSensor(angular_velocity=True, linear_velocity=True)
+    bare_reader = TypedMovementSensorOdom(bare, TypedOdomConfig(read_lean=True))
+    assert asyncio.run(bare_reader.read()).pitch is None
+    assert "get_orientation" not in bare.calls
+
+
+def test_a_leaning_robots_orientation_keeps_its_roll_and_pitch():
+    # A live AgiBot X2 standing still (2026-12-14): its torso IMU's
+    # GetOrientation, and its accelerometer, which reads gravity as 4.97° of
+    # nose-down pitch and 0.64° of roll. Near-level orientations once came
+    # back with roll and pitch zeroed, so nothing was leveled.
+    from src.geom import conversions as conv
+
+    ov = (0.02166865622027858, -0.08389315462374247, 0.9962391315634969, 7.26615944)
+    roll, pitch, yaw = conv.euler_from_orientation_vector(*ov)
+    assert math.degrees(pitch) == pytest.approx(4.93, abs=0.01)
+    assert math.degrees(roll) == pytest.approx(0.63, abs=0.01)
+    assert math.degrees(yaw) == pytest.approx(7.27, abs=0.01)  # unchanged: theta
+    ax, ay = conv.gravity_compensated_body_accel(
+        (-0.8495443336661904, 0.10989720258899033, 9.779705294451118), roll, pitch, yaw
+    )
+    assert abs(ax) < 0.02 and abs(ay) < 0.02  # gravity gone, robot still
+
+
+def test_near_level_roll_and_pitch_match_viams_own_conversion():
+    from viam.spatialmath import OrientationVector
+
+    from src.geom import conversions as conv
+
+    rng = __import__("numpy").random.default_rng(3)
+    for _ in range(200):
+        tilt = math.radians(rng.uniform(0.0, 19.0))
+        lon = rng.uniform(-math.pi, math.pi)
+        theta = rng.uniform(-180.0, 180.0)
+        o = (
+            math.sin(tilt) * math.cos(lon),
+            math.sin(tilt) * math.sin(lon),
+            math.cos(tilt),
+        )
+        roll, pitch, _yaw = conv.euler_from_orientation_vector(*o, theta)
+        e = (
+            OrientationVector.from_proto(
+                Orientation(o_x=o[0], o_y=o[1], o_z=o[2], theta=theta)
+            )
+            .to_quaternion()
+            .to_euler_angles()
+        )
+        assert roll == pytest.approx(e.roll, abs=1e-9)
+        assert pitch == pytest.approx(e.pitch, abs=1e-9)
+
+
+def test_an_upside_down_sensor_still_reports_no_tilt():
+    from src.geom import conversions as conv
+
+    roll, pitch, yaw = conv.euler_from_orientation_vector(0.05, 0.0, -0.998, 30.0)
+    assert (roll, pitch) == (0.0, 0.0)
+    assert math.degrees(yaw) == pytest.approx(-30.0)

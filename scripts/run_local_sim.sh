@@ -38,9 +38,12 @@ if [ ! -x "${ROOT}/run.sh" ]; then
 fi
 
 if [ ! -d "${ROOT}/.venv" ]; then
-  echo "[local-sim] creating Python venv via setup.sh (ROS-free)…"
+  echo "[local-sim] creating Python venv via setup.sh…"
   "${ROOT}/setup.sh"
 fi
+
+# nav-stack's hottest loops are C; build them from this checkout's source.
+"${ROOT}/src/native/build.sh"
 
 BIND_ADDRESS="${BIND:-:8081}"
 MAPS_DIR="${MAPS_DIR:-${ROOT}/.local/sim-maps}"

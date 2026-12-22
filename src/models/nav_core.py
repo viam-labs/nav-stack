@@ -17,7 +17,7 @@ import math
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Mapping, Optional, Sequence
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 from google.protobuf.timestamp_pb2 import Timestamp
 from grpclib.const import Status
@@ -51,7 +51,9 @@ from viam.utils import ValueTypes
 
 from ..config import NavConfig, body_twist_to_viam_set_velocity
 from ..geom import conversions as conv
+from ..nav.motion.base_envelope import limit_to_turn_radius
 from ..nav.motion.motion_summary import summarize_nav_motion
+from ..nav.motion.safety_arc import body_rects, limit_twist, turn_in_place_max_rad_s
 from ..nav.motion.simple_motion import (
     ObstacleConfig,
     SimpleMotionCanceled,
@@ -76,17 +78,6 @@ _TERMINAL_PLAN_STATES = frozenset(
         PlanState.PLAN_STATE_STOPPED,
     }
 )
-
-
-def _world_is_mapping(world) -> bool:
-    """True only while the in-process SLAM service is building the map."""
-    fn = getattr(world, "slam_mode", None)
-    if not callable(fn):
-        return False
-    try:
-        return str(fn() or "") == "mapping"
-    except Exception:  # noqa: BLE001
-        return False
 
 
 def _nav_status_to_plan_state(status: Mapping) -> PlanState:
@@ -160,6 +151,13 @@ class _SuspendedNav:
             out["route_total"] = len(self.route_waypoints or [])
             out["loop"] = bool(self.route_loop)
         return out
+
+
+def nav_limits_for_status(cfg: NavConfig) -> dict:
+    return {
+        "max_linear_mps": float(cfg.max_linear_velocity),
+        "max_angular_rad_s": float(cfg.max_vel_theta),
+    }
 
 
 _NAV_DO_ALIASES = build_alias_map(
@@ -558,13 +556,13 @@ class NavServiceBase(NavigationApi, Navigation):
         return handle
 
     def _locations(self) -> LocationStore:
-        return LocationStore(self._active_handle().locations_path)
+        return LocationStore(self._active_handle().root)
 
     def _routes(self) -> RouteStore:
-        return RouteStore(self._active_handle().routes_path)
+        return RouteStore(self._active_handle().root)
 
     def _zones(self) -> ZoneStore:
-        return ZoneStore(self._active_handle().zones_path)
+        return ZoneStore(self._active_handle().root)
 
     def _route_to_dict(self, route: Route, *, resolve: bool = True) -> dict:
         """Serialize a route; optionally attach pose fields from locations."""
@@ -705,35 +703,26 @@ class NavServiceBase(NavigationApi, Navigation):
     def _cmd_update_location(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
-        old_name = str(command["name"])
+        new_name = command.get("new_name")
         loc = self._locations().update(
-            old_name,
+            str(command["name"]),
             x=command.get("x"),
             y=command.get("y"),
             theta=command.get("theta"),
-            new_name=command.get("new_name"),
+            new_name=None if new_name is None else str(new_name),
         )
-        new_name = command.get("new_name")
-        if new_name is not None and str(new_name) != old_name:
-            self._routes().rename_location_refs(old_name, str(new_name))
         return {"location": loc.to_dict()}
 
     def _cmd_delete_location(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
-        name = str(command["name"])
-        self._locations().delete(name)
-        self._routes().remove_location_refs(name)
+        self._locations().delete(str(command["name"]))
         return {"status": "deleted"}
 
     def _cmd_delete_all_locations(
         self, command: Mapping[str, ValueTypes]
     ) -> Mapping[str, ValueTypes]:
         self._locations().delete_all()
-        # Empty locations → clear every route's waypoints (routes remain).
-        routes = self._routes()
-        for route in routes.list():
-            routes.clear_waypoints(route.name)
         return {"status": "deleted"}
 
     def _cmd_add_route(
@@ -1086,6 +1075,7 @@ class NavServiceBase(NavigationApi, Navigation):
 
         def _status():
             status = mgr.nav_status()
+            driving = bool(status.get("active"))
             simple = dict(self._simple_nav_status)
             status["simple_nav"] = simple
             if simple.get("state") == "active":
@@ -1105,7 +1095,11 @@ class NavServiceBase(NavigationApi, Navigation):
             if isinstance(state, dict):
                 status["localization_state"] = dict(state)
             pose = status.get("pose")
-            if not isinstance(pose, dict) or "x" not in pose:
+            if not driving or not isinstance(pose, dict) or "x" not in pose:
+                # Between goals the status is the last goal's final one, and
+                # its pose is where that goal ended. On one robot SLAM was
+                # given a new pose after a goal and this still reported the
+                # old one, 4.1 m away and facing the other way.
                 live = self._live_map_pose_dict(mgr)
                 if live is not None:
                     status["pose"] = live
@@ -1135,6 +1129,7 @@ class NavServiceBase(NavigationApi, Navigation):
                     status["footprint_length_m"] = diam
                     status["footprint_width_m"] = diam
                 status["robot_radius_m"] = float(cfg.hard_clearance_radius_m())
+                status["limits"] = nav_limits_for_status(cfg)
             except Exception:  # noqa: BLE001
                 pass
             return status
@@ -1241,8 +1236,7 @@ class NavServiceBase(NavigationApi, Navigation):
                             zone_rev = int(rev_fn())
                         except Exception:  # noqa: BLE001
                             zone_rev = 0
-                    mapping = _world_is_mapping(world)
-                    key = (generation, zone_rev, mapping)
+                    key = (generation, zone_rev)
                     if (
                         cached is not None
                         and generation is not None
@@ -1287,7 +1281,6 @@ class NavServiceBase(NavigationApi, Navigation):
                         robot_radius_m=cfg.hard_clearance_radius_m(),
                         body_radius_m=cfg.inscribed_radius_m(),
                         cost_scaling_factor=float(cfg.builtin.cost_scaling_factor),
-                        mapping=mapping,
                     )
                     cm = costmap_viz_dict(occ, costs)
                     self._builtin_costmap_cache = cm
@@ -1438,7 +1431,6 @@ class NavServiceBase(NavigationApi, Navigation):
                         robot_radius_m=cfg.hard_clearance_radius_m(),
                         body_radius_m=cfg.inscribed_radius_m(),
                         cost_scaling_factor=float(bcfg.cost_scaling_factor),
-                        mapping=_world_is_mapping(world),
                     )
                     self._idle_global_occ = global_occ
                     self._idle_global_costs = global_costs
@@ -1453,7 +1445,6 @@ class NavServiceBase(NavigationApi, Navigation):
                 scan,
                 global_occ=global_occ,
                 global_costs=global_costs,
-                mapping=_world_is_mapping(world),
             )
             cm = local_view_viz_dict(local_view)
         except Exception:  # noqa: BLE001
@@ -2200,6 +2191,46 @@ class NavServiceBase(NavigationApi, Navigation):
         if was_active:
             self._simple_nav_status = {"state": "canceled", "motion": "simple"}
 
+    def _limit_to_safety_arc(
+        self, vx: float, vy: float, vtheta: float
+    ) -> Tuple[float, float, float]:
+        """The twist as the safety sensor's arc allows it (``safety_arc_deg``).
+
+        Every command this service sends the base passes through here: the
+        navigator's (as the world's ``safety_limit``), simple ``go_to_*``
+        motion and ``test_drive``. The body is read as it is now, so a
+        footprint from the frame system and an arm that has moved both count.
+        """
+        cfg = self._cfg
+        arc = cfg.safety_arc() if cfg is not None else None
+        if arc is None:
+            return vx, vy, vtheta
+        rects = body_rects(
+            cfg.nose_offset_m(),
+            cfg.inscribed_radius_m(),
+            getattr(self, "_robot_body", None),
+        )
+        return limit_twist(vx, vy, vtheta, arc, rects)
+
+    def _log_safety_arc(self, cfg: NavConfig) -> None:
+        """Say once, at configure time, what the arc's limit means for this body."""
+        arc = cfg.safety_arc()
+        if arc is None:
+            return
+        turn = turn_in_place_max_rad_s(
+            arc, body_rects(cfg.nose_offset_m(), cfg.inscribed_radius_m())
+        )
+        LOGGER.info(
+            "safety arc: %.0f deg wide, centered %.0f deg from straight ahead; "
+            "at most %.2f m/s outside it%s",
+            arc.width_deg,
+            arc.center_deg,
+            arc.outside_max_mps,
+            ""
+            if turn is None
+            else f" (a turn in place at most {turn:.2f} rad/s for the base alone)",
+        )
+
     async def _stop_base(self) -> None:
         base = self._base
         if base is None:
@@ -2223,11 +2254,7 @@ class NavServiceBase(NavigationApi, Navigation):
         node = getattr(runtime.manager, "node", None)
         io = node._io if node is not None else None
 
-        vx = float(
-            command.get(
-                "vx", command.get("body_vx_mps", command.get("ros_vx_mps", 0.0))
-            )
-        )
+        vx = float(command.get("vx", command.get("body_vx_mps", 0.0)))
         vy = float(command.get("vy", command.get("body_vy_mps", 0.0)))
         vtheta = float(command.get("vtheta", command.get("body_vtheta_rad_s", 0.0)))
         if (
@@ -2237,6 +2264,9 @@ class NavServiceBase(NavigationApi, Navigation):
         ):
             vtheta = math.radians(float(command["angular_z_deg_s"]))
         duration_s = max(0.1, min(float(command.get("duration_s", 1.5)), 5.0))
+        radius = self._cfg.min_turning_radius_m if self._cfg is not None else None
+        vx, vy, vtheta = limit_to_turn_radius(vx, vy, vtheta, min_turn_radius_m=radius)
+        vx, vy, vtheta = self._limit_to_safety_arc(vx, vy, vtheta)
 
         lx, ly, ang_deg_s = body_twist_to_viam_set_velocity(
             vx, vy, vtheta, runtime.slam_cfg.base_velocity_convention
@@ -2331,6 +2361,7 @@ class NavServiceBase(NavigationApi, Navigation):
             yaw_tolerance_rad=cfg.builtin.yaw_goal_tolerance,
             min_linear_mps=cfg.min_cmd_vel_x,
             min_angular_rad_s=cfg.min_cmd_vel_theta,
+            final_heading=cfg.min_turning_radius_m is None,
         )
         cancel_event = asyncio.Event()
         self._simple_nav_cancel = cancel_event
@@ -2343,6 +2374,10 @@ class NavServiceBase(NavigationApi, Navigation):
         convention = runtime.slam_cfg.base_velocity_convention
 
         async def _set_velocity(vx: float, vy: float, vtheta: float) -> None:
+            vx, vy, vtheta = limit_to_turn_radius(
+                vx, vy, vtheta, min_turn_radius_m=cfg.min_turning_radius_m
+            )
+            vx, vy, vtheta = self._limit_to_safety_arc(vx, vy, vtheta)
             node = getattr(runtime.manager, "node", None)
             if node is not None:
                 node.record_cmd_vel(vx, vy, vtheta, source="simple")

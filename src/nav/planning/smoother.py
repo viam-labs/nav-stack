@@ -47,7 +47,7 @@ def _shortcut_smooth(
     costs: np.ndarray,
     occ: OccupancyGrid,
 ) -> List[Tuple[float, float]]:
-    """Greedy string-pull using costmap line-of-sight (Nav2 SmoothPath-ish)."""
+    """Greedy string-pull using costmap line-of-sight."""
     if len(points) < 3:
         return list(points)
     pts = list(points)
@@ -115,7 +115,6 @@ def smooth_plan_path(
     clearance_preference_m: float = 0.35,
     enabled: bool = True,
     sample_spacing_m: float = 0.10,
-    mapping: bool = False,
     keepout_mask=None,
 ) -> Path2D:
     """Convenience wrapper: build costmap from map dict then smooth."""
@@ -142,7 +141,6 @@ def smooth_plan_path(
         robot_radius_m=robot_radius_m,
         cost_scaling_factor=cost_scaling_factor,
         clearance_preference_m=clearance_preference_m,
-        mapping=mapping,
     )
     return smooth_path(
         path,

@@ -1,13 +1,15 @@
-"""Sync lidar + odom reads for the builtin SLAM engine (no ROS)."""
+"""Sync lidar + odom reads for the builtin SLAM engine."""
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
 import math
+import threading
 import time
+from collections import deque
 from dataclasses import replace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from viam.utils import struct_to_dict
@@ -20,7 +22,10 @@ from ..config import (
     SlamConfig,
 )
 from ..geom import conversions as conv
+from ..sensors import lidar_feed
+from ..sensors.point_cloud_read import read_point_cloud
 from ..shm import imushm, pcshm
+from .odom_samples import sample_at as _sample_at
 
 
 def _abandon_future(fut: concurrent.futures.Future) -> None:
@@ -77,11 +82,18 @@ class BuiltinSensors:
         skip_get_laser_scan: Optional[set] = None,
         scan_max_age_s: float = 2.0,
         odom_reader=None,
+        lean_sensor=None,
     ):
         self._cfg = cfg
         self._cameras = dict(cameras or {})
         self._movement = movement_sensor
         self._heading = heading_sensor
+        # ``lean_sensor``: an IMU whose gravity gives the lean to level by.
+        self._lean_sensor = lean_sensor
+        self._tilt = None
+        self._lean_reads = 0
+        self._lean_failures = 0
+        self._lean_last: Optional[tuple] = None
         self._shm = shm_lidar
         self._loop = loop
         self._logger = logger
@@ -89,6 +101,10 @@ class BuiltinSensors:
         self._skip_get_laser_scan = (
             skip_get_laser_scan if skip_get_laser_scan is not None else set()
         )
+        # Lidars whose driver refused ``extra.crop``: read whole.
+        self._crop_refused: set = set()
+        # Reads carrying the crop that failed while plain reads worked.
+        self._crop_strikes: dict = {}
         self._scan_max_age_s = float(scan_max_age_s)
         self._scan_cache: Optional[conv.LaserScan2D] = None
         self._scan_cache_at = 0.0  # first time this exact scan content was seen
@@ -106,11 +122,25 @@ class BuiltinSensors:
         # Lidars whose gRPC read is still in flight. That is not a dropout.
         self._lidar_pending: set[str] = set()
         # Last per-sensor scans, including depth cameras left out of the match.
+        self._odom_taken_at: Optional[float] = None
         self._mapping_frames: list = []
-        # One gRPC scan read per lidar. A dead camera that ignores cancel must
-        # not stack a new GetPointCloud on every tick — that wedges the module
-        # loop, so localization stays blind after the device returns.
-        self._lidar_futs: dict[str, tuple[concurrent.futures.Future, float]] = {}
+        # One gRPC read of every lidar together, in flight between turns:
+        # (future, when it was sent, lidar names). One at a time, so a dead
+        # camera that ignores cancel does not stack a new GetPointCloud on
+        # every tick — that wedges the module loop, so localization stays
+        # blind after the device returns.
+        self._lidar_read: Optional[
+            tuple[concurrent.futures.Future, float, tuple[str, ...]]
+        ] = None
+        # Point clouds are decoded here, off the module's event loop, which
+        # also runs the odometry sampler and Base.SetVelocity.
+        self._parse_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="slam-lidar-parse"
+        )
+        # Each lidar's last scan content, and when the next read may go out
+        # after one that brought nothing new (``_poll_lidars_grpc``).
+        self._lidar_content: dict[str, int] = {}
+        self._next_lidar_read_at = 0.0
         self._heading_debug: dict = {"source": "none", "heading_rad": None}
         # Gyro-integrated yaw fallback from heading_sensor AngularVelocity
         # (wit-motion exposes deg/s); used only when no absolute orientation.
@@ -132,6 +162,40 @@ class BuiltinSensors:
         self._odom_failures = 0
         self._odom_timeouts = 0
         self._odom_source = "none"
+        # Background odometry sampler (odom_sample_hz): reads the movement
+        # sensor at a steady rate on the module loop, apart from the SLAM tick,
+        # and sums the gyro between real readings. The tick takes the newest
+        # sample. Off (0) reads once per tick through _poll_odom_wheels.
+        self._sample_hz = (
+            float(getattr(cfg, "odom_sample_hz", 0.0) or 0.0)
+            if movement_sensor is not None
+            else 0.0
+        )
+        self._sample_lock = threading.Lock()
+        self._sampler: Optional[concurrent.futures.Future] = None
+        self._sampler_closed = False
+        self._sample_latest: Optional[conv.OdomReading] = None
+        # Recent raw readings ``(when, reading)``, and the one last handed to
+        # the SLAM tick: what navigation's pose moves on by between turns.
+        self._sample_hist: deque = deque(maxlen=128)
+        # Whether the robot leans enough to level 3D clouds by (``lean_now``).
+        self._leveling = False
+        self._lean_asked = False
+        # Capture stamps from lidar drivers (``_stamped_capture``).
+        self._stamp_stats: dict[str, deque] = {}
+        self._stamp_used: set[str] = set()
+        self._stamp_rejected: set[str] = set()
+        self._sample_taken: Optional[tuple[float, conv.OdomReading]] = None
+        self._sample_seq = 0
+        self._sample_taken_seq = 0
+        self._sample_read_at: Optional[float] = None  # read in flight since
+        self._sample_prev_t: Optional[float] = None
+        self._sample_prev_vtheta = 0.0
+        self._sample_yaw = 0.0
+        self._sample_max_gap_s = 0.0
+        self._heading_failures = 0
+        # The heading sensor's get_properties(), fetched once.
+        self._heading_props = None
         self._imu_shm: Optional[imushm.Reader] = None
         if cfg.imu_shm_name:
             try:
@@ -165,9 +229,14 @@ class BuiltinSensors:
 
     # Do not hammer the lidar faster than it can publish a revolution.
     _SCAN_MIN_REFETCH_S = 0.04
-    # Healthy GetPointCloud returns in a few milliseconds. Don't block the
-    # SLAM tick longer than this while one read is already in flight.
+    # How long the very first turn waits for the first scan. Later turns never
+    # wait: they take a finished read and start the next one.
     _LIDAR_RPC_WAIT_S = 0.05
+    # How long a status probe waits for its own read of one lidar.
+    _LIDAR_PROBE_WAIT_S = 2.0
+    # After a read that brought no new frame from any lidar, wait this long
+    # before the next: the lidars had not published one yet.
+    _LIDAR_NOTHING_NEW_WAIT_S = 0.05
     # Abandon a read that has not finished (dead camera / lidar). The next
     # tick starts a fresh call instead of waiting on the wedged one.
     _LIDAR_RPC_STUCK_S = 5.0
@@ -209,10 +278,12 @@ class BuiltinSensors:
         frames = []
         match = []
         captured = []
+        scans = self._read_lidar_scans(
+            [lidar for lidar in lidars if not lidar.obstacles_only],
+            max_age_s=max_age_s,
+        )
         for lidar in lidars:
-            if lidar.obstacles_only:
-                continue
-            scan = self._read_lidar_scan_sync(lidar, max_age_s=max_age_s)
+            scan = None if lidar.obstacles_only else scans.get(lidar.name)
             if scan is None:
                 continue
             frames.append((lidar, scan))
@@ -292,9 +363,162 @@ class BuiltinSensors:
             return float("nan")
         return self._scan_captured_at
 
+    # A lean older than this is not used to level a cloud.
+    _LEAN_MAX_AGE_S = 1.0
+
+    def lean_now(self) -> Optional[Tuple[float, float]]:
+        """The robot's ``(roll, pitch)`` from the newest odometry sample, to level 3D clouds by.
+
+        ``None`` when ``level_3d_clouds`` is off, the movement sensor reports no
+        orientation, its newest sample is older than ``_LEAN_MAX_AGE_S``, or the
+        robot is not leaning enough to level by (``conv.keeps_leveling``).
+        """
+        if not getattr(self._cfg, "level_3d_clouds", True):
+            return None
+        with self._sample_lock:
+            newest = self._sample_hist[-1] if self._sample_hist else None
+        if newest is None or time.monotonic() - newest[0] > self._LEAN_MAX_AGE_S:
+            return None
+        reading = newest[1]
+        if reading.roll is None or reading.pitch is None or not self._leveling:
+            return None
+        return float(reading.roll), float(reading.pitch)
+
+    # A driver's stamp is believed only when it makes the sweep's middle this
+    # old when the reply came: GetPointCloud returns the newest finished scan,
+    # so a 10 Hz lidar's is 0.05-0.15 s old. Outside the window the clocks
+    # disagree, and the read time stands in, as for a driver without stamps.
+    _STAMP_AGE_S = (-0.05, 0.5)
+
+    def _stamped_capture(
+        self, name: str, raw: bytes, got_mono: float, got_wall: float
+    ) -> Optional[float]:
+        """``time.monotonic`` of the sweep's middle by the driver's stamp, or None.
+
+        Polling, the read time is up to a scan period after the sweep, plus
+        the sweep: on an AgiBot X2 that put the scans about 0.1 s late
+        against odometry, and correcting a recording of it by that much cut
+        SLAM's median position error from 2.7-7 m to 0.5-0.8 m.
+        """
+        try:
+            middle = conv.pcd_sweep_middle_s(raw)
+        except Exception:  # noqa: BLE001
+            middle = None
+        if middle is None:
+            return None
+        age = got_wall - middle
+        stats = self._stamp_stats.setdefault(name, deque(maxlen=50))
+        stats.append(age)
+        lo, hi = self._STAMP_AGE_S
+        if not lo <= age <= hi:
+            if name not in self._stamp_rejected:
+                self._stamp_rejected.add(name)
+                self._log(
+                    f"lidar {name}: its capture stamp says the scan is "
+                    f"{age * 1000:.0f} ms old, outside {lo * 1000:.0f}..{hi * 1000:.0f} ms; "
+                    "its clock and this one disagree, so its scans keep the read time"
+                )
+            return None
+        if name not in self._stamp_used:
+            self._stamp_used.add(name)
+            self._log(
+                f"lidar {name}: timing scans by the driver's capture stamp "
+                f"(sweep middle {age * 1000:.0f} ms before the reply)"
+            )
+        return min(got_mono - age, got_mono)
+
+    def stamp_debug(self) -> dict:
+        """Per lidar: how old its stamps say its scans were when they came (ms)."""
+        out = {}
+        for name, ages in list(self._stamp_stats.items()):
+            if not ages:
+                continue
+            ms = np.asarray(ages, dtype=float) * 1000.0
+            lo, hi = self._STAMP_AGE_S
+            out[name] = {
+                "last_age_ms": round(float(ms[-1]), 1),
+                "min_age_ms": round(float(ms.min()), 1),
+                "median_age_ms": round(float(np.median(ms)), 1),
+                "max_age_ms": round(float(ms.max()), 1),
+                "used": bool(lo * 1000.0 <= ms[-1] <= hi * 1000.0),
+            }
+        return out
+
+    async def _read_lean_safely(self) -> Optional[Tuple[float, float]]:
+        """The lean sensor's ``(roll, pitch)`` of base_link, or None (counted)."""
+        from ..odom.tilt import GravityTilt
+
+        sensor = self._lean_sensor
+        try:
+            accel, gyro = await asyncio.gather(
+                sensor.get_linear_acceleration(), sensor.get_angular_velocity()
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - counted; no lean this sample
+            self._lean_failures += 1
+            return None
+        mount = getattr(self._cfg, "lean_sensor_mount", None) or (0.0, 0.0, 0.0)
+        rotation = conv._mount_rotation(*mount)  # noqa: SLF001
+        if self._tilt is None:
+            self._tilt = GravityTilt(rotation)
+        else:
+            self._tilt.set_rotation(rotation)
+        # Viam's angular velocity is degrees per second.
+        rates = [math.radians(float(getattr(gyro, k, 0.0) or 0.0)) for k in "xyz"]
+        lean = self._tilt.update(
+            [float(getattr(accel, k, 0.0) or 0.0) for k in "xyz"],
+            rates,
+            time.monotonic(),
+        )
+        self._lean_reads += 1
+        self._lean_last = None if lean is None else (time.monotonic(), lean)
+        return lean
+
+    def lean_debug(self) -> dict:
+        """Where the lean comes from, what it is, and whether clouds are leveled by it."""
+        name = getattr(self._cfg, "lean_sensor", None)
+        out = {
+            "source": name or (getattr(self._cfg, "movement_sensor", None) or "none"),
+            "leveling": bool(self._leveling),
+        }
+        with self._sample_lock:
+            newest = self._sample_hist[-1][1] if self._sample_hist else None
+        if newest is not None and newest.roll is not None and newest.pitch is not None:
+            out["roll_deg"] = round(math.degrees(float(newest.roll)), 2)
+            out["pitch_deg"] = round(math.degrees(float(newest.pitch)), 2)
+        if name:
+            out["reads"] = self._lean_reads
+            out["failures"] = self._lean_failures
+            mount = getattr(self._cfg, "lean_sensor_mount", None)
+            if mount is not None:
+                out["mount_deg"] = {
+                    k: round(math.degrees(v), 2)
+                    for k, v in zip(("theta", "pitch", "roll"), mount)
+                }
+        return out
+
+    def _ask_for_lean(self) -> None:
+        """Have the odometry reader fetch the orientation, which a wheel or leg
+        odometry reader skips otherwise. Once, at the first 3D cloud."""
+        if self._lean_asked or not getattr(self._cfg, "level_3d_clouds", True):
+            return
+        if self._lean_sensor is not None:
+            # The lean comes from the lean sensor; the odometry's is not used.
+            self._lean_asked = True
+            return
+        self._lean_asked = True
+        want = getattr(self._odom_reader, "want_lean", None)
+        if callable(want):
+            want()
+
     def _pcd_to_scan(self, raw: bytes, lidar: LidarConfig) -> conv.LaserScan2D:
         pts = conv.parse_pcd(raw)
         max_pts = 4000 if lidar.obstacles_only else 0
+        level = None
+        if not conv.cloud_is_planar(pts):
+            self._ask_for_lean()
+            level = self.lean_now()
         pts = conv.prepare_lidar_point_cloud(
             pts,
             cloud_frame=lidar.cloud_frame,
@@ -311,6 +535,8 @@ class BuiltinSensors:
             footprint_length_m=lidar.footprint_length_m,
             footprint_width_m=lidar.footprint_width_m,
             footprint_radius_m=lidar.footprint_radius_m,
+            self_filter=lidar.self_filter,
+            level=level,
         )
         scan = conv.points_to_scan(
             pts,
@@ -320,6 +546,7 @@ class BuiltinSensors:
             range_min=lidar.min_range,
             range_max=lidar.max_range,
         )
+        scan.leveled = level is not None
         if pts.shape[0]:
             r = np.hypot(pts[:, 0], pts[:, 1])
             keep = (r >= lidar.min_range) & (r <= lidar.max_range)
@@ -354,62 +581,154 @@ class BuiltinSensors:
         self._read_captured_at[lidar.name] = time.monotonic() - max(0.0, float(age))
         return self._pcd_to_scan(raw, lidar)
 
+    def _read_lidar_scans(
+        self, lidars: Sequence[LidarConfig], *, max_age_s: float
+    ) -> dict:
+        """This turn's new scans, ``{lidar name: scan}``: shared memory first,
+        then one background gRPC read of the rest (``_poll_lidars_grpc``)."""
+        scans = {}
+        over_grpc = []
+        for lidar in lidars:
+            self._lidar_pending.discard(lidar.name)
+            shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
+            if shm_scan is not None:
+                scans[lidar.name] = shm_scan
+            elif not (lidar.shm_name and lidar.shm_required):
+                cam = self._cameras.get(lidar.name)
+                if cam is not None:
+                    over_grpc.append((cam, lidar))
+        if over_grpc:
+            scans.update(self._poll_lidars_grpc(over_grpc))
+        return scans
+
     def _read_lidar_scan_sync(
         self, lidar: LidarConfig, *, max_age_s: float
     ) -> Optional[conv.LaserScan2D]:
-        self._lidar_pending.discard(lidar.name)
+        """One lidar's scan for a status probe: its own read, waited for.
+
+        Separate from the reads the SLAM loop keeps in flight, so a probe
+        neither takes a scan the loop is waiting on nor starts one it would.
+        """
         shm_scan = self._try_shm_scan(lidar, max_age_s=max_age_s)
         if shm_scan is not None:
             return shm_scan
         if lidar.shm_name and lidar.shm_required:
             return None
         cam = self._cameras.get(lidar.name)
-        if cam is None:
+        if cam is None or self._loop.is_closed():
             return None
-        return self._poll_lidar_grpc(cam, lidar)
-
-    def _poll_lidar_grpc(self, cam, lidar: LidarConfig) -> Optional[conv.LaserScan2D]:
-        """One in-flight scan RPC. A stuck call is abandoned, not piled up."""
-        name = lidar.name
-        now = time.monotonic()
-        slot = self._lidar_futs.get(name)
-        if slot is not None:
-            fut, started = slot
-            if fut.done():
-                self._lidar_futs.pop(name, None)
-                self._read_captured_at[name] = started
-                try:
-                    return fut.result()
-                except Exception:  # noqa: BLE001
-                    return None
-            if now - started <= self._LIDAR_RPC_STUCK_S:
-                self._lidar_pending.add(name)
-                return None
+        fut = asyncio.run_coroutine_threadsafe(
+            self._read_lidar_scan_grpc(cam, lidar), self._loop
+        )
+        try:
+            return fut.result(timeout=self._LIDAR_PROBE_WAIT_S)
+        except TimeoutError:
             _abandon_future(fut)
-            self._lidar_futs.pop(name, None)
-            self._log(
-                f"lidar {name} scan read stuck for {now - started:.1f}s; retrying"
-            )
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _poll_lidars_grpc(self, pairs: list) -> dict:
+        """Scans of the lidars read over gRPC, without holding up the turn.
+
+        Every lidar is read together in one background read, one read at a
+        time. A turn takes a finished read's scans and sends the next read at
+        once; while a read is out, the turn gets nothing new from them and
+        works on odometry, and the engine places the scan it does get from
+        when that read was sent (``scan_captured_at``). Waiting here for each
+        read had cost every turn up to 50 ms a lidar: on G2-Genie, with two
+        Livox lidars whose reads take longer than that, 55 ms of a 155 ms
+        turn. Only the very first read is waited for, briefly, so a robot
+        with no scan yet gets one on its first turn.
+        """
+        now = time.monotonic()
+        names = tuple(lidar.name for _cam, lidar in pairs)
+        got: dict = {}
+        slot = self._lidar_read
+        if slot is None and now < self._next_lidar_read_at:
+            self._lidar_pending.update(names)
+            return {}
+        if slot is not None:
+            fut, sent, out_names = slot
+            if fut.done():
+                self._lidar_read = None
+                got = self._take_lidar_read(fut, sent)
+                if not got:
+                    self._next_lidar_read_at = now + self._LIDAR_NOTHING_NEW_WAIT_S
+                    self._lidar_pending.update(names)
+                    return {}
+            elif now - sent <= self._LIDAR_RPC_STUCK_S:
+                self._lidar_pending.update(out_names)
+                return {}
+            else:
+                _abandon_future(fut)
+                self._lidar_read = None
+                self._log(
+                    f"lidar read of {', '.join(out_names)} stuck for "
+                    f"{now - sent:.1f}s; retrying"
+                )
+        fut = self._send_lidar_read(pairs, now)
+        if fut is None or got or self._scan_cache is not None:
+            if fut is not None and not got:
+                self._lidar_pending.update(names)
+            return got
+        try:
+            fut.result(timeout=self._LIDAR_RPC_WAIT_S)
+        except TimeoutError:
+            self._lidar_pending.update(names)
+            return {}
+        except Exception:  # noqa: BLE001
+            self._lidar_read = None
+            return {}
+        self._lidar_read = None
+        got = self._take_lidar_read(fut, now)
+        self._send_lidar_read(pairs, time.monotonic())
+        return got
+
+    def _send_lidar_read(
+        self, pairs: list, now: float
+    ) -> Optional[concurrent.futures.Future]:
         if self._loop.is_closed():
             return None
         try:
             fut = asyncio.run_coroutine_threadsafe(
-                self._read_lidar_scan_grpc(cam, lidar), self._loop
+                self._read_lidars_grpc(list(pairs)), self._loop
             )
         except Exception:  # noqa: BLE001
             return None
-        self._lidar_futs[name] = (fut, now)
+        self._lidar_read = (fut, now, tuple(lidar.name for _cam, lidar in pairs))
+        return fut
+
+    def _take_lidar_read(self, fut: concurrent.futures.Future, sent: float) -> dict:
+        """The read's new scans; a lidar's frame seen before is left out."""
         try:
-            result = fut.result(timeout=self._LIDAR_RPC_WAIT_S)
-        except TimeoutError:
-            self._lidar_pending.add(name)
-            return None
+            scans = fut.result()
         except Exception:  # noqa: BLE001
-            self._lidar_futs.pop(name, None)
-            return None
-        self._lidar_futs.pop(name, None)
-        self._read_captured_at[name] = now
-        return result
+            return {}
+        got = {}
+        for name, scan in scans.items():
+            if scan is None:
+                continue
+            key = _scan_content_key(scan)
+            if self._lidar_content.get(name) == key:
+                continue
+            self._lidar_content[name] = key
+            self._read_captured_at[name] = (
+                sent if scan.captured_at is None else scan.captured_at
+            )
+            got[name] = scan
+        return got
+
+    async def _read_lidars_grpc(self, pairs: list) -> dict:
+        """Read every lidar in ``pairs`` at once: ``{name: scan or None}``."""
+        scans = await asyncio.gather(
+            *(self._read_lidar_scan_grpc(cam, lidar) for cam, lidar in pairs),
+            return_exceptions=True,
+        )
+        return {
+            lidar.name: None if isinstance(scan, BaseException) else scan
+            for (_cam, lidar), scan in zip(pairs, scans)
+        }
 
     async def _read_lidar_scan_grpc(
         self, cam, lidar: LidarConfig
@@ -419,9 +738,25 @@ class BuiltinSensors:
         name = lidar.name
 
         async def _from_point_cloud() -> Optional[conv.LaserScan2D]:
-            data = await cam.get_point_cloud(timeout=timeout)
+            sent = time.monotonic()
+            data = await read_point_cloud(
+                cam,
+                lidar,
+                timeout=timeout,
+                refused=self._crop_refused,
+                strikes=self._crop_strikes,
+                log=self._log,
+                stamp=bool(getattr(self._cfg, "lidar_capture_stamps", True)),
+            )
+            got_mono, got_wall = time.monotonic(), time.time()
             raw = data[0] if isinstance(data, tuple) else data
-            return self._pcd_to_scan(raw, lidar)
+            lidar_feed.publish(name, raw, sent)
+            scan = await asyncio.get_running_loop().run_in_executor(
+                self._parse_pool, self._pcd_to_scan, raw, lidar
+            )
+            if scan is not None:
+                scan.captured_at = self._stamped_capture(name, raw, got_mono, got_wall)
+            return scan
 
         async def _from_get_laser_scan() -> Optional[conv.LaserScan2D]:
             raw_payload = await cam.do_command({"command": "get_laser_scan"})
@@ -430,7 +765,9 @@ class BuiltinSensors:
                 if not isinstance(raw_payload, dict)
                 else raw_payload
             )
-            mir_pts = conv.points_from_mir_laser_scan_payload(payload)
+            mir_pts = conv.points_from_mir_laser_scan_payload(
+                payload, mount=conv.Pose2D(lidar.x, lidar.y, lidar.theta)
+            )
             if mir_pts.sensor_scan is not None and conv.scan_has_returns(
                 mir_pts.sensor_scan
             ):
@@ -547,18 +884,247 @@ class BuiltinSensors:
                 d = debug()
                 out["last_sample_gap_s"] = d.get("last_sample_gap_s")
                 out["gap_hold_events"] = d.get("gap_hold_events")
+                if d.get("gyro") is not None:
+                    out["gyro"] = d.get("gyro")
             except Exception:  # noqa: BLE001
                 pass
+        if self._sample_hz > 0.0:
+            with self._sample_lock:
+                read_at = self._sample_read_at
+                out["inflight_s"] = (
+                    round(now - read_at, 3) if read_at is not None else 0.0
+                )
+                out["sampler"] = {
+                    "hz": self._sample_hz,
+                    "running": self._sampler is not None and not self._sampler.done(),
+                    "samples": self._sample_seq,
+                    # Longest time between two readings since the last status.
+                    "max_gap_s": round(self._sample_max_gap_s, 3),
+                    "reads_heading": self._sampler_reads_heading(),
+                    "heading_failures": self._heading_failures,
+                }
+                self._sample_max_gap_s = 0.0
         return out
+
+    # Never integrate the gyro across more than this: past it the reading that
+    # ends the gap says nothing about what the body did inside it.
+    _SAMPLE_MAX_INTEGRATE_S = 3.0
+
+    # A heading read slower than this is skipped for that sample: the wheel
+    # reading still counts.
+    _HEADING_READ_TIMEOUT_S = 1.0
+
+    async def _read_heading_safely(self) -> Optional[tuple]:
+        try:
+            return await asyncio.wait_for(
+                self._read_heading(), timeout=self._HEADING_READ_TIMEOUT_S
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - counted; the sample goes without it
+            self._heading_failures += 1
+            return None
+
+    def _sampler_reads_heading(self) -> bool:
+        """The sampler merges the heading sensor, not the tick.
+
+        Fresh IMU shm is read on the tick as before: it never touches the
+        event loop.
+        """
+        return (
+            self._sample_hz > 0.0
+            and self._heading is not None
+            and self._imu_shm is None
+        )
+
+    def _take_sample(self) -> Optional[conv.OdomReading]:
+        """The newest sampler reading not yet handed to the tick, else None."""
+        self._ensure_sampler()
+        with self._sample_lock:
+            if (
+                self._sample_latest is None
+                or self._sample_seq == self._sample_taken_seq
+            ):
+                self._odom_misses += 1
+                return None
+            self._sample_taken_seq = self._sample_seq
+            if self._sample_hist:
+                self._sample_taken = self._sample_hist[-1]
+            return self._sample_latest
+
+    def odom_motion_since_taken(
+        self, t: Optional[float] = None
+    ) -> Optional[tuple[conv.Pose2D, float, float]]:
+        """Odometry since the reading the SLAM tick last took, without taking any.
+
+        Returns ``(motion, when, span)``: the body-frame motion from that
+        reading to the newest one (or to monotonic time ``t``, between
+        readings), the time it reaches, and how long after the taken reading
+        that is. Both ends come from the sampler's own raw readings, so a
+        heading the tick merged into its copy does not enter the motion.
+        ``None`` without a sampler, before the tick has taken a reading, or
+        for a ``t`` before it.
+        """
+        with self._sample_lock:
+            taken = self._sample_taken
+            hist = list(self._sample_hist)
+        if taken is None or not hist or taken[1].pose is None:
+            return None
+        t0, first = taken
+        if t is None:
+            when, last = hist[-1]
+        else:
+            if t < t0:
+                return None
+            when, last = _sample_at(hist, min(float(t), hist[-1][0]))
+        if last is None or last.pose is None or when < t0:
+            return None
+        motion = conv.compose_poses(conv.invert_pose(first.pose), last.pose)
+        return motion, when, when - t0
+
+    def _ensure_sampler(self) -> None:
+        if self._sampler_closed or self._loop.is_closed():
+            return
+        sampler = self._sampler
+        if sampler is not None and not sampler.done():
+            return
+        try:
+            self._sampler = asyncio.run_coroutine_threadsafe(
+                self._sample_loop(), self._loop
+            )
+        except Exception:  # noqa: BLE001
+            self._odom_failures += 1
+
+    async def _sample_loop(self) -> None:
+        period = 1.0 / self._sample_hz
+        loop = asyncio.get_running_loop()
+        while not self._sampler_closed:
+            started = loop.time()
+            with self._sample_lock:
+                self._sample_read_at = time.monotonic()
+            heading = None
+            lean = None
+            try:
+                # Odometry, heading and lean at the same time: one round trip,
+                # and each is from the moment of the odometry.
+                reads = [self._read_odom_wheels()]
+                if self._sampler_reads_heading():
+                    reads.append(self._read_heading_safely())
+                if self._lean_sensor is not None:
+                    reads.append(self._read_lean_safely())
+                got = await asyncio.wait_for(
+                    asyncio.gather(*reads), timeout=self._ODOM_STUCK_S
+                )
+                sample = got[0]
+                if self._sampler_reads_heading():
+                    heading = got[1]
+                if self._lean_sensor is not None:
+                    lean = got[-1]
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                self._odom_timeouts += 1
+                sample = None
+            except Exception:  # noqa: BLE001 - keep sampling; counted
+                self._odom_failures += 1
+                sample = None
+            if sample is not None and heading is not None:
+                sample = self._merge_heading(sample, heading)
+            if sample is not None and self._lean_sensor is not None:
+                # The lean sensor's lean, or none: never the odometry's,
+                # which is another body's when a lean sensor is set.
+                sample = replace(
+                    sample,
+                    roll=None if lean is None else lean[0],
+                    pitch=None if lean is None else lean[1],
+                )
+            if sample is not None:
+                self._record_sample(sample, time.monotonic())
+            else:
+                with self._sample_lock:
+                    self._sample_read_at = None
+            await asyncio.sleep(max(0.0, period - (loop.time() - started)))
+
+    def _record_sample(self, sample: conv.OdomReading, now: float) -> None:
+        with self._sample_lock:
+            self._sample_read_at = None
+            if self._sample_prev_t is not None:
+                gap = now - self._sample_prev_t
+                self._sample_max_gap_s = max(self._sample_max_gap_s, gap)
+                # Trapezoid between the two readings around the gap.
+                span = min(gap, self._SAMPLE_MAX_INTEGRATE_S)
+                self._sample_yaw += (
+                    0.5 * (self._sample_prev_vtheta + float(sample.vtheta)) * span
+                )
+            self._sample_prev_t = now
+            self._sample_prev_vtheta = float(sample.vtheta)
+            self._sample_latest = replace(sample, yaw_integrated=self._sample_yaw)
+            if sample.roll is not None and sample.pitch is not None:
+                self._leveling = conv.keeps_leveling(
+                    self._leveling, float(sample.roll), float(sample.pitch)
+                )
+            self._sample_hist.append((now, self._sample_latest))
+            self._sample_seq += 1
+            self._odom_reads += 1
+            self._odom_last_ok_at = now
+
+    def close(self) -> None:
+        """Stop the odometry sampler and the lidar read in flight (SLAM rebuilt or closed)."""
+        self._sampler_closed = True
+        sampler, self._sampler = self._sampler, None
+        if sampler is not None:
+            # Thread-safe: cancels the task on the module loop.
+            sampler.cancel()
+        read, self._lidar_read = self._lidar_read, None
+        if read is not None:
+            _abandon_future(read[0])
+            read[0].cancel()
+        self._parse_pool.shutdown(wait=False, cancel_futures=True)
+
+    def odom_ready(self) -> Optional[bool]:
+        """True when the sampler holds a reading ``get_odom`` has not handed out.
+
+        ``None`` without a sampler (``get_odom`` then reads on the spot). SLAM's
+        own process reads odometry when this says so, and otherwise once per
+        turn of the engine, as the engine did here.
+        """
+        if self._movement is None or self._sample_hz <= 0.0:
+            return None
+        self._ensure_sampler()
+        with self._sample_lock:
+            return (
+                self._sample_latest is not None
+                and self._sample_seq != self._sample_taken_seq
+            )
+
+    def odom_taken_at(self) -> Optional[float]:
+        """When the reading ``get_odom`` last returned was taken, if the sampler read it.
+
+        The sampler reads on its own clock, so a reading can be up to a
+        sampler period old when it is handed over.
+        """
+        return self._odom_taken_at
 
     def get_odom(self) -> Optional[conv.OdomReading]:
         # Prefer wheel/movement odometry when configured. IMU shm is a fallback
         # for IMU-only setups; it must not starve a velocity-only wheeled sensor
         # or skip the dedicated heading_sensor merge.
+        self._odom_taken_at = None
         if self._movement is not None:
-            sample = self._poll_odom_wheels()
+            sample = (
+                self._take_sample()
+                if self._sample_hz > 0.0
+                else self._poll_odom_wheels()
+            )
+            if sample is not None and self._sample_hz > 0.0:
+                taken = self._sample_taken
+                self._odom_taken_at = None if taken is None else taken[0]
             if sample is not None:
-                headed = self._apply_heading_prefer_shm(sample)
+                headed = (
+                    sample
+                    if self._sampler_reads_heading()
+                    else self._apply_heading_prefer_shm(sample)
+                )
                 if headed is not None:
                     self._odom_source = "wheels"
                     return headed
@@ -627,6 +1193,8 @@ class BuiltinSensors:
                 heading_rad=sample.heading_rad,
                 ax=sample.ax,
                 ay=sample.ay,
+                roll=sample.roll,
+                pitch=sample.pitch,
             )
         sample = conv.merge_odom_heading(sample, heading)
         sync = getattr(self._odom_reader, "sync_heading", None)
@@ -689,24 +1257,50 @@ class BuiltinSensors:
 
         ``gyro_z_deg_s`` is always reported for diagnostics when readable.
         """
-        from ..odom.source import read_typed_heading
-
-        cfg = self._cfg
         if self._heading is None:
             self._heading_debug = {"source": "none", "heading_rad": None}
             return sample
+        return self._merge_heading(sample, await self._read_heading())
+
+    async def _read_heading(self) -> tuple:
+        """One heading-sensor reading: (now, turn rate, yaw, source, debug).
+
+        The turn rate and the absolute yaw are asked at the same time, and the
+        sensor's properties only once: on G2-Genie every call was a TF lookup,
+        and four of them in a row had slowed odometry sampling from 20 Hz to 8.
+        """
+        from ..odom.source import read_typed_heading
 
         now = time.monotonic()
+        if self._heading_props is None:
+            try:
+                self._heading_props = await self._heading.get_properties()
+            except Exception:  # noqa: BLE001 - read_typed_heading asks again
+                self._heading_props = None
+        av, typed = await asyncio.gather(
+            self._heading.get_angular_velocity(),
+            read_typed_heading(self._heading, props=self._heading_props),
+            return_exceptions=True,
+        )
         gz_rad_s: Optional[float] = None
-        try:
-            av = await self._heading.get_angular_velocity()
+        if not isinstance(av, BaseException):
             # wit-motion / Viam: AngularVelocity is degrees/sec.
             gz_rad_s = math.radians(float(getattr(av, "z", 0.0) or 0.0))
-        except Exception:  # noqa: BLE001
-            gz_rad_s = None
+        elif isinstance(av, asyncio.CancelledError):
+            raise av
+        if isinstance(typed, BaseException):
+            if isinstance(typed, asyncio.CancelledError):
+                raise typed
+            return now, gz_rad_s, None, "none", {"heading_error": repr(typed)}
+        ahrs_yaw, ahrs_source, heading_dbg = typed
+        return now, gz_rad_s, ahrs_yaw, ahrs_source, dict(heading_dbg)
 
-        ahrs_yaw, ahrs_source, heading_dbg = await read_typed_heading(self._heading)
-        heading_dbg = dict(heading_dbg)
+    def _merge_heading(
+        self, sample: conv.OdomReading, reading: tuple
+    ) -> conv.OdomReading:
+        """Fold one ``_read_heading`` result into ``sample``."""
+        cfg = self._cfg
+        now, gz_rad_s, ahrs_yaw, ahrs_source, heading_dbg = reading
         if gz_rad_s is not None:
             heading_dbg["gyro_z_deg_s"] = round(math.degrees(gz_rad_s), 3)
 
@@ -732,15 +1326,7 @@ class BuiltinSensors:
             raw = float(self._gyro_heading_rad)
             source = "gyro_integrated"
             vtheta = -gz_rad_s if cfg.heading_sensor_invert else gz_rad_s
-            sample = conv.OdomReading(
-                sample.vx,
-                sample.vy,
-                vtheta,
-                pose=sample.pose,
-                heading_rad=sample.heading_rad,
-                ax=sample.ax,
-                ay=sample.ay,
-            )
+            sample = replace(sample, vtheta=vtheta)
         else:
             self._heading_debug = {
                 "source": "none",

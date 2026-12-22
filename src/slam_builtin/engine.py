@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import shutil
+import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 
@@ -25,12 +28,28 @@ from ..geom import conversions as conv
 from ..nav.localize.global_localize import OccupancyMap
 from ..nav.localize.pose_jump_gate import PoseJumpGate
 from ..nav.stores.maps import MapStore
-from . import graph_store, loop_closure, map_health, persistence, repair, scan_match
+from . import (
+    band_store,
+    graph_store,
+    loop_closure,
+    map_health,
+    persistence,
+    plane_odom,
+    repair,
+    scan_change,
+    scan_match,
+)
+from . import calibration as sensor_cal
 from . import occupancy as occ
 from . import pose_graph as pg
-from .io_sensors import BuiltinSensors
 from .lidar_odom import LidarOdometry
+from .tick_timing import TickTiming
+from .tick_timing import describe as describe_turn
 from .types import LogOddsGrid
+
+if TYPE_CHECKING:
+    # A type only: importing it would load the Viam SDK into SLAM's own process.
+    from .io_sensors import BuiltinSensors
 
 # A scan is drawn only when it lands on walls already in the map.
 _MAP_INSERT_MIN_SCORE = 0.5
@@ -85,6 +104,48 @@ def rewind_spin_poses(odom_poses: list, end: conv.Pose2D) -> list:
     return out
 
 
+@dataclass(frozen=True)
+class _MatchBase:
+    """The last match grid built, to patch where scans painted since."""
+
+    geom: tuple  # origin, resolution, shape, whether cleared holes are masked
+    int16: np.ndarray
+    lookup: np.ndarray
+    known_cells: int
+    patches: int  # patched builds since the last full one
+
+
+def _step(name: str):
+    """Time a step of the update loop's turn (see ``tick_timing``).
+
+    Times are exclusive: a step called inside another (the match grid built
+    while judging the fit) counts as itself, not twice. Only the loop's own
+    thread records; the same method called from another thread (a rebuild, a
+    DoCommand) runs untimed.
+    """
+
+    def wrap(fn):
+        @functools.wraps(fn)
+        def timed(self, *args, **kwargs):
+            if threading.get_ident() != getattr(self, "_loop_ident", None):
+                return fn(self, *args, **kwargs)
+            stack = self._step_stack
+            stack.append(0.0)
+            began = perf_counter()
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                elapsed = perf_counter() - began
+                inner = stack.pop()
+                self._add_step(name, elapsed - inner)
+                if stack:
+                    stack[-1] += elapsed
+
+        return timed
+
+    return wrap
+
+
 class BuiltinSlamEngine:
     """In-process 2D occupancy mapping + localization."""
 
@@ -99,7 +160,9 @@ class BuiltinSlamEngine:
         match_period_s: float = 0.3,
     ):
         self._cfg = cfg
-        self._sensors = sensors
+        # A 3D lidar's frames, registered one against the next, stand in for
+        # the robot's odometry (``plane_odom``); other sensors pass through.
+        self._sensors = plane_odom.wrap_sensors(sensors, cfg, log=logger)
         self._map_store = map_store
         self._logger = logger
         self._period = 1.0 / max(rate_hz, 1.0)
@@ -112,11 +175,74 @@ class BuiltinSlamEngine:
         # Height slices painted while mapping. The published ``_grid`` is their
         # union, so a lidar beam cannot clear a camera hit at another height.
         self._height_bands: dict = {}
+        # True while every height grid holds only what was drawn at that
+        # height. A map resumed without its saved height grids starts with
+        # the whole collapsed map in the lowest one, and a render on a
+        # collapsed base does the same: neither is saved as height grids.
+        self._bands_clean = True
         # Scans captured during an in-place spin, painted once it stops.
         self._spin_hold: list = []
         self._pose = conv.Pose2D(0.0, 0.0, 0.0)
+        # Fine fit (localizing mode): the distance field of the match grid it
+        # was built from, and counters.
+        self._fine_field: Optional[np.ndarray] = None
+        self._fine_field_map: Optional[OccupancyMap] = None
+        self._fine_field_building: Optional[OccupancyMap] = None
+        self._fine_stats = {
+            "calls": 0,
+            "applied": 0,
+            "refused": 0,
+            "s": 0.0,
+            "fields": 0,
+            "field_s": 0.0,
+            "from_prior": 0,
+            "vetted": 0,
+        }
+        self._fine_from_prior = False
+        self._fine_vetted = False
+        # Sensor calibration (localizing mode, with ``fine_match``): raw
+        # odometry for the learner, what it has learned, and what is in use.
+        self._raw_chain = conv.Pose2D(0.0, 0.0, 0.0)
+        self._raw_hist: deque = deque(maxlen=128)
+        self._calibrator = sensor_cal.TimingCalibrator(
+            per_m=self._DRIFT_PER_M,
+            m_per_rad=self._DRIFT_M_PER_RAD,
+            yaw_per_rad=self._DRIFT_YAW_PER_RAD,
+            yaw_per_m=self._DRIFT_YAW_PER_M,
+        )
+        self._cal = sensor_cal.Calibration()
+        self._cal_loaded_from: Optional[Path] = None
+        self._cal_saved_at = -math.inf
+        self._last_capture_raw = float("nan")
+        # Drift budget: the last well-confirmed pose as a transform from the
+        # odometry chain to the map, the motion since, the radius it started
+        # with, and how many good fits in a row have been seen.
+        self._ref_T: Optional[conv.Pose2D] = None
+        self._ref_at = 0.0
+        # Whether the map confirmed the reference (good fits), or it was placed.
+        self._ref_confirmed = False
+        self._ref_path = 0.0
+        self._ref_turn = 0.0
+        self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
+        self._anchor_streak = 0
+        self._fine_share = float("nan")
+        self._drift_stats = {"clipped": 0, "refused": 0, "anchors": 0}
+        # ``fine_kalman``: the covariance of the pose (x, y, heading; map
+        # frame) and of odometry's distance scale, the scale itself (true
+        # distance over what odometry reports, after the calibration's own
+        # correction), the calibration correction it was learned under, and
+        # the information of the fit just made (None: no fit).
+        self._fk_P: Optional[np.ndarray] = None
+        self._fk_scale = 1.0
+        self._fk_scale_under = 1.0
+        self._fine_info: Optional[np.ndarray] = None
+        # Each fit attempt since the pose was last placed: when, and whether
+        # the fit from the prediction held (``tracker_fit_health``).
+        self._fit_history: deque = deque(maxlen=256)
         self._last_odom_pose: Optional[conv.Pose2D] = None
         self._last_odom_pose_at: Optional[float] = None
+        # Last OdomReading.yaw_integrated seen (background odometry sampler).
+        self._last_yaw_integrated: Optional[float] = None
         self._last_odom_time: Optional[float] = None
         self._last_odom_heading: Optional[float] = None
         self._mode = cfg.mode
@@ -134,18 +260,59 @@ class BuiltinSlamEngine:
         # Relative motion between two times is frame-independent, so a scan
         # can be matched at the pose it was taken from even across corrections.
         self._odom_chain = conv.Pose2D(0.0, 0.0, 0.0)
+        # Odometry followed while localizing waits for its first seed.
+        self._unseeded_odom_pose: Optional[conv.Pose2D] = None
+        self._unseeded_odom_at: Optional[float] = None
         self._odom_hist: deque = deque(maxlen=64)
         self._last_scan_latency_s = float("nan")
         self._last_yaw_rate = 0.0
         self._last_lin_rate = 0.0
         self._insert_skips_unmatched = 0
         self._insert_skips_turning = 0
+        # Painting waits until this time (see ``hold_paint_while_pose_in_doubt``).
+        self._pose_in_doubt = False
+        self._pose_in_doubt_until = 0.0
         # Operator-facing paint status (see diagnostics ``paint``).
         self._paint_state = "idle"
         self._paint_last_fit: Optional[str] = None
         self._paint_last_at = 0.0
         # What the last fit check scored, and against which pass mark.
         self._paint_fit_detail: Optional[dict] = None
+        # When scans stopped fitting the map, with none painted since, and
+        # how far the robot has driven on odometry alone since then.
+        self._paint_miss_since: Optional[float] = None
+        self._paint_miss_travel_m = 0.0
+        # (keyframes examined, of how many, since when) for a running repair.
+        self._repair_progress: Optional[tuple] = None
+        # Long jobs under way, by name, and when each began: what an update
+        # loop that stalls reports having waited behind.
+        self._busy: dict = {}
+        self._stall_logged_at = 0.0
+        self._stall_where = ""
+        self._tick_began_at: Optional[float] = None
+        # What each step of the current turn took, and the last minute of
+        # turns: which step is slow on a robot (``tick_timing``).
+        self._loop_ident: Optional[int] = None
+        self._tick_steps: dict = {}
+        self._step_stack: list = []
+        self._last_turn: tuple = (0.0, {})
+        self._tick_timing = TickTiming()
+        # When the update loop last finished a turn (``pose_now_age_s``).
+        self._turn_done_at: Optional[float] = None
+        # When the odometry reading the pose was last moved to was taken
+        # (``pose_anchor``), as the sensors report it.
+        self._pose_odom_at: Optional[float] = None
+        self._watch_thread: Optional[threading.Thread] = None
+        # Where the last map rebuild stood partway through (see
+        # ``_RENDER_CHECKPOINT_LAG``), and the box clears it had applied.
+        self._render_ckpt: Optional[pg.RenderCheckpoint] = None
+        self._render_ckpt_clears: tuple = ()
+        self._recover_last_at = 0.0
+        self._recover_period_s = self._RECOVER_MIN_PERIOD_S
+        self._recover_travel_m = 0.0
+        # What the last position search of this run of misses concluded.
+        self._recover_verdict: Optional[str] = None
+        self._recover_stats: dict = {"attempts": 0, "recovered": 0, "last": None}
         # Which scan the last pose match was made with (see ``_match_pose``).
         self._match_detail: Optional[dict] = None
         # Last time we ran a full-circle heading search to unstick paint.
@@ -173,11 +340,22 @@ class BuiltinSlamEngine:
         # Mapping inserts only after movement (or timeout).
         self._last_insert_pose: Optional[conv.Pose2D] = None
         self._last_insert_at = 0.0
+        # False while _last_insert_pose is a corrected pose not painted from yet.
+        self._insert_pose_painted = False
+        # The scan last painted, to tell when a parked view has changed.
+        self._last_insert_scan: Optional[conv.LaserScan2D] = None
         # Anti-oscillation: require two agreeing frames before applying a jump.
         self._pending_match: Optional[conv.Pose2D] = None
+        # The pose the pending match was made from (after any part of it was
+        # applied): the odometry driven since carries the match forward.
+        self._pending_from: Optional[conv.Pose2D] = None
         self._pending_count = 0
-        # Cached ROS-style grid for scan matching (invalidated on map edits).
+        # Cached int16 occupancy grid for scan matching (invalidated on map edits).
         self._occ_cache: Optional[OccupancyMap] = None
+        # The last match grid built, and the world boxes painted since; None
+        # when something else changed and only a full build will do.
+        self._occ_base: Optional[_MatchBase] = None
+        self._occ_dirty: Optional[list] = None
         self._occ_cache_epoch = -1
         self._match_epoch = 0
         self._occ_cache_known = 0.0
@@ -203,6 +381,8 @@ class BuiltinSlamEngine:
         self._graph_base: Optional[LogOddsGrid] = None
         # Grid as this mapping session found it (health scores against it).
         self._session_baseline: Optional[LogOddsGrid] = None
+        # Its height grids, when they were saved with it: trust judges those.
+        self._session_baseline_bands: Optional[dict] = None
         # Keyframes reloaded from the saved map: nodes [0, frozen) are fixed
         # reference geometry for live loop closure / revisit.
         self._graph_frozen = 0
@@ -241,6 +421,9 @@ class BuiltinSlamEngine:
         self._loop_event = threading.Event()
         self._loop_thread: Optional[threading.Thread] = None
         self._loop_last_attempt_at = 0.0
+        # What the last check searched: graph revision, keyframe count, newest
+        # keyframe's travel, and the reference map and oldest usable keyframe.
+        self._loop_last_checked: tuple = ()
         # (revision, node, corr, edge, started_at, tries) or None.
         self._loop_pending: Optional[tuple] = None
         self._loop_full_logged = False
@@ -356,6 +539,12 @@ class BuiltinSlamEngine:
             daemon=True,
         )
         self._loop_thread.start()
+        self._watch_thread = threading.Thread(
+            target=self._watch_loop,
+            name="builtin-slam-watch",
+            daemon=True,
+        )
+        self._watch_thread.start()
         self._log(f"builtin SLAM engine started ({self._mode})")
 
     def stop(self) -> None:
@@ -363,11 +552,12 @@ class BuiltinSlamEngine:
         self._running = False
         self._repair_cancel.set()
         self._loop_event.set()
-        for thr in (self._thread, self._loop_thread):
+        for thr in (self._thread, self._loop_thread, self._watch_thread):
             if thr is not None and thr.is_alive():
                 thr.join(timeout=2.0)
         self._thread = None
         self._loop_thread = None
+        self._watch_thread = None
 
     def configure_mode(self, mode: str, map_dir: Optional[Path] = None) -> None:
         self._finish_or_cancel_repair(map_dir)
@@ -392,6 +582,7 @@ class BuiltinSlamEngine:
                 if loaded is not None:
                     self._grid = loaded
                     self._height_bands = {}
+                    self._bands_clean = True
                     self._invalidate_occ_cache()
                     self._generation += 1
                     self._log(f"loaded occupancy map from {map_dir}")
@@ -403,6 +594,7 @@ class BuiltinSlamEngine:
                     # Fresh mapping session.
                     self._grid = occ.empty_grid(resolution=self._cfg.map.resolution)
                     self._height_bands = {}
+                    self._bands_clean = True
                     self._pose = conv.Pose2D(0.0, 0.0, 0.0)
                     self._last_odom_pose = None
                     self._last_odom_heading = None
@@ -410,7 +602,13 @@ class BuiltinSlamEngine:
                     self._generation += 1
             self._reset_graph_locked()
             if mode == MODE_MAPPING and loaded is not None and map_dir is not None:
+                self._load_bands_locked(Path(map_dir))
                 self._resume_keyframes_locked(Path(map_dir))
+                if self._height_bands:
+                    self._session_baseline_bands = {
+                        band: occ.copy_grid(grid)
+                        for band, grid in self._height_bands.items()
+                    }
             self._reset_lidar_odom_locked()
             if mode == MODE_LOCALIZING:
                 self._seed_localize_pending = True
@@ -502,6 +700,8 @@ class BuiltinSlamEngine:
             self._last_odom_pose = None
             self._last_odom_heading = None
             self._last_insert_pose = None
+            self._insert_pose_painted = False
+            self._last_insert_scan = None
             self._reset_graph_locked()
             self._pose_epoch += 1
             self._invalidate_occ_cache()
@@ -611,6 +811,11 @@ class BuiltinSlamEngine:
         with self._lock:
             # Post-clear (and post-render) grid is the new session truth.
             self._session_baseline = occ.copy_grid(self._grid)
+            self._session_baseline_bands = (
+                {band: occ.copy_grid(g) for band, g in self._height_bands.items()}
+                if self._bands_clean and len(self._height_bands) >= 2
+                else None
+            )
             self._map_health_base_src = None
             self._map_health_base_cells = None
             self._map_health_base = None
@@ -676,6 +881,7 @@ class BuiltinSlamEngine:
             self._pose_epoch += 1
             self._pending_match = None
             self._pending_count = 0
+            self._anchor_locked(pose, seed=True)
             self._reset_yaw_ledger()
             # External relocalize / startup global_localize counts as seeded.
             self._seed_localize_pending = False
@@ -704,20 +910,36 @@ class BuiltinSlamEngine:
         self._pose_epoch += 1
         self._pending_match = None
         self._pending_count = 0
+        self._anchor_locked(pose, seed=True)
         self._reset_yaw_ledger()
         self._seed_localize_pending = False
         self._last_odom_pose = None
         self._last_odom_heading = None
         self._last_odom_time = None
         self._last_insert_pose = pose
+        self._insert_pose_painted = False
         self._last_tick_pose = pose
         # Keyscans sit at the pre-correction poses; keep velocity, rebuild map.
         self._lo_reset_pending = True
         self._lo_last_at = None
         self._lo_map_updates = None
 
+    def _set_corrected_pose_keeping_odom_locked(self, pose: conv.Pose2D) -> None:
+        """Correct the pose without forgetting where odometry last stood.
+
+        A loop closure or a position recover moves the map frame under the
+        robot; the robot did not jump. What the wheels did since the last
+        tick still happened, and the next tick has to add it. Clearing the
+        odometry anchors here dropped that motion: 2 m of it when a rebuild
+        had kept ticks from running for four seconds.
+        """
+        odom = (self._last_odom_pose, self._last_odom_heading, self._last_odom_time)
+        self._set_corrected_pose_locked(pose)
+        self._last_odom_pose, self._last_odom_heading, self._last_odom_time = odom
+
     def _reset_graph_locked(self) -> None:
         self._graph.clear()
+        self._render_ckpt = None
         self._graph_frozen = 0
         self._grid_edits = []
         self._grid_edits_saved = 0
@@ -731,6 +953,50 @@ class BuiltinSlamEngine:
             else None
         )
         self._session_baseline = self._graph_base
+        self._session_baseline_bands = None
+
+    # Saved height grids are used only when, collapsed, their walls are the
+    # image's walls: a save writes both from one state, so they differ only
+    # where float16 rounding lands on the wall threshold.
+    _BANDS_MAX_MISMATCH = 0.02
+
+    def _load_bands_locked(self, map_dir: Path) -> None:
+        """Resume on the height grids saved with this map, when they match it."""
+        from .height_bands import compress_bands
+
+        bands = band_store.load_bands(
+            map_dir,
+            image_sha1=graph_store.file_sha1(Path(map_dir) / "map.pgm"),
+            resolution=float(self._grid.resolution),
+        )
+        if not bands or len(bands) < 2:
+            return
+        image = occ.to_occupancy_int16(self._grid) >= 50
+        collapsed = compress_bands(bands)
+        walls = (
+            map_health.align_grid(
+                occ.to_occupancy_int16(collapsed),
+                origin_x=float(collapsed.origin_x),
+                origin_y=float(collapsed.origin_y),
+                shape=image.shape,
+                to_origin_x=float(self._grid.origin_x),
+                to_origin_y=float(self._grid.origin_y),
+                resolution=float(self._grid.resolution),
+            )
+            >= 50
+        )
+        differ = float(np.count_nonzero(walls != image)) / max(
+            1, int(np.count_nonzero(image))
+        )
+        if differ > self._BANDS_MAX_MISMATCH:
+            self._log(
+                f"{band_store.BANDS_FILENAME} does not match map.pgm "
+                f"({differ:.0%} of walls differ); resuming on the collapsed map"
+            )
+            return
+        self._height_bands = bands
+        self._bands_clean = True
+        self._log(f"resumed {len(bands)} height grids from {band_store.BANDS_FILENAME}")
 
     def _resume_keyframes_locked(self, map_dir: Path) -> None:
         """Reload saved keyframes as fixed graph nodes (mapping resume)."""
@@ -756,6 +1022,7 @@ class BuiltinSlamEngine:
             saved.last_seq,
             session_gap_m=self._loop_params.min_travel_gap_m,
         )
+        self._render_ckpt = None
         self._graph_frozen = len(saved.nodes)
         # Render base only (map under the oldest keyframes, often None).
         # _session_baseline stays the loaded image: health and trust score
@@ -763,19 +1030,23 @@ class BuiltinSlamEngine:
         self._graph_base = saved.base
         # Re-apply clears/marks onto the loaded PGM.
         edits = []
+        # The saved height grids get the same edits as the image.
+        grids = [self._grid, *self._height_bands.values()]
         for edit in saved.edits:
+            for grid in grids:
+                if edit[0] == "clear_box" and len(edit) == 5:
+                    # Saved before clears carried a seq, when band paint could
+                    # refill the hole with the old walls: wipe it, and erase
+                    # every loaded keyframe there on re-render.
+                    occ.clear_rect(grid, *edit[1:5])
+                elif edit[0] == "clear_box":
+                    # Walls in the hole were remapped after the clear. Only its
+                    # free cells go back to unjudged for scan matching.
+                    occ.clear_rect(grid, *edit[1:5], keep_walls=True)
+                else:
+                    self._apply_grid_edit(grid, edit)
             if edit[0] == "clear_box" and len(edit) == 5:
-                # Saved before clears carried a seq, when band paint could
-                # refill the hole with the old walls: wipe it, and erase every
-                # loaded keyframe there on re-render.
-                occ.clear_rect(self._grid, *edit[1:5])
                 edit = (*edit, int(saved.last_seq))
-            elif edit[0] == "clear_box":
-                # Walls in the hole were remapped after the clear. Only its
-                # free cells go back to unjudged for scan matching.
-                occ.clear_rect(self._grid, *edit[1:5], keep_walls=True)
-            else:
-                self._apply_grid_edit(self._grid, edit)
             edits.append(edit)
         self._grid_edits = edits
         self._grid_edits_saved = len(self._grid_edits)
@@ -1077,6 +1348,7 @@ class BuiltinSlamEngine:
                 return []
             return list(self._paint_discs)
 
+    @_step("paint_mask")
     def _mask_dynamic_scan(self, scan, now: float):
         """Blank lidar returns that land on a fresh person (or other mover)."""
         discs = self._fresh_paint_discs(now)
@@ -1094,13 +1366,52 @@ class BuiltinSlamEngine:
         )
         return replace(scan, ranges=ranges)
 
+    # Rounds of drawing late scans before the pose lock is taken, and how
+    # many may be left to draw under it (a few milliseconds each).
+    _LATE_SCAN_ROUNDS = 4
+    _LATE_SCANS_UNDER_LOCK = 4
+    # A rebuild keeps its render as it stood this many keyframes before the
+    # newest, and the next rebuild starts from there when no earlier keyframe
+    # moved. On a robot's mapping session the loop anchors were 15 to 85
+    # keyframes back; a longer loop draws every keyframe as before.
+    _RENDER_CHECKPOINT_LAG = 128
+
+    @classmethod
+    def _clears_before(cls, edits: list, seq: int) -> tuple:
+        """The box clears a render has applied once scans up to ``seq`` are drawn."""
+        return tuple(e for e in edits if cls._seq_scoped(e) and int(e[5]) < seq)
+
+    def _render_checkpoint_locked(self) -> Optional[pg.RenderCheckpoint]:
+        """The last rebuild's checkpoint, unless a clear it applied has changed."""
+        ckpt = self._render_ckpt
+        if ckpt is None:
+            return None
+        if self._clears_before(self._grid_edits, ckpt.last_seq) != (
+            self._render_ckpt_clears
+        ):
+            self._render_ckpt = None
+            return None
+        return ckpt
+
+    # An optimize request waits this long for a job already working on the
+    # graph (a map repair runs for minutes), then gives up for now.
+    _OPTIMIZE_WAIT_S = 10.0
+
     def optimize_pose_graph(self) -> dict:
         """Optimize the whole mapping pose graph and re-render the grid."""
-        with self._lock:
-            if self._mode != MODE_MAPPING or len(self._graph) < 2:
-                return {"status": "skipped", "nodes": len(self._graph)}
-        with self._graph_job:
+        if not self._graph_job.acquire(timeout=self._OPTIMIZE_WAIT_S):
+            return {"status": "busy"}
+        try:
+            # Checked once the graph is ours, not before the wait for it.
+            # Checked first, a request that queued behind a repair outlived a
+            # switch to localizing, rendered the emptied graph and replaced
+            # the loaded map with a blank grid, which was then saved.
+            with self._lock:
+                if self._mode != MODE_MAPPING or len(self._graph) < 2:
+                    return {"status": "skipped", "nodes": len(self._graph)}
             return self._optimize_and_render(1)
+        finally:
+            self._graph_job.release()
 
     def _optimize_and_render(
         self,
@@ -1110,6 +1421,18 @@ class BuiltinSlamEngine:
         live_correction: Optional[conv.Pose2D] = None,
     ) -> dict:
         """Optimize (unless ``first_free`` is None), re-render, swap. Holds ``_graph_job``."""
+        with self._doing("map rebuild"):
+            return self._rebuild(
+                first_free, new_edges=new_edges, live_correction=live_correction
+            )
+
+    def _rebuild(
+        self,
+        first_free: Optional[int],
+        *,
+        new_edges: Optional[list] = None,
+        live_correction: Optional[conv.Pose2D] = None,
+    ) -> dict:
         with self._lock:
             snap = self._graph.snapshot()
             base = self._graph_base
@@ -1118,6 +1441,11 @@ class BuiltinSlamEngine:
         n = len(snap)
         poses = snap.poses
         info: dict = {"nodes": n, "edges": len(snap.edges)}
+        if n == 0:
+            # Nothing to draw. Rendering no keyframes gives a blank grid, and
+            # swapping that in would erase whatever map is loaded.
+            info["status"] = "skipped"
+            return info
         if first_free is not None and n > 1:
             window = max(1, int(self._cfg.builtin_loop_max_window_nodes))
             ff = max(1, int(first_free), n - window)
@@ -1148,11 +1476,18 @@ class BuiltinSlamEngine:
                     return info
             poses = res_opt.poses
         with self._lock:
-            extra = self._graph.scans_after(snap.last_seq)
+            extra = self._graph.scans_since(snap, poses, snap.last_seq)
+            drawn_seq = self._graph.last_seq
             rendered_edits = len(self._grid_edits)
             clears = self._render_clears(self._grid_edits)
+            edits_then = list(self._grid_edits)
+            resume = self._render_checkpoint_locked()
+        if resume is not None and not resume.fits(snap, poses, base, res):
+            # A keyframe it covers moved (a long loop), or the map changed.
+            resume = None
         started = perf_counter()
         bands: dict = {}
+        kept: list = []
         grid = pg.render_grid(
             snap,
             resolution=res,
@@ -1161,7 +1496,28 @@ class BuiltinSlamEngine:
             extra=extra,
             clears=clears,
             bands_out=bands,
+            resume=resume,
+            keep_at=max(0, n - self._RENDER_CHECKPOINT_LAG),
+            kept=kept,
+            progress=self._yield_cpu,
         )
+        info["drawn_nodes"] = n - (resume.nodes if resume is not None else 0)
+        # Scans keep being stored while that draws (five seconds and more at
+        # 500 keyframes). Draw those too before taking the pose lock, until
+        # only a handful are left. Rendering everything again under the lock
+        # to include them stopped every tick for as long as the render took:
+        # the pose froze while the robot drove on.
+        for _ in range(self._LATE_SCAN_ROUNDS):
+            with self._lock:
+                if self._graph_revision != revision:
+                    info["status"] = "aborted"
+                    return info
+                late = self._graph.scans_since(snap, poses, drawn_seq)
+                newest_seq = self._graph.last_seq
+            if len(late) <= self._LATE_SCANS_UNDER_LOCK:
+                break
+            grid = pg.paint_more(grid, bands, late)
+            drawn_seq = newest_seq
         render_ms = (perf_counter() - started) * 1000.0
         self._loop_stats["last_render_ms"] = round(render_ms, 1)
         info["render_ms"] = round(render_ms, 1)
@@ -1170,18 +1526,15 @@ class BuiltinSlamEngine:
                 info["status"] = "aborted"
                 return info
             anchor_before = self._node_poses_locked()
+            # The few stored since the last round, at the poses they are
+            # about to get.
+            late = self._graph.scans_since(snap, poses, drawn_seq)
             tail = self._graph.apply_poses(snap, poses)
-            # Inserts that landed while rendering, after ``extra`` was taken.
-            newer = self._graph.scans_after(snap.last_seq)
-            if len(newer) != len(extra):
-                grid = pg.render_grid(
-                    snap,
-                    resolution=res,
-                    poses=poses,
-                    base=base,
-                    extra=newer,
-                    clears=clears,
-                    bands_out=bands,
+            grid = pg.paint_more(grid, bands, late)
+            if kept:
+                self._render_ckpt = kept[0]
+                self._render_ckpt_clears = self._clears_before(
+                    edits_then, kept[0].last_seq
                 )
             self._replay_after_render_locked(grid, rendered_edits)
             for band_grid in bands.values():
@@ -1190,12 +1543,14 @@ class BuiltinSlamEngine:
             # Live paint rebuilds ``_grid`` from these; the old bands would
             # put back the walls this render moved.
             self._height_bands = bands
+            # A render on a collapsed base puts that map in the lowest height.
+            self._bands_clean = base is None
             self._generation += 1
             self._invalidate_occ_cache()
             self._last_loop_rebuild_at = time.monotonic()
             corr = live_correction if live_correction is not None else tail
             new_pose = conv.compose_poses(corr, self._pose)
-            self._set_corrected_pose_locked(new_pose)
+            self._set_corrected_pose_keeping_odom_locked(new_pose)
             self._graph_revision += 1
             anchor_after = self._node_poses_locked()
         self._emit_anchor_motion(anchor_before, anchor_after)
@@ -1224,10 +1579,16 @@ class BuiltinSlamEngine:
             if not self._running:
                 break
             try:
-                self.refresh_map_health()
-                self.run_loop_closure()
+                with self._doing("map health check"):
+                    self.refresh_map_health()
+                with self._doing("loop closure search"):
+                    self.run_loop_closure()
             except Exception as exc:  # noqa: BLE001
                 self._log(f"builtin SLAM loop closure failed: {exc}")
+            try:
+                self.recover_position_if_held()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"builtin SLAM position recover failed: {exc}")
 
     # Recompute at most this often; also forced when the grid generation moves.
     _MAP_HEALTH_MIN_S = 5.0
@@ -1279,6 +1640,7 @@ class BuiltinSlamEngine:
             )
             base = self._session_baseline
             base_cells = None
+            base_bands = None
             base_origin = (0.0, 0.0)
             if base is not self._map_health_base_src:
                 self._map_health_base_src = base
@@ -1287,14 +1649,56 @@ class BuiltinSlamEngine:
                 if base is not None and abs(float(base.resolution) - res) < 1e-9:
                     base_cells = occ.to_occupancy_int16(base)
                     base_origin = (float(base.origin_x), float(base.origin_y))
+                    saved_bands = self._session_baseline_bands
+                    if saved_bands is not None and len(saved_bands) >= 2:
+                        base_bands = dict(saved_bands)
         try:
             if base_cells is not None:
-                base_health = map_health.assess_occupancy(
-                    base_cells,
-                    resolution=res,
-                    origin_x=base_origin[0],
-                    origin_y=base_origin[1],
-                )
+                # With the map's height grids, judge it as it was drawn: one
+                # height at a time, as the live check does. Collapsed, a wall
+                # and a desk edge at another height read as a doubled wall.
+                if base_bands is not None:
+                    base_health, _rows = map_health.assess_heights(
+                        {
+                            band: map_health.align_grid(
+                                occ.to_occupancy_int16(band_grid),
+                                origin_x=float(band_grid.origin_x),
+                                origin_y=float(band_grid.origin_y),
+                                shape=base_cells.shape,
+                                to_origin_x=base_origin[0],
+                                to_origin_y=base_origin[1],
+                                resolution=res,
+                            )
+                            for band, band_grid in base_bands.items()
+                            if abs(float(band_grid.resolution) - res) < 1e-9
+                        },
+                        resolution=res,
+                        origin_x=base_origin[0],
+                        origin_y=base_origin[1],
+                    )
+                    base_rule = "per_height"
+                else:
+                    base_health = map_health.assess_occupancy(
+                        base_cells,
+                        resolution=res,
+                        origin_x=base_origin[0],
+                        origin_y=base_origin[1],
+                    )
+                    base_rule = "collapsed"
+                    if base_health.ghost_frac >= map_health._DEGRADING_GHOST:
+                        # Saved without its height grids (before they were
+                        # kept): judge the heights its keyframes drew instead.
+                        drawn = self._baseline_heights_from_keyframes(
+                            base_cells.shape, base_origin, res
+                        )
+                        if drawn is not None:
+                            base_health, _rows = map_health.assess_heights(
+                                drawn,
+                                resolution=res,
+                                origin_x=base_origin[0],
+                                origin_y=base_origin[1],
+                            )
+                            base_rule = "per_height_keyframes"
                 self._map_health_base_cells = base_cells
                 # Doubled walls distrust the resume even when the live status
                 # was capped at watch. Angle scatter alone does not: a floor
@@ -1305,11 +1709,13 @@ class BuiltinSlamEngine:
                 self._map_health_base = {
                     **base_health.as_dict(),
                     "trusted": trusted,
+                    "rule": base_rule,
                     "origin_x": base_origin[0],
                     "origin_y": base_origin[1],
                 }
                 self._log(
-                    f"map health baseline (loaded map) {base_health.status} "
+                    f"map health baseline (loaded map, "
+                    f"{base_rule.replace('_', ' ')}) {base_health.status} "
                     f"ghost={base_health.ghost_frac:.2f} "
                     f"angle_std={base_health.angle_std_deg:.1f}deg; "
                     "scoring only walls this session adds"
@@ -1830,6 +2236,22 @@ class BuiltinSlamEngine:
                 revision = self._graph_revision
             if self._graph_frozen and len(snap) <= self._graph_frozen:
                 return {"status": "no_nodes"}
+            # A check matches only the newest keyframe, and a closure needs a
+            # different keyframe to agree. With the same graph, the same newest
+            # keyframe and the same reference map it would find what it found
+            # a second ago, and a repeat could only spend or reset a pending
+            # match; a robot parked in mapping mode used to repeat it every
+            # second.
+            checked = (
+                revision,
+                len(snap),
+                float(snap.travel[-1]) if len(snap) else 0.0,
+                id(base),
+                min_node,
+            )
+            if checked == self._loop_last_checked:
+                return {"status": "no_new_keyframe"}
+            self._loop_last_checked = checked
             match, reason = loop_closure.detect(
                 snap, self._loop_params, resolution=res, base=base, min_node=min_node
             )
@@ -1965,7 +2387,8 @@ class BuiltinSlamEngine:
                 f"{result.get('status')} node={cur} anchor={match.anchor} "
                 f"gap={match.gap_m:.1f} m shift={shift_m:.2f} m {shift_deg:.1f} deg "
                 f"score={match.fit:.2f} (prior {match.prior_fit:.2f}) "
-                f"opt={result.get('optimize_ms')} ms render={result.get('render_ms')} ms"
+                f"opt={result.get('optimize_ms')} ms render={result.get('render_ms')} ms "
+                f"({result.get('drawn_nodes')} of {result.get('nodes')} keyframes drawn)"
             )
             return {**stats["last"], **result}
         finally:
@@ -1973,8 +2396,18 @@ class BuiltinSlamEngine:
 
     def save_map(self, map_dir: Path, *, repair: bool = True) -> dict:
         """Write map.pgm/yaml (+ keyframes.npz) and, when mapping, check repair."""
+        with self._doing("map save"):
+            return self._save_map(map_dir, repair=repair)
+
+    def _save_map(self, map_dir: Path, *, repair: bool = True) -> dict:
         map_dir = Path(map_dir)
         keep_keyframes = bool(getattr(self._cfg, "builtin_save_keyframes", True))
+        if self._would_blank_saved_map(map_dir):
+            self._log(
+                f"save refused: the live map is blank and {map_dir.name} on disk "
+                "is not; keeping the saved map"
+            )
+            return {"status": "refused_empty", "keyframes": "kept"}
         with self._lock:
             old_sha = graph_store.file_sha1(map_dir / "map.pgm")
             sha = persistence.save_occupancy(map_dir, self._grid)
@@ -1993,7 +2426,19 @@ class BuiltinSlamEngine:
                 else None
             )
             new_edits = list(self._grid_edits[self._grid_edits_saved :])
+            bands = (
+                dict(self._height_bands)
+                if self._bands_clean and len(self._height_bands) >= 2
+                else None
+            )
         out: dict = {"keyframes": "none"}
+        try:
+            out["height_bands"] = self._write_bands(
+                map_dir, sha, old_sha, res, bands, new_edits, mode
+            )
+        except Exception as exc:  # noqa: BLE001
+            out["height_bands"] = "failed"
+            self._log(f"save height grids failed: {exc}")
         if keep_keyframes:
             try:
                 out["keyframes"] = self._write_keyframes(
@@ -2018,6 +2463,25 @@ class BuiltinSlamEngine:
             out["repair"] = self.start_repair(map_dir, apply="auto", reason="save")
         return out
 
+    def _would_blank_saved_map(self, map_dir: Path) -> bool:
+        """True when saving now would write a blank grid over a map that has one.
+
+        No mapping run ends with nothing observed, and ``clear_map`` deletes
+        the saved files instead of saving over them, so this only happens
+        when something has gone wrong with the live grid.
+        """
+        with self._lock:
+            grid = self._grid
+        if np.any(np.abs(grid.log_odds) > 1e-6):
+            return False
+        if not (Path(map_dir) / "map.pgm").is_file():
+            return False
+        try:
+            saved = persistence.load_log_odds(map_dir)
+        except Exception:  # noqa: BLE001
+            return False
+        return saved is not None and bool(np.any(np.abs(saved.log_odds) > 1e-6))
+
     def _graph_payload_locked(self) -> dict:
         snap = self._graph.snapshot()
         nodes = [
@@ -2036,6 +2500,36 @@ class BuiltinSlamEngine:
             "base": self._graph_base,
             "edits": list(self._grid_edits),
         }
+
+    def _write_bands(
+        self,
+        map_dir: Path,
+        sha: str,
+        old_sha: Optional[str],
+        res: float,
+        bands: Optional[dict],
+        new_edits: list,
+        mode: str,
+    ) -> str:
+        """Write the height grids with the image, or drop a file that no longer fits."""
+        if bands is not None:
+            band_store.save_bands(map_dir, bands, image_sha1=sha)
+            return "saved"
+        if mode == MODE_MAPPING:
+            # One height, or the collapsed map is in the lowest height grid.
+            return "removed" if band_store.remove_bands(map_dir) else "none"
+        if sha == old_sha:
+            return "kept"
+        # Not mapping: carry the saved grids over to the re-saved image with
+        # the obstacle edits made since the map was loaded.
+        saved = band_store.load_bands(map_dir, image_sha1=old_sha, resolution=res)
+        if saved is None:
+            return "removed" if band_store.remove_bands(map_dir) else "none"
+        for edit in new_edits:
+            for grid in saved.values():
+                self._apply_grid_edit(grid, edit)
+        band_store.save_bands(map_dir, saved, image_sha1=sha)
+        return "updated"
 
     def _write_keyframes(
         self,
@@ -2074,7 +2568,12 @@ class BuiltinSlamEngine:
     # -- map repair ------------------------------------------------------------
     _REPAIR_MIN_NODES = 12
     _REPAIR_BACKUP_DIR = "pre_repair"
-    _REPAIR_FILES = ("map.pgm", "map.yaml", graph_store.KEYFRAMES_FILENAME)
+    _REPAIR_FILES = (
+        "map.pgm",
+        "map.yaml",
+        graph_store.KEYFRAMES_FILENAME,
+        band_store.BANDS_FILENAME,
+    )
 
     def start_repair(
         self, map_dir: Optional[Path], *, apply="auto", reason: str = "manual"
@@ -2131,20 +2630,52 @@ class BuiltinSlamEngine:
                 f"waiting up to {wait_s:.0f} s for map repair to finish "
                 f"before reloading {target.name}"
             )
-            thread.join(wait_s)
+            deadline = time.monotonic() + wait_s
+            while thread.is_alive():
+                now = time.monotonic()
+                left = deadline - now
+                if left <= 0.0:
+                    self._log("map repair still running; cancelling it for the switch")
+                    break
+                # A repair that cannot finish in the time left is not worth
+                # the wait: every switch soon after a save used to stand for
+                # the full two minutes and then cancel it anyway.
+                eta = self._repair_eta_s(now)
+                if eta is not None and eta > left:
+                    self._log(
+                        f"map repair needs about {eta:.0f} s more; "
+                        "cancelling it for the switch"
+                    )
+                    break
+                thread.join(min(0.25, left))
             if not thread.is_alive():
                 # The repair moved the live pose with the map; reload from it.
                 self._persist_pose(force=True)
                 return
-            self._log("map repair still running; cancelling it for the switch")
         self._repair_cancel.set()
+
+    # Keyframes a repair must have examined before its pace says anything.
+    _REPAIR_ETA_MIN_DONE = 10
+
+    def _repair_eta_s(self, now: float) -> Optional[float]:
+        """Seconds the running repair still needs to examine the graph, if known."""
+        progress = self._repair_progress
+        if progress is None:
+            return None
+        done, total, started = progress
+        if done < self._REPAIR_ETA_MIN_DONE:
+            return None
+        return (now - started) / done * max(0, total - done)
 
     def _repair_job(self, map_dir: Optional[Path], apply, reason: str) -> None:
         try:
-            result = self.run_repair(apply=apply, map_dir=map_dir, reason=reason)
+            with self._doing(f"map repair ({reason})"):
+                result = self.run_repair(apply=apply, map_dir=map_dir, reason=reason)
         except Exception as exc:  # noqa: BLE001
             result = {"status": "failed", "error": str(exc)}
             self._log(f"map repair ({reason}) failed: {exc}")
+        finally:
+            self._repair_progress = None
         result.update(state="done", reason=reason, finished_at=time.time())
         self._repair_status = result
 
@@ -2181,6 +2712,12 @@ class BuiltinSlamEngine:
             window_nodes=max(1, int(cfg.builtin_loop_max_window_nodes)),
             max_s=float(getattr(cfg, "builtin_repair_max_s", 600.0)),
         )
+        # The graph is held only while it is copied, and again to apply the
+        # result. The minutes between are spent on the copy. Held throughout,
+        # it kept live loop closure and the optimize before a save from
+        # running at all: on one robot a repair started by a save ran for ten
+        # minutes, the robot explored a 100 m loop in that time with no loop
+        # closure, and mapped a hallway a second time 2 m beside the first.
         with self._graph_job:
             with self._lock:
                 snap = self._graph.snapshot()
@@ -2189,45 +2726,69 @@ class BuiltinSlamEngine:
                 res = float(self._grid.resolution)
                 revision = self._graph_revision
                 edits = list(self._grid_edits)
-            plan = repair.plan_repair(
-                snap,
-                resolution=res,
-                params=params,
-                base=base if trusted else None,
-                should_stop=self._repair_cancel.is_set,
+        began = time.monotonic()
+
+        def step(done: int, total: int) -> None:
+            self._repair_progress = (int(done), int(total), began)
+            self._yield_cpu()
+
+        def outdated() -> bool:
+            # A live correction redrew the map: this plan is for the old one.
+            return self._graph_revision != revision
+
+        plan = repair.plan_repair(
+            snap,
+            resolution=res,
+            params=params,
+            base=base if trusted else None,
+            should_stop=lambda: self._repair_cancel.is_set() or outdated(),
+            progress=step,
+        )
+        # What is left (two renders and the swap) is seconds, not minutes.
+        self._repair_progress = None
+        out: dict = {"status": "no_corrections", **plan.summary()}
+        if outdated():
+            out["status"] = "aborted"
+            self._log(
+                f"map repair ({reason}): stopped after {plan.examined} keyframes; "
+                "the map was corrected while it ran"
             )
-            out: dict = {"status": "no_corrections", **plan.summary()}
-            if not plan.clusters:
-                self._log(
-                    f"map repair ({reason}): nothing to correct "
-                    f"({plan.matched}/{plan.examined} keyframes matched, "
-                    f"{plan.rejected} rejected)"
-                )
-                return out
-            before = self._assess_render(snap, snap.poses, base, edits, res)
-            after = self._assess_render(snap, plan.poses, base, edits, res)
-            confident, not_confident = repair.verdict(before, after, plan, params)
-            out.update(
-                before=before.as_dict(),
-                after=after.as_dict(),
-                confident=confident,
-                not_confident=not_confident,
+            return out
+        if not plan.clusters:
+            self._log(
+                f"map repair ({reason}): nothing to correct "
+                f"({plan.matched}/{plan.examined} keyframes matched, "
+                f"{plan.rejected} rejected)"
             )
-            if apply == "auto":
-                do_apply = confident
-            elif apply is True or apply == "force":
-                do_apply = repair.acceptable(before, after, plan)
-            else:
-                do_apply = False
-            if not do_apply:
-                out["status"] = "planned" if apply in (False, "never") else "kept"
-                self._log(
-                    f"map repair ({reason}): not applied "
-                    f"({', '.join(not_confident) or 'dry run'}); "
-                    f"ghost {before.ghost_frac:.2f}->{after.ghost_frac:.2f} "
-                    f"angle_std {before.angle_std_deg:.1f}->"
-                    f"{after.angle_std_deg:.1f}deg"
-                )
+            return out
+        before = self._assess_render(snap, snap.poses, base, edits, res)
+        after = self._assess_render(snap, plan.poses, base, edits, res)
+        confident, not_confident = repair.verdict(before, after, plan, params)
+        out.update(
+            before=before.as_dict(),
+            after=after.as_dict(),
+            confident=confident,
+            not_confident=not_confident,
+        )
+        if apply == "auto":
+            do_apply = confident
+        elif apply is True or apply == "force":
+            do_apply = repair.acceptable(before, after, plan)
+        else:
+            do_apply = False
+        if not do_apply:
+            out["status"] = "planned" if apply in (False, "never") else "kept"
+            self._log(
+                f"map repair ({reason}): not applied "
+                f"({', '.join(not_confident) or 'dry run'}); "
+                f"ghost {before.ghost_frac:.2f}->{after.ghost_frac:.2f} "
+                f"angle_std {before.angle_std_deg:.1f}->"
+                f"{after.angle_std_deg:.1f}deg"
+            )
+            return out
+        with self._graph_job:
+            if outdated():
+                out["status"] = "aborted"
                 return out
             backup = self._backup_map_files(map_dir) if map_dir is not None else False
             with self._lock:
@@ -2258,6 +2819,49 @@ class BuiltinSlamEngine:
             out["saved"] = True
         return out
 
+    def _baseline_heights_from_keyframes(
+        self, shape: tuple, origin: tuple, res: float
+    ) -> Optional[dict]:
+        """Per-height cells of the resumed map, drawn from its saved keyframes.
+
+        Only when those keyframes drew the whole map (no older flat base under
+        them) at more than one height. Returned in the baseline's frame.
+        """
+        with self._lock:
+            frozen = int(self._graph_frozen)
+            if frozen < 2 or self._graph_base is not None:
+                return None
+            snap = self._graph.snapshot()
+            edits = list(self._grid_edits)
+        heights = {s.band for i in range(frozen) for s in snap.scans[i]}
+        if len(heights) < 2:
+            return None
+        bands: dict = {}
+        with self._doing("height check of the resumed map"):
+            pg.render_grid(
+                snap,
+                resolution=res,
+                nodes=range(frozen),
+                clears=self._render_clears(edits),
+                bands_out=bands,
+                progress=self._yield_cpu,
+            )
+        out = {}
+        for band, grid in bands.items():
+            for edit in edits:
+                if not self._seq_scoped(edit):
+                    self._apply_grid_edit(grid, edit)
+            out[band] = map_health.align_grid(
+                occ.to_occupancy_int16(grid),
+                origin_x=float(grid.origin_x),
+                origin_y=float(grid.origin_y),
+                shape=shape,
+                to_origin_x=origin[0],
+                to_origin_y=origin[1],
+                resolution=res,
+            )
+        return out or None
+
     def _assess_render(
         self,
         snap: pg.GraphSnapshot,
@@ -2272,6 +2876,7 @@ class BuiltinSlamEngine:
             poses=poses,
             base=base,
             clears=self._render_clears(edits),
+            progress=self._yield_cpu,
         )
         for edit in edits:
             if not self._seq_scoped(edit):
@@ -2325,12 +2930,19 @@ class BuiltinSlamEngine:
         self._log(f"map repair undone; restored files from {backup.name}/")
         return {"status": "restored", "mode": mode}
 
-    def _invalidate_occ_cache(self) -> None:
+    def _invalidate_occ_cache(self, touched: Optional[list] = None) -> None:
+        """The match grid is out of date: everywhere, or only in ``touched`` world boxes."""
         self._match_epoch += 1
         self._occ_cache = None
         self._occ_cache_lookup = None
         self._occ_cache_epoch = -1
+        if touched is None:
+            self._occ_dirty = None
+            self._occ_base = None
+        elif self._occ_dirty is not None:
+            self._occ_dirty.extend(touched)
 
+    @_step("match_grid")
     def _occupancy_for_match(self) -> OccupancyMap:
         """Scan-match grid. The int16 convert runs outside the pose lock."""
         with self._lock:
@@ -2342,29 +2954,123 @@ class BuiltinSlamEngine:
             grid = self._grid
             epoch = self._match_epoch
             has_clears = any(e[0] == "clear_box" for e in self._grid_edits)
-        int16 = occ.to_occupancy_int16(grid)
-        if has_clears:
-            # A cleared hole is free to the planner but says nothing about
-            # where the walls are. Judged as free, every return from a wall
-            # inside it counted against the scan and painting never resumed.
-            int16[grid.log_odds == np.float32(occ.CLEARED_LOG_ODDS)] = -1
+            base = self._occ_base
+            dirty = None if self._occ_dirty is None else list(self._occ_dirty)
+        geom = (
+            float(grid.origin_x),
+            float(grid.origin_y),
+            float(grid.resolution),
+            grid.log_odds.shape,
+            bool(has_clears),
+        )
+        patched = None
+        if (
+            base is not None
+            and dirty is not None
+            and base.geom == geom
+            and base.patches < self._OCC_PATCHES_BEFORE_FULL
+        ):
+            patched = self._patched_match_grid(base, grid, dirty, has_clears)
+        if patched is not None:
+            int16, lookup, known_cells = patched
+            patches = base.patches + 1
+        else:
+            int16 = occ.to_occupancy_int16(grid)
+            if has_clears:
+                # A cleared hole is free to the planner but says nothing about
+                # where the walls are. Judged as free, every return from a wall
+                # inside it counted against the scan and painting never resumed.
+                int16[grid.log_odds == np.float32(occ.CLEARED_LOG_ODDS)] = -1
+            lookup = scan_match.occupied_lookup(
+                scan_match.occupancy_map_from_int16(
+                    int16,
+                    resolution=grid.resolution,
+                    origin_x=grid.origin_x,
+                    origin_y=grid.origin_y,
+                )
+            )
+            known_cells = int(np.count_nonzero(int16 >= 0))
+            patches = 0
         occ_map = scan_match.occupancy_map_from_int16(
             int16,
             resolution=grid.resolution,
             origin_x=grid.origin_x,
             origin_y=grid.origin_y,
         )
-        lookup = scan_match.occupied_lookup(occ_map)
-        known = float(np.mean(int16 >= 0))
+        known = known_cells / float(int16.size) if int16.size else 0.0
         with self._lock:
             if self._grid is grid and self._match_epoch == epoch:
                 self._occ_cache = occ_map
                 self._occ_cache_lookup = lookup
                 self._occ_cache_epoch = epoch
                 self._occ_cache_known = known
+                self._occ_base = _MatchBase(geom, int16, lookup, known_cells, patches)
+                self._occ_dirty = []
             elif self._occ_cache is None:
                 self._occ_cache_known = known
         return occ_map
+
+    # Rebuild the whole match grid after this many patched ones, so nothing
+    # a patch could miss lasts long.
+    _OCC_PATCHES_BEFORE_FULL = 50
+
+    @staticmethod
+    def _patched_match_grid(
+        base: "_MatchBase", grid: LogOddsGrid, dirty: list, has_clears: bool
+    ) -> Optional[tuple]:
+        """``base`` brought up to ``grid`` where ``dirty`` says it changed, else None.
+
+        Every step is cell by cell except the wall dilation, which is redone
+        over the changed box plus its reach, so the result is the full build's.
+        """
+        int16 = base.int16
+        lookup = base.lookup
+        known_cells = base.known_cells
+        if not dirty:
+            return int16, lookup, known_cells
+        h, w = int16.shape
+        res = float(grid.resolution)
+        x0 = min(b[0] for b in dirty)
+        y0 = min(b[1] for b in dirty)
+        x1 = max(b[2] for b in dirty)
+        y1 = max(b[3] for b in dirty)
+        c0 = max(0, int(math.floor((x0 - grid.origin_x) / res)) - 1)
+        r0 = max(0, int(math.floor((y0 - grid.origin_y) / res)) - 1)
+        c1 = min(w, int(math.ceil((x1 - grid.origin_x) / res)) + 1)
+        r1 = min(h, int(math.ceil((y1 - grid.origin_y) / res)) + 1)
+        if r0 >= r1 or c0 >= c1:
+            return int16, lookup, known_cells
+        if (r1 - r0) * (c1 - c0) > 0.5 * h * w:
+            return None  # most of the map: a full build is as cheap
+        int16 = int16.copy()
+        old = int16[r0:r1, c0:c1]
+        known_cells -= int(np.count_nonzero(old >= 0))
+        lo = grid.log_odds[r0:r1, c0:c1]
+        new = occ.to_occupancy_int16(
+            LogOddsGrid(log_odds=lo, resolution=res, origin_x=0.0, origin_y=0.0)
+        )
+        if has_clears:
+            new[lo == np.float32(occ.CLEARED_LOG_ODDS)] = -1
+        int16[r0:r1, c0:c1] = new
+        known_cells += int(np.count_nonzero(new >= 0))
+        # The dilation reaches ``k`` cells: redo it over the box grown by k,
+        # from the walls in the box grown by 2k.
+        k = int(scan_match.INFLATE_CELLS)
+        lr0, lr1 = max(0, r0 - k), min(h, r1 + k)
+        lc0, lc1 = max(0, c0 - k), min(w, c1 + k)
+        sr0, sr1 = max(0, lr0 - k), min(h, lr1 + k)
+        sc0, sc1 = max(0, lc0 - k), min(w, lc1 + k)
+        window = scan_match.occupied_lookup(
+            OccupancyMap(
+                grid=int16[sr0:sr1, sc0:sc1],
+                resolution=res,
+                origin_x=0.0,
+                origin_y=0.0,
+            )
+        )
+        lookup = lookup.copy()
+        lookup[lr0:lr1, lc0:lc1] = window[lr0 - sr0 : lr1 - sr0, lc0 - sc0 : lc1 - sc0]
+        return int16, lookup, known_cells
 
     def _occupied_lookup_for(self, occ_map: OccupancyMap) -> Optional[np.ndarray]:
         """Cached wall mask for ``occ_map`` when it is the current cache entry."""
@@ -2407,6 +3113,73 @@ class BuiltinSlamEngine:
                 return None
             return conv.compose_poses(self._pose, conv.invert_pose(motion))
 
+    # How long navigation's pose may run on odometry alone past SLAM's last
+    # turn, and how fast it may plausibly have moved meanwhile.
+    _POSE_AHEAD_MAX_S = 3.0
+    _POSE_AHEAD_M_S = 1.0
+    _POSE_AHEAD_RAD_S = 2.0
+
+    def _odom_ahead(
+        self, t: Optional[float] = None
+    ) -> Optional[tuple[conv.Pose2D, float]]:
+        """Odometry since the reading SLAM's last turn took: ``(motion, when)``."""
+        fn = getattr(self._sensors, "odom_motion_since_taken", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn(t)
+        except Exception:  # noqa: BLE001
+            return None
+        if got is None:
+            return None
+        motion, when, span = got
+        if not 0.0 <= span <= self._POSE_AHEAD_MAX_S:
+            return None
+        if (
+            math.hypot(motion.x, motion.y) > 0.2 + self._POSE_AHEAD_M_S * span
+            or abs(motion.theta) > 0.2 + self._POSE_AHEAD_RAD_S * span
+        ):
+            return None
+        return motion, when
+
+    def get_pose_now(self) -> conv.Pose2D:
+        """SLAM's pose moved on by the odometry read since its last turn.
+
+        For navigation and GetPosition. A turn that matches and paints a scan
+        can take seconds on a robot with two 3D lidars, and its pose stood
+        still meanwhile: on G2-Genie (2026-12-08) navigation drove at 0.6 m/s
+        on a pose frozen for up to 2.3 s, then jumped 1.07 m and 26 degrees.
+        The odometry sampler keeps reading at its own rate the whole time.
+        SLAM's own work uses ``get_pose``.
+        """
+        with self._lock:
+            pose = self._pose
+        ahead = self._odom_ahead()
+        return pose if ahead is None else conv.compose_poses(pose, ahead[0])
+
+    def get_pose_now_at(self, t: float) -> Optional[conv.Pose2D]:
+        """``get_pose_at``, and for ``t`` after SLAM's last turn, ``get_pose_now`` then."""
+        with self._lock:
+            pose = self._pose
+            last = self._odom_hist[-1][0] if self._odom_hist else None
+            if last is None or not math.isfinite(t) or t <= last:
+                motion = self._motion_since(t)
+                if motion is None:
+                    return None
+                return conv.compose_poses(pose, conv.invert_pose(motion))
+        ahead = self._odom_ahead(t)
+        return pose if ahead is None else conv.compose_poses(pose, ahead[0])
+
+    def pose_now_age_s(self) -> Optional[float]:
+        """How old ``get_pose_now`` is: since the odometry it ends on, else
+        since SLAM's last turn finished. ``None`` before the first turn."""
+        now = time.monotonic()
+        ahead = self._odom_ahead()
+        if ahead is not None:
+            return max(0.0, now - ahead[1])
+        done = self._turn_done_at
+        return None if done is None else max(0.0, now - done)
+
     # Older captures are not compensated: the odometry history is short and a
     # frame this late is already refused by the scan age limits.
     _MAX_SCAN_LATENCY_S = 1.0
@@ -2432,12 +3205,53 @@ class BuiltinSlamEngine:
                 break
         return conv.compose_poses(conv.invert_pose(c_at), c_new)
 
+    def _follow_odom_unseeded(
+        self, odom: Optional[conv.OdomReading], now: float
+    ) -> None:
+        """Extend the odometry chain while the map pose waits for its first seed.
+
+        Only the chain moves. The pose, the odometry state ``_predict`` keeps
+        and the twist the service reads (it takes a robot with no pose yet as
+        parked) stay as they were, so nothing but the lost filter sees it.
+        """
+        if odom is None:
+            return
+        prev_at = self._unseeded_odom_at
+        self._unseeded_odom_at = now
+        if odom.pose is not None:
+            prev = self._unseeded_odom_pose
+            self._unseeded_odom_pose = odom.pose
+            if prev is None:
+                return
+            step = conv.compose_poses(conv.invert_pose(prev), odom.pose)
+            gap = max(0.0, now - prev_at) if prev_at is not None else 0.0
+            if math.hypot(step.x, step.y) > max(0.5, 0.6 * gap):
+                return  # an odometry reset, not motion
+        else:
+            if prev_at is None:
+                return
+            dt = min(max(0.0, now - prev_at), 0.5)
+            if getattr(self._cfg, "base_velocity_convention", "viam") in (
+                BASE_VELOCITY_Y_FORWARD
+            ):
+                fwd, left = float(odom.vy), -float(odom.vx)
+            else:
+                fwd, left = float(odom.vx), float(odom.vy)
+            step = conv.Pose2D(fwd * dt, left * dt, float(odom.vtheta) * dt)
+        # The chain only: ``_odom_hist`` (scan-timing compensation) stays as
+        # it was before seeding.
+        self._odom_chain = conv.compose_poses(self._odom_chain, step)
+
     def _record_odom_step(
         self, before: conv.Pose2D, after: conv.Pose2D, now: float
     ) -> None:
         step = conv.compose_poses(conv.invert_pose(before), after)
         self._odom_chain = conv.compose_poses(self._odom_chain, step)
         self._odom_hist.append((now, self._odom_chain))
+        moved = math.hypot(step.x, step.y)
+        turned = abs(step.theta)
+        self._ref_path += moved
+        self._ref_turn += turned
 
     def _scan_capture_motion(self) -> Optional[conv.Pose2D]:
         """Motion since the current scan was captured (``None``: unknown)."""
@@ -2450,6 +3264,10 @@ class BuiltinSlamEngine:
             return None
         if not math.isfinite(captured_at):
             return None
+        self._last_capture_raw = captured_at
+        if self._calibration_on():
+            # The scan was taken this long before its stamp says.
+            captured_at -= self._cal.applied_delay_s
         motion = self._motion_since(captured_at)
         if motion is not None and self._odom_hist:
             self._last_scan_latency_s = max(0.0, self._odom_hist[-1][0] - captured_at)
@@ -2458,6 +3276,48 @@ class BuiltinSlamEngine:
     def get_odom_twist(self) -> tuple[float, float, float]:
         with self._lock:
             return self._last_odom_twist
+
+    def _odom_taken_at(self) -> Optional[float]:
+        """When the reading ``get_odom`` just returned was taken, if the sensors say."""
+        fn = getattr(self._sensors, "odom_taken_at", None)
+        if not callable(fn):
+            return None
+        try:
+            at = fn()
+        except Exception:  # noqa: BLE001
+            return None
+        return None if at is None else float(at)
+
+    def pose_anchor(self) -> tuple[conv.Pose2D, Optional[float], Optional[float], int]:
+        """``(pose, odom_at, turn_done_at, generation)``, read together.
+
+        ``odom_at`` is when the odometry reading the pose was last moved to was
+        taken (as the sensors report it, ``None`` before the first): the pose
+        is where the robot was then. Odometry read after it, added to the pose,
+        gives where the robot is now.
+        """
+        with self._lock:
+            return self._pose, self._pose_odom_at, self._turn_done_at, self._generation
+
+    def odometry_chain(self) -> conv.Pose2D:
+        """Odometry alone, composed since the engine started (no scan corrections)."""
+        with self._lock:
+            return self._odom_chain
+
+    def latest_scan(self) -> Optional[conv.LaserScan2D]:
+        """The newest merged scan the engine has read."""
+        return self._last_scan_obj
+
+    def awaiting_seed(self) -> bool:
+        """Localizing with no pose yet: no saved pose, no full-map seed landed."""
+        with self._lock:
+            return self._mode == MODE_LOCALIZING and self._seed_localize_pending
+
+    def localization_map(self) -> tuple[int, OccupancyMap]:
+        """``(identity, map)`` the scans are matched against; identity changes with the map."""
+        occ = self._occupancy_for_match()
+        with self._lock:
+            return id(self._grid), occ
 
     def get_map(self) -> dict:
         with self._lock:
@@ -2520,6 +3380,7 @@ class BuiltinSlamEngine:
                 ),
                 "last_scan_age_s": self._last_scan_age_s,
                 "last_scan_latency_s": self._last_scan_latency_s,
+                "tick_timing": self._tick_timing.summary(time.monotonic()),
                 "yaw_rate_deg_s": round(math.degrees(self._last_yaw_rate), 2),
                 "insert_skips_turning": self._insert_skips_turning,
                 "insert_skips_unmatched": self._insert_skips_unmatched,
@@ -2544,6 +3405,9 @@ class BuiltinSlamEngine:
                     ),
                     "skips_turning": self._insert_skips_turning,
                     "skips_unmatched": self._insert_skips_unmatched,
+                    # Seconds and meters since a scan last fit the map, and
+                    # what the position search has done about it.
+                    **self.paint_hold(),
                     "map_updates": self._updates,
                     "baseline_trusted": self._baseline_trusted_locked(),
                     "extend_only": not self._baseline_trusted_locked(),
@@ -2594,6 +3458,9 @@ class BuiltinSlamEngine:
                         "reasons": dict(self._loop_stats["revisit"]["reasons"]),
                     },
                 },
+                "sensor_calibration": self._calibration_status(),
+                "fine_kalman": self._fk_status(),
+                "plane_odometry": self._plane_odometry_status(),
                 "lidar_odometry": {
                     "enabled": self._lidar_odom_enabled(),
                     "accepts": self._lo_accepts,
@@ -2616,15 +3483,124 @@ class BuiltinSlamEngine:
             }
 
     # -- loop ----------------------------------------------------------------
+    # The update loop runs ten times a second. This long between two of its
+    # turns means odometry went unread and the pose stood still while the
+    # robot moved; say so, and what the module was busy with.
+    _STALL_LOG_S = 1.0
+    _STALL_LOG_EVERY_S = 5.0
+
+    def _add_step(self, name: str, secs: float) -> None:
+        steps = self._tick_steps
+        steps[name] = steps.get(name, 0.0) + secs
+
+    def _count_step(self, name: str, secs: float) -> None:
+        """A step timed by hand, inside whatever step is running."""
+        if threading.get_ident() != getattr(self, "_loop_ident", None):
+            return
+        self._add_step(name, secs)
+        if self._step_stack:
+            self._step_stack[-1] += secs
+
+    @contextlib.contextmanager
+    def _turn_lock(self):
+        """``self._lock`` for the update loop, counting the wait as a step."""
+        began = perf_counter()
+        with self._lock:
+            self._count_step("lock_wait", perf_counter() - began)
+            yield
+
+    @contextlib.contextmanager
+    def _doing(self, what: str):
+        """Mark a long job so a stalled update loop can name it."""
+        self._busy[what] = time.monotonic()
+        try:
+            yield
+        finally:
+            self._busy.pop(what, None)
+
+    @staticmethod
+    def _yield_cpu(*_progress) -> None:
+        """Let the update loop, navigation and the sensors run.
+
+        A long job in one thread of this process holds the others to a few
+        milliseconds in every five or worse, for as long as it runs. Called
+        between keyframes by the jobs that take seconds.
+        """
+        time.sleep(0.001)
+
+    def _note_stall(self, gap_s: float, now: float) -> None:
+        where, self._stall_where = self._stall_where, ""
+        if now - self._stall_logged_at < self._STALL_LOG_EVERY_S:
+            return
+        self._stall_logged_at = now
+        busy = ", ".join(
+            f"{what} for {now - since:.0f} s" for what, since in self._busy.items()
+        )
+        total, steps = self._last_turn
+        turn = describe_turn(total, steps) if total > 0.0 else ""
+        self._log(
+            f"builtin SLAM: update loop stalled {gap_s:.1f} s "
+            f"(busy with: {busy or 'nothing it tracks'})"
+            + (f"; that turn took {1000 * total:.0f} ms: {turn}" if turn else "")
+            + (f"; the loop was in {where}" if where else "")
+        )
+
+    @staticmethod
+    def _where(frame, depth: int = 6) -> str:
+        """``file:line function`` for the innermost frames, innermost first."""
+        parts = []
+        while frame is not None and len(parts) < depth:
+            code = frame.f_code
+            parts.append(
+                f"{Path(code.co_filename).name}:{frame.f_lineno} {code.co_name}"
+            )
+            frame = frame.f_back
+        return " < ".join(parts)
+
+    def _watch_loop(self) -> None:
+        """Note where the update loop is whenever one turn of it runs long.
+
+        A stall is only known once it is over, and by then the loop is
+        somewhere else. This looks while it is still stuck.
+        """
+        seen = None
+        while self._running:
+            time.sleep(0.25)
+            began = self._tick_began_at
+            thread = self._thread
+            if began is None or began == seen or thread is None:
+                continue
+            if time.monotonic() - began < self._STALL_LOG_S:
+                continue
+            seen = began
+            frame = sys._current_frames().get(thread.ident)  # noqa: SLF001
+            self._stall_where = self._where(frame)
+
     def _loop(self) -> None:
+        self._loop_ident = threading.get_ident()
+        last = None
         while self._running:
             t0 = time.monotonic()
+            if last is not None and t0 - last > self._STALL_LOG_S:
+                self._note_stall(t0 - last, t0)
+            last = t0
+            self._tick_began_at = t0
+            self._tick_steps = {}
+            self._step_stack = []
+            began = perf_counter()
             try:
                 self._tick()
             except Exception as exc:  # noqa: BLE001
                 self._log(f"builtin SLAM tick failed: {exc}")
             else:
+                saved = perf_counter()
                 self._persist_pose(force=False)
+                self._add_step("pose_file", perf_counter() - saved)
+            total = perf_counter() - began
+            self._turn_done_at = time.monotonic()
+            self._last_turn = (total, self._tick_steps)
+            self._tick_timing.add(t0, total, self._tick_steps)
+            self._tick_began_at = None
             elapsed = time.monotonic() - t0
             time.sleep(max(0.0, self._period - elapsed))
 
@@ -2634,11 +3610,16 @@ class BuiltinSlamEngine:
         # the nav-facing scan_max_age_s is generous.
         scan_age = min(float(self._cfg.scan_max_age_s or 2.0), 0.75)
         get_scan = self._sensors.get_scan
+        began = perf_counter()
         try:
             scan = get_scan(max_age_s=scan_age, fresh=True)
         except TypeError:  # test doubles without the ``fresh`` kwarg
             scan = get_scan(max_age_s=scan_age)
+        self._add_step("scan_read", perf_counter() - began)
+        began = perf_counter()
         odom = self._sensors.get_odom()
+        odom_at = self._odom_taken_at() if odom is not None else None
+        self._add_step("odom_read", perf_counter() - began)
         now = time.monotonic()
         age_fn = getattr(self._sensors, "scan_age_s", None)
         if callable(age_fn):
@@ -2666,6 +3647,9 @@ class BuiltinSlamEngine:
         if seed_pending:
             # Hold absolute pose at whatever set_pose/origin is until a full-map
             # seed lands — do not odom-integrate from an assumed start point.
+            # The odometry chain still follows, for the lost filter.
+            with self._lock:
+                self._follow_odom_unseeded(odom, now if odom_at is None else odom_at)
             if scan is None:
                 return
             if now - self._last_seed_attempt_at < 2.0:
@@ -2674,12 +3658,27 @@ class BuiltinSlamEngine:
             self._try_seed_global_localize(scan)
             return
 
-        with self._lock:
+        with self._turn_lock():
             self._ticks += 1
             prev_pose, prev_at = self._last_tick_pose, self._last_tick_at
             before = self._pose
-            predicted = self._predict(odom, now)
+            # The gap between two readings is measured by when they were
+            # taken, when the sensors say: a reading that reaches this turn a
+            # little early or late (from SLAM's own process, up to a feed
+            # period) otherwise makes an honest turn look like more than the
+            # body can do in one turn's time, and the step is thrown away.
+            odom_time = now if odom_at is None else odom_at
+            predicted = self._correct_odometry(
+                before, self._predict(odom, odom_time), now
+            )
+            predicted = self._fk_predict(before, predicted)
             self._pose = predicted
+            if odom_at is not None:
+                self._pose_odom_at = odom_at
+            if self._paint_miss_since is not None:
+                self._paint_miss_travel_m += math.hypot(
+                    predicted.x - before.x, predicted.y - before.y
+                )
             self._record_odom_step(before, predicted, now)
             self._last_tick_pose, self._last_tick_at = predicted, now
             yaw_rate = 0.0
@@ -2734,6 +3733,8 @@ class BuiltinSlamEngine:
             matched, score, prior_score, rival_score, match_scan = self._match_pose(
                 occ_map, scan, scan_pose
             )
+            if matched is not None and self._fine_from_prior:
+                self._learn_calibration(matched, now)
             if matched is not None and capture_motion is not None:
                 matched = conv.compose_poses(matched, capture_motion)
             # While driving, also ask the heading alone. Yaw is what a
@@ -2742,7 +3743,7 @@ class BuiltinSlamEngine:
             yaw_fix = None
             if self._navigation_active():
                 yaw_fix = self._yaw_only_fix(occ_map, match_scan, scan_pose)
-            with self._lock:
+            with self._turn_lock():
                 self._last_match_at = now
                 self._last_match_score = score
                 self._last_prior_score = prior_score
@@ -2759,13 +3760,15 @@ class BuiltinSlamEngine:
                 )
 
         if self._mode == MODE_MAPPING:
-            with self._lock:
+            with self._turn_lock():
                 if self._pose_epoch != epoch:
                     return
             if use_lo and not lo_ok and self._last_insert_pose is not None:
                 # No scan match: the pose is a guess. Painting there doubles walls.
                 self._lo_inserts_held += 1
                 self._note_paint("held_lidar_odom", now)
+            elif time.monotonic() < self._pose_in_doubt_until:
+                self._note_paint("held_pose_in_doubt", now)
             elif self._spinning(yaw_rate, lin_rate):
                 # A turn smears a scan and the wheel heading is the part that
                 # slips. Hold the frames and draw them once a still scan lines
@@ -2809,6 +3812,12 @@ class BuiltinSlamEngine:
     # above this the scan still tracks the pose but is not drawn.
     _LO_MAX_INSERT_YAW_RATE = math.radians(15.0)
 
+    def _plane_odometry_status(self) -> dict:
+        fn = getattr(self._sensors, "status", None)
+        if isinstance(self._sensors, plane_odom.OdometryFromLidar) and callable(fn):
+            return fn()
+        return {"mode": "off", "active": False}
+
     def _lidar_odom_enabled(self) -> bool:
         return bool(getattr(self._cfg, "lidar_odometry", False))
 
@@ -2838,6 +3847,7 @@ class BuiltinSlamEngine:
             axis=1,
         )
 
+    @_step("lidar_odom")
     def _lidar_odom_step(
         self, scan: conv.LaserScan2D, now: float, *, gyro_rate: float = 0.0
     ) -> bool:
@@ -3130,6 +4140,174 @@ class BuiltinSlamEngine:
         self._paint_last_at = float(now)
         if fit is not None:
             self._paint_last_fit = str(fit)
+        # A turn or a lidar-odometry hold says nothing about the pose, so
+        # only a painted scan ends a run of misses.
+        if state == "held_unmatched":
+            if self._paint_miss_since is None:
+                self._paint_miss_since = float(now)
+                self._paint_miss_travel_m = 0.0
+                self._recover_verdict = None
+                self._recover_period_s = self._RECOVER_MIN_PERIOD_S
+                self._recover_travel_m = 0.0
+        elif state in ("painting", "extend_only"):
+            self._paint_miss_since = None
+            self._paint_miss_travel_m = 0.0
+            self._recover_verdict = None
+
+    # -- position recovery while paint is held ------------------------------
+    # The tick puts the pose back after a turn (any heading) and after a slip
+    # of up to about half a meter. Past that every scan misses, nothing is
+    # painted, and the pose runs on wheel odometry until a person relocalizes
+    # it. This long with no scan painted is past what the tick recovers from
+    # on its own; a doorway or a moved chair clears in a second or two.
+    _RECOVER_AFTER_S = 3.0
+    # One search is a second or two of matching on a robot's computer. A
+    # robot that has not moved gets the same answer again, so each search
+    # that places nothing doubles the wait for the next, up to the longest;
+    # a meter driven since the last one is a new view and brings it forward.
+    _RECOVER_MIN_PERIOD_S = 2.0
+    _RECOVER_MAX_PERIOD_S = 16.0
+    _RECOVER_NEW_VIEW_M = 1.0
+
+    # A hold that nothing renews ends by itself after this long.
+    _POSE_IN_DOUBT_MAX_S = 30.0
+
+    def hold_paint_while_pose_in_doubt(self, in_doubt: bool) -> None:
+        """Stop painting while a wider check has the robot somewhere else.
+
+        The mapping revisit check needs two looks that agree before it moves
+        the pose by meters. Painting went on between them, at the pose in
+        doubt, and a few seconds of that makes the scan fit where the robot
+        thinks it is. On one robot the first look had the scan fitting a
+        place 3.38 m away; the second found nothing wrong, the jump was
+        dropped, and a hallway was mapped a second time beside the first.
+        One run of doubt holds painting for ``_POSE_IN_DOUBT_MAX_S`` at most,
+        however often it is repeated: a check that never settles must not
+        stop the map from growing.
+        """
+        if not in_doubt:
+            self._pose_in_doubt_until = 0.0
+            self._pose_in_doubt = False
+        elif not self._pose_in_doubt:
+            self._pose_in_doubt = True
+            self._pose_in_doubt_until = time.monotonic() + self._POSE_IN_DOUBT_MAX_S
+
+    def paint_hold(self) -> dict:
+        """How long scans have gone unpainted for not fitting the map.
+
+        ``held_s`` is 0 while mapping normally. ``travel_m`` is the distance
+        driven since, on odometry alone. ``verdict`` is what the last position
+        search of this hold concluded: ``recovered`` (the pose was moved),
+        ``no_better_place`` (the pose is as good as anywhere nearby, so the
+        room or the map is what changed), any other reason (a better place
+        exists but was not safe to take: the robot is probably lost), or
+        empty before the first search.
+        """
+        now = time.monotonic()
+        with self._lock:
+            since = self._paint_miss_since
+            held = self._mode == MODE_MAPPING and since is not None
+            return {
+                "held_s": round(now - since, 1) if held else 0.0,
+                "travel_m": round(self._paint_miss_travel_m, 2) if held else 0.0,
+                "verdict": (self._recover_verdict or "") if held else "",
+                "recover": {
+                    "attempts": self._recover_stats["attempts"],
+                    "recovered": self._recover_stats["recovered"],
+                    "last": None
+                    if self._recover_stats["last"] is None
+                    else dict(self._recover_stats["last"]),
+                },
+            }
+
+    def recover_position_if_held(self) -> Optional[dict]:
+        """Re-find the pose on the map when no scan has fit it for a while.
+
+        Moves the live pose only. No keyframe is added while paint is held,
+        so the map and the pose graph hold none of the error. Returns the
+        search outcome, or ``None`` when there was nothing to do.
+        """
+        now = time.monotonic()
+        with self._lock:
+            if self._mode != MODE_MAPPING:
+                return None
+            since = self._paint_miss_since
+            if since is None or now - since < self._RECOVER_AFTER_S:
+                return None
+            waited = now - self._recover_last_at
+            new_view = (
+                self._paint_miss_travel_m - self._recover_travel_m
+                >= self._RECOVER_NEW_VIEW_M
+            )
+            if waited < self._RECOVER_MIN_PERIOD_S or (
+                waited < self._recover_period_s and not new_view
+            ):
+                return None
+            # A scan taken in a turn is smeared; the paint check waits too.
+            if self._last_yaw_rate > _SPIN_HOLD_YAW_RATE:
+                return None
+            scan = self._last_scan_obj
+            if scan is None:
+                return None
+            self._recover_last_at = now
+            self._recover_travel_m = self._paint_miss_travel_m
+            epoch = self._pose_epoch
+            capture_motion = self._scan_capture_motion()
+            scan_pose = self._pose
+            if capture_motion is not None:
+                scan_pose = conv.compose_poses(
+                    scan_pose, conv.invert_pose(capture_motion)
+                )
+            held_s = now - since
+            travel_m = self._paint_miss_travel_m
+            # The per-height scans of the same lidar read as ``scan``.
+            frames = self._mapping_frames()
+        try:
+            occ_map = self._occupancy_for_match()
+            bands = self._band_scans(frames)
+        except Exception:  # noqa: BLE001
+            return None
+        from . import position_recover
+
+        with self._doing("position search"):
+            found = position_recover.find_position(occ_map, scan, bands, scan_pose)
+        outcome = found.as_dict()
+        outcome.update(held_s=round(held_s, 1), travel_m=round(travel_m, 2))
+        new_pose = None
+        with self._lock:
+            self._recover_stats["attempts"] += 1
+            if found.pose is not None and self._pose_epoch != epoch:
+                # A loop closure moved the pose while this searched.
+                outcome.update(recovered=False, reason="pose_moved")
+            elif found.pose is not None:
+                # Carry the robot's motion since the scan across the move.
+                corr = pg.world_correction(scan_pose, found.pose)
+                new_pose = conv.compose_poses(corr, self._pose)
+                self._set_corrected_pose_keeping_odom_locked(new_pose)
+                self._recover_stats["recovered"] += 1
+            self._recover_stats["last"] = {"at": time.time(), **outcome}
+            # The wait for the next search runs from the end of this one, so
+            # a slow computer still gets the time between them.
+            self._recover_last_at = time.monotonic()
+            if self._paint_miss_since is not None:
+                self._recover_verdict = str(outcome["reason"])
+            self._recover_period_s = (
+                self._RECOVER_MIN_PERIOD_S
+                if new_pose is not None
+                else min(2.0 * self._recover_period_s, self._RECOVER_MAX_PERIOD_S)
+            )
+        if new_pose is None:
+            return outcome
+        self._notify_pose_listeners(new_pose)
+        self._persist_pose(force=True)
+        self._log(
+            "mapping position recover: moved the pose "
+            f"{found.shift_m:.2f} m {found.shift_deg:.1f} deg to "
+            f"({new_pose.x:.2f}, {new_pose.y:.2f}) after {held_s:.0f} s and "
+            f"{travel_m:.1f} m with no scan fitting the map "
+            f"(fit {outcome.get('score_before')} -> {outcome.get('score_after')})"
+        )
+        return outcome
 
     def _scan_map_fit(self, scan: conv.LaserScan2D, pose: conv.Pose2D) -> str:
         """``open``, ``fit``, or ``miss`` for painting ``scan`` at ``pose``.
@@ -3211,7 +4389,14 @@ class BuiltinSlamEngine:
     # the map the merged scan has more walls to match and was the more
     # precise of the two on a robot's own keyframes.
     _MATCH_HEIGHT_MARGIN = 0.15
+    # At most this many heights are searched, the ones whose walls sit best
+    # on the map at the predicted pose. A height wins by fitting the map
+    # better, and one that already fits better before the search almost
+    # always does after it. On G2-Genie (two Livox units, six heights) the
+    # merged scan and six height searches took up to a second a match.
+    _MATCH_HEIGHTS_SEARCHED = 2
 
+    @_step("match")
     def _match_pose(
         self, occ_map: OccupancyMap, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
     ) -> tuple:
@@ -3229,14 +4414,705 @@ class BuiltinSlamEngine:
         while the 1.2 m lidar alone scored 0.66 for a move of 18 cm that put
         its walls back on the map.
         """
+        found = self._match_pose_on_grid(occ_map, scan, scan_pose)
+        if self._fine_match_on():
+            found = self._fine_polish(occ_map, found, scan_pose)
+        return found
+
+    # A grid proposal is taken when its capped cost, closed by the fit, is
+    # under this share of the predicted pose's. From 3 cm off the truth on
+    # LILocBench's moved-furniture runs, 0.6 let through 1 of 163 wrong
+    # proposals; from 25 cm off, it kept 96% of the right ones.
+    _FINE_VET_RATIO = 0.6
+    # The fit's corrections are applied while turning too (see
+    # ``_apply_full_match``): on LILocBench a fit of a scan taken at 25-90
+    # deg/s is within 3.7 cm and 0.9 degrees (rms) of the truth at the moment
+    # the scan was taken; holding them let the heading slip turn after turn.
+
+    # -- drift budget (localizing mode) ---------------------------------------
+    # A scan match may place the pose only as far from where odometry carried
+    # the last well-confirmed pose as odometry can have drifted since: within
+    # a radius that starts small and grows with the distance driven and the
+    # angle turned. In a room whose furniture moved, one scan can fit a pose
+    # 70 cm away better than the true one, twice running, and the fit can
+    # creep a few centimeters a match; nothing in a scan says so, but a few
+    # meters of driving do not lose 70 cm.
+    #
+    # A pose is well confirmed when the fit from the predicted pose puts this
+    # share of the scan on the walls, a few matches running: on LILocBench
+    # such a fit was within 9 cm of the truth on every run (2-3 cm rms),
+    # which is every scan where the room matches its map and 25-56% of them
+    # where furniture had moved. A pose placed from outside (initial pose,
+    # relocalize, lost filter) is a reference too, with the seed radius.
+    _DRIFT_ANCHOR_SHARE = 0.80
+    _DRIFT_ANCHOR_FITS = 3
+    _DRIFT_ANCHOR_M = 0.20
+    _DRIFT_ANCHOR_RAD = math.radians(6.0)
+    _DRIFT_SEED_M = 0.5
+    _DRIFT_SEED_RAD = math.radians(20.0)
+    _DRIFT_PER_M = 0.03
+    _DRIFT_M_PER_RAD = 0.02
+    _DRIFT_YAW_PER_RAD = 0.05
+    _DRIFT_YAW_PER_M = math.radians(0.5)
+
+    def _drift_budget_on(self) -> bool:
+        return self._fine_match_on() and self._ref_T is not None
+
+    def _anchor_locked(self, pose: conv.Pose2D, *, seed: bool) -> None:
+        """Take ``pose`` as the reference the drift radius is measured from."""
+        self._ref_T = conv.compose_poses(pose, conv.invert_pose(self._odom_chain))
+        self._ref_at = time.monotonic()
+        self._ref_path = 0.0
+        self._ref_turn = 0.0
+        if seed:
+            self._ref_r0 = (self._DRIFT_SEED_M, self._DRIFT_SEED_RAD)
+            self._anchor_streak = 0
+            self._ref_confirmed = False
+            # A placed pose is only as good as whoever placed it: the next
+            # fits may move it all the way. What was learned about the
+            # wheels (the scale) stays; how the old pose fitted does not.
+            self._fk_seed_locked()
+            self._fit_history.clear()
+        else:
+            self._ref_r0 = (self._DRIFT_ANCHOR_M, self._DRIFT_ANCHOR_RAD)
+            self._drift_stats["anchors"] += 1
+            self._ref_confirmed = True
+
+    def _drift_radius(self) -> tuple:
+        r_xy, r_yaw = self._ref_r0
+        # Wider on a robot whose odometry was measured to drift faster.
+        k = self._cal.applied_drift_scale if self._calibration_on() else 1.0
+        # A placed pose's heading is only known to within the seed radius, and
+        # carried along odometry a heading error turns into a sideways one at
+        # every meter driven. On LILocBench a start placed 12 degrees off was
+        # corrected by the fit within 2 s, but the reference it left behind
+        # walked 22 cm sideways per meter; 8 m on, every right match lay
+        # outside the radius and the pose was held 2 m off.
+        lever = 0.0 if self._ref_confirmed else math.sin(r_yaw) * self._ref_path
+        return (
+            r_xy
+            + lever
+            + k * self._DRIFT_PER_M * self._ref_path
+            + k * self._DRIFT_M_PER_RAD * self._ref_turn,
+            r_yaw
+            + k * self._DRIFT_YAW_PER_RAD * self._ref_turn
+            + k * self._DRIFT_YAW_PER_M * self._ref_path,
+        )
+
+    # Without a well-confirmed pose for a while, something odometry cannot
+    # see may have happened (a wheel spinning in place, the robot carried):
+    # the reach given to the lost filter also grows with time.
+    _DRIFT_REACH_PER_S = 0.05
+
+    # How far the fit may carry each pose when judging a correction.
+    _VET_WIDE_INLIER_M = 0.35
+    _VET_WIDE_SHIFT_M = 0.6
+    _VET_WIDE_TURN_RAD = math.radians(10.0)
+
+    def _wide_then_fine(
+        self,
+        occ_map: OccupancyMap,
+        field: np.ndarray,
+        scan: conv.LaserScan2D,
+        start: conv.Pose2D,
+    ) -> Optional["scan_match.FineFit"]:
+        """The fit from ``start`` reaching up to 60 cm and 10 degrees, then polished."""
+        wide = scan_match.fine_fit(
+            occ_map,
+            field,
+            scan,
+            start,
+            inlier_m=self._VET_WIDE_INLIER_M,
+            iterations=2 * scan_match.FINE_ITERATIONS,
+            max_shift_m=self._VET_WIDE_SHIFT_M,
+            max_turn_rad=self._VET_WIDE_TURN_RAD,
+        )
+        begin = wide.pose if wide is not None else start
+        fine = scan_match.fine_fit(occ_map, field, scan, begin)
+        if fine is not None:
+            return fine
+        if wide is None:
+            return None
+        # The wide stage moved it and the polish had nothing to add.
+        cost, inliers = scan_match.fine_cost(occ_map, field, scan, begin)
+        start_cost, _ = scan_match.fine_cost(occ_map, field, scan, start)
+        if not cost < start_cost:
+            return None
+        return scan_match.FineFit(
+            pose=begin,
+            inliers=inliers,
+            points=wide.points,
+            cost=cost,
+            start_cost=start_cost,
+        )
+
+    def vet_correction(self, candidate: conv.Pose2D) -> Optional[bool]:
+        """Whether the newest scan sits clearly better at ``candidate`` than at the pose.
+
+        Both poses are closed by the fit first, and the candidate must lower
+        the capped cost below ``_FINE_VET_RATIO`` of the pose's, the same
+        test a grid proposal passes. ``None`` when this cannot be judged
+        (fine_match off, no scan or field yet): the caller decides as before.
+        """
+        if not self._fine_match_on():
+            return None
+        scan = self._last_scan_obj
+        if scan is None:
+            return None
+        occ_map = self._occupancy_for_match()
+        field = self._fine_field_for(occ_map)
+        if field is None:
+            return None
+        with self._lock:
+            pose = self._pose
+
+        def closed(p: conv.Pose2D) -> tuple:
+            # Wide first: a pose that drifted past the polish range would
+            # otherwise lose to any candidate the polish can close.
+            fit = self._wide_then_fine(occ_map, field, scan, p)
+            if fit is not None:
+                return fit.cost, fit.inliers
+            return scan_match.fine_cost(occ_map, field, scan, p)
+
+        here_cost, here_inliers = closed(pose)
+        there_cost, there_inliers = closed(candidate)
+        return bool(
+            there_cost < self._FINE_VET_RATIO * here_cost
+            and there_inliers >= here_inliers
+        )
+
+    # A fit from the prediction holds when this share of the scan sits on the
+    # walls; health is the share of fits that held over the last window.
+    _FIT_HEALTH_SHARE = 0.4
+    _FIT_HEALTH_WINDOW_S = 10.0
+    _FIT_HEALTH_MIN_FITS = 10
+
+    def tracker_fit_health(self) -> Optional[float]:
+        """Of the fits in the last 10 s, the share whose fit from the prediction held.
+
+        None when it cannot say (no local fit, a pose placed too recently).
+        Over seconds, a fit can hold at a wrong pose and fail at the right one
+        in a changed room; over 10 s on LILocBench's challenge runs, trackers
+        at the right pose held 100% of their fits and trackers 8-19 m off held
+        0-7%, while the lost filter's wall score preferred the wrong place.
+        """
+        if not self._fine_match_on():
+            return None
+        with self._lock:
+            now = time.monotonic()
+            recent = [
+                h for t, h in self._fit_history if now - t <= self._FIT_HEALTH_WINDOW_S
+            ]
+        if len(recent) < self._FIT_HEALTH_MIN_FITS:
+            return None
+        return sum(recent) / float(len(recent))
+
+    def pose_reach_m(self) -> Optional[float]:
+        """How far the robot can be from the published pose (None: not known).
+
+        Twice the drift radius (the pose and the robot are each within it of
+        the reference), plus an allowance for the time since the reference.
+        """
+        with self._lock:
+            if not self._drift_budget_on() or not self._ref_confirmed:
+                # A placed pose (initial pose, relocalize, a lost-filter
+                # hand-over) can itself be wrong: until the map confirms it,
+                # nothing may be held to it. On LILocBench a hand-over to the
+                # wrong place was then kept there by the reach.
+                return None
+            r_xy, _r_yaw = self._drift_radius()
+            waited = max(0.0, time.monotonic() - self._ref_at)
+            return 2.0 * r_xy + self._DRIFT_REACH_PER_S * waited
+
+    def _drift_off(self, pose: conv.Pose2D) -> tuple:
+        """How far ``pose`` is from the reference carried here by odometry."""
+        ref = conv.compose_poses(self._ref_T, self._odom_chain)
+        return (
+            math.hypot(pose.x - ref.x, pose.y - ref.y),
+            abs(conv.normalize_angle(pose.theta - ref.theta)),
+        )
+
+    def _outside_drift(self, pose: conv.Pose2D) -> bool:
+        off_xy, off_yaw = self._drift_off(pose)
+        r_xy, r_yaw = self._drift_radius()
+        return off_xy > r_xy or off_yaw > r_yaw
+
+    def _within_drift(self, pose: conv.Pose2D) -> conv.Pose2D:
+        """``pose`` pulled back inside the radius when it is outside."""
+        ref = conv.compose_poses(self._ref_T, self._odom_chain)
+        r_xy, r_yaw = self._drift_radius()
+        dx, dy = pose.x - ref.x, pose.y - ref.y
+        d = math.hypot(dx, dy)
+        dth = conv.normalize_angle(pose.theta - ref.theta)
+        if d <= r_xy and abs(dth) <= r_yaw:
+            return pose
+        self._drift_stats["clipped"] += 1
+        if d > r_xy:
+            dx, dy = dx * r_xy / d, dy * r_xy / d
+        dth = max(-r_yaw, min(r_yaw, dth))
+        return conv.Pose2D(
+            ref.x + dx, ref.y + dy, conv.normalize_angle(ref.theta + dth)
+        )
+
+    # -- uncertainty-weighted correction (``fine_kalman``) ---------------------
+    # The fixed blend moved the pose 60% of the way to every fit, three
+    # times a second. Where most of a scan falls on moved furniture or
+    # people, the fits lean the same way scan after scan, and the blend
+    # followed: on LILocBench's moved-furniture-and-people run, 2-9 cm a
+    # fit along the direction the walls pinned least, 30-50 cm in 20 s,
+    # while odometry alone stayed within 2-20 cm. Here the pose carries a
+    # covariance that odometry grows (per meter driven and radian turned)
+    # and each fit shrinks, and a fit moves the pose by the Kalman gain:
+    # little right after the map confirmed it, all the way after a placed
+    # pose, a long turn or a stretch without fits.
+    #
+    # Odometry noise, one sigma: along and across per meter, heading per
+    # radian turned and per meter driven. Scaled by the drift the
+    # calibration measured on this robot.
+    _FK_ALONG_PER_M = 0.015
+    _FK_SIDE_PER_M = 0.015
+    _FK_YAW_PER_RAD = 0.03
+    _FK_YAW_PER_M = math.radians(0.3)
+    # A fit: each return's distance to its wall is good to this, neighbouring
+    # returns err together over this many (one wall, one chair), and the map
+    # itself is no better than the floor (cells, drawing, the scan's timing).
+    _FK_RETURN_M = 0.03
+    _FK_RETURNS_TOGETHER = 10.0
+    _FK_FLOOR_M = 0.04
+    # Heading is held to this: at 0.5 degrees a 2 degree error from a turn
+    # was closed so slowly on LILocBench's people-walking run (front lidar)
+    # that it grew into 10 cm.
+    _FK_FLOOR_RAD = math.radians(0.25)
+    # Never surer than this, so a long still spell cannot freeze the pose.
+    _FK_MIN_M = 0.01
+    _FK_MIN_RAD = math.radians(0.3)
+    # After a large correction the pose had been wrong: at least this unsure.
+    _FK_JUMP_M = 0.10
+    _FK_JUMP_RAD = math.radians(3.0)
+    # Pivoting (turning tighter than this radius) the wheels skid: on
+    # LILocBench a 70 degree turn while driving 0.3 m left odometry 17 cm
+    # off in 2 s. A skid is a bias, not noise, so it widens the position's
+    # sigma linearly: up to this much per radian, all of it turning in place
+    # and none at the radius. Gentle turns (1 m and wider, where moved
+    # furniture pulled the fits) add nothing.
+    _FK_PIVOT_M_PER_RAD = 0.4
+    _FK_PIVOT_RADIUS_M = 0.5
+
+    # Odometry's distance scale is part of the state. A robot whose wheels
+    # over-read by a few percent was otherwise held to its odometry and
+    # fell behind its fits (10% over: 16 cm rms in 16 s and growing, where
+    # the blend stayed at 3 cm); as a state, a steady along-track pull that
+    # grows with distance is learned as scale within a few meters. One
+    # sigma: what it may be before anything is learned, how fast it may
+    # wander per square-root meter driven, and its bounds.
+    _FK_SCALE_PRIOR = 0.06
+    _FK_SCALE_WALK = 0.002
+    _FK_SCALE_MIN = 0.8
+    _FK_SCALE_MAX = 1.25
+
+    def _fine_kalman_on(self) -> bool:
+        return self._fine_match_on() and bool(getattr(self._cfg, "fine_kalman", False))
+
+    def _fk_status(self) -> dict:
+        """What the uncertainty-weighted correction holds (for status)."""
+        P = self._fk_P
+        return {
+            "enabled": self._fine_kalman_on(),
+            # True distance over what odometry reports, on top of the
+            # calibration's own correction.
+            "odom_dist_scale": round(self._fk_scale, 4),
+            "odom_dist_scale_sigma": (
+                round(math.sqrt(max(float(P[3, 3]), 0.0)), 4) if P is not None else None
+            ),
+            "pose_sigma_m": (
+                round(
+                    math.sqrt(max(float(np.linalg.eigvalsh(P[:2, :2]).max()), 0.0)), 4
+                )
+                if P is not None
+                else None
+            ),
+            "heading_sigma_deg": (
+                round(math.degrees(math.sqrt(max(float(P[2, 2]), 0.0))), 3)
+                if P is not None
+                else None
+            ),
+            "gated": int(self._drift_stats.get("gated", 0)),
+        }
+
+    def _fk_seed_locked(self) -> None:
+        """Covariance of a placed pose; the learned scale and its spread stay."""
+        pose = np.diag(
+            [
+                (0.5 * self._DRIFT_SEED_M) ** 2,
+                (0.5 * self._DRIFT_SEED_M) ** 2,
+                (0.5 * self._DRIFT_SEED_RAD) ** 2,
+            ]
+        )
+        scale_var = (
+            float(self._fk_P[3, 3])
+            if self._fk_P is not None
+            else self._FK_SCALE_PRIOR**2
+        )
+        P = np.zeros((4, 4))
+        P[:3, :3] = pose
+        P[3, 3] = scale_var
+        self._fk_P = P
+
+    def _fk_predict(self, before: conv.Pose2D, after: conv.Pose2D) -> conv.Pose2D:
+        """One odometry step: the pose it leads to at the learned scale, and the
+        covariance grown by it (lock held). ``after`` as is when off."""
+        if self._fk_P is None or not self._fine_kalman_on():
+            return after
+        # The calibration's own distance correction is already in ``after``:
+        # when it changes, the scale learned on top of the old one is restated.
+        under = self._cal.dist_correction if self._calibration_on() else 1.0
+        if under != self._fk_scale_under and under > 0.0:
+            self._fk_scale *= self._fk_scale_under / under
+            self._fk_scale_under = under
+        raw = conv.compose_poses(conv.invert_pose(before), after)
+        if math.hypot(raw.x, raw.y) < 1e-6 and abs(raw.theta) < 1e-6:
+            return after
+        sc = self._fk_scale
+        step = conv.Pose2D(sc * raw.x, sc * raw.y, raw.theta)
+        moved = conv.compose_poses(before, step)
+        d = math.hypot(step.x, step.y)
+        k = self._cal.applied_drift_scale if self._calibration_on() else 1.0
+        c, s = math.cos(before.theta), math.sin(before.theta)
+        F = np.eye(4)
+        F[0, 2] = -s * step.x - c * step.y
+        F[1, 2] = c * step.x - s * step.y
+        # Where the step lands moves with the scale along the raw step.
+        F[0, 3] = c * raw.x - s * raw.y
+        F[1, 3] = s * raw.x + c * raw.y
+        yaw_sd = k * (self._FK_YAW_PER_RAD * abs(step.theta) + self._FK_YAW_PER_M * d)
+        q_body = np.diag(
+            [
+                (k * self._FK_ALONG_PER_M * d) ** 2,
+                (k * self._FK_SIDE_PER_M * d) ** 2,
+                yaw_sd**2,
+            ]
+        )
+        rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        Q = np.zeros((4, 4))
+        Q[:3, :3] = rot @ q_body @ rot.T
+        Q[3, 3] = self._FK_SCALE_WALK**2 * d
+        P = F @ self._fk_P @ F.T + Q
+        turn = abs(step.theta)
+        if turn > 1e-6:
+            tight = max(0.0, 1.0 - (d / turn) / self._FK_PIVOT_RADIUS_M)
+            extra = k * self._FK_PIVOT_M_PER_RAD * turn * tight
+            if extra > 0.0:
+                for i in (0, 1):
+                    P[i, i] = (math.sqrt(max(P[i, i], 0.0)) + extra) ** 2
+        self._fk_P = P
+        return moved
+
+    def _fk_update(
+        self, predicted: conv.Pose2D, fit: conv.Pose2D, info: np.ndarray
+    ) -> conv.Pose2D:
+        """``predicted`` moved toward ``fit`` by the Kalman gain; the scale too (lock held)."""
+        P = self._fk_P
+        fit_info = info / (self._FK_RETURNS_TOGETHER * self._FK_RETURN_M**2)
+        R = np.linalg.inv(fit_info + 1e-9 * np.eye(3)) + np.diag(
+            [self._FK_FLOOR_M**2, self._FK_FLOOR_M**2, self._FK_FLOOR_RAD**2]
+        )
+        S = P[:3, :3] + R
+        gain = P[:, :3] @ np.linalg.inv(S)
+        innov = np.array(
+            [
+                fit.x - predicted.x,
+                fit.y - predicted.y,
+                conv.normalize_angle(fit.theta - predicted.theta),
+            ]
+        )
+        step = gain @ innov
+        P = P - gain @ P[:3, :]
+        P = 0.5 * (P + P.T)
+        floor = np.array([self._FK_MIN_M**2, self._FK_MIN_M**2, self._FK_MIN_RAD**2])
+        P[:3, :3] += np.diag(np.maximum(floor - np.diag(P[:3, :3]), 0.0))
+        self._fk_P = P
+        self._fk_scale = min(
+            self._FK_SCALE_MAX, max(self._FK_SCALE_MIN, self._fk_scale + float(step[3]))
+        )
+        return conv.Pose2D(
+            predicted.x + float(step[0]),
+            predicted.y + float(step[1]),
+            conv.normalize_angle(predicted.theta + float(step[2])),
+        )
+
+    # A large correction is taken only within this many standard deviations
+    # of the pose's uncertainty (with the floor added); chi-square, 3 degrees
+    # of freedom: 16.3 holds 99.9% of right ones.
+    _FK_GATE_CHI2 = 16.3
+
+    def _fk_beyond_gate(self, predicted: conv.Pose2D, matched: conv.Pose2D) -> bool:
+        """Whether a large correction lies outside what the covariance allows (lock held)."""
+        if not self._fine_kalman_on() or self._fk_P is None:
+            return False
+        innov = np.array(
+            [
+                matched.x - predicted.x,
+                matched.y - predicted.y,
+                conv.normalize_angle(matched.theta - predicted.theta),
+            ]
+        )
+        S = self._fk_P[:3, :3] + np.diag(
+            [self._FK_FLOOR_M**2, self._FK_FLOOR_M**2, self._FK_FLOOR_RAD**2]
+        )
+        return float(innov @ np.linalg.solve(S, innov)) > self._FK_GATE_CHI2
+
+    # Each gated proposal while the prediction's own fit fails widens the
+    # position covariance this much: a correction the covariance cannot
+    # explain is evidence that it is too sure. From 2 cm, a 46 cm correction
+    # passes the gate after about 9 such scans (3 s); a wrong proposal that
+    # lasts two scans changes little.
+    _FK_WIDEN = 1.5
+
+    def _fk_widen(self) -> None:
+        """Widen the position covariance after an unexplained correction (lock held)."""
+        if self._fk_P is None:
+            return
+        # Rows and columns of x and y scaled alike keep the matrix a covariance.
+        r = math.sqrt(self._FK_WIDEN)
+        widen = np.diag([r, r, 1.0, 1.0])
+        self._fk_P = widen @ self._fk_P @ widen
+
+    def _fk_after_jump(self) -> None:
+        """A large correction was applied: the pose had been wrong (lock held)."""
+        if self._fk_P is None:
+            return
+        floor = np.array([self._FK_JUMP_M**2, self._FK_JUMP_M**2, self._FK_JUMP_RAD**2])
+        P = self._fk_P
+        P[:3, :3] += np.diag(np.maximum(floor - np.diag(P[:3, :3]), 0.0))
+        self._fk_P = P
+
+    # -- sensor calibration (localizing mode, with ``fine_match``) -----------------
+    # Saved this often at most, once confident.
+    _CAL_SAVE_EVERY_S = 60.0
+
+    def _calibration_on(self) -> bool:
+        return bool(getattr(self._cfg, "sensor_calibration", True)) and (
+            self._fine_match_on()
+        )
+
+    def _correct_odometry(
+        self, before: conv.Pose2D, predicted: conv.Pose2D, now: float
+    ) -> conv.Pose2D:
+        """Record the raw step for the learner; return it scaled by what was learned."""
+        step = conv.compose_poses(conv.invert_pose(before), predicted)
+        self._raw_chain = conv.compose_poses(self._raw_chain, step)
+        self._raw_hist.append((now, self._raw_chain))
+        if not self._calibration_on() or not self._cal.confident:
+            return predicted
+        k_d, k_t = self._cal.dist_correction, self._cal.turn_correction
+        scaled = conv.Pose2D(step.x * k_d, step.y * k_d, step.theta * k_t)
+        return conv.compose_poses(before, scaled)
+
+    def _raw_at(self, t: float) -> Optional[conv.Pose2D]:
+        """The raw odometry chain at engine time ``t`` (None: out of memory)."""
+        hist = self._raw_hist
+        if len(hist) < 2 or not (hist[0][0] <= t <= hist[-1][0]):
+            return None
+        for (t0, c0), (t1, c1) in zip(hist, list(hist)[1:]):
+            if t0 <= t <= t1:
+                step = conv.compose_poses(conv.invert_pose(c0), c1)
+                a = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
+                return conv.compose_poses(
+                    c0, conv.Pose2D(a * step.x, a * step.y, a * step.theta)
+                )
+        return None
+
+    def _learn_calibration(self, fitted: conv.Pose2D, now: float) -> None:
+        """A local fit of the scan just matched: one more sample for the learner."""
+        if not self._calibration_on():
+            return
+        self._load_calibration_once()
+        self._calibrator.add(
+            self._last_capture_raw, fitted, self._fine_share, self._raw_at
+        )
+        learned = self._calibrator.estimate()
+        if learned.confident:
+            self._cal = learned
+            if now - self._cal_saved_at >= self._CAL_SAVE_EVERY_S:
+                self._cal_saved_at = now
+                try:
+                    sensor_cal.save(self._calibration_folder(), learned)
+                except OSError:
+                    pass
+
+    def _calibration_folder(self) -> Path:
+        return Path(getattr(self._cfg, "maps_dir", "."))
+
+    def _load_calibration_once(self) -> None:
+        """Start from what an earlier session learned, until this one is confident."""
+        folder = self._calibration_folder()
+        if self._cal_loaded_from == folder:
+            return
+        self._cal_loaded_from = folder
+        saved = sensor_cal.load(folder)
+        if saved is not None and saved.confident and not self._cal.confident:
+            self._cal = saved
+
+    def _calibration_status(self) -> dict:
+        learned = self._calibrator.estimate()
+        return {
+            "enabled": self._calibration_on(),
+            "in_use": {
+                "scan_delay_ms": round(1000.0 * self._cal.applied_delay_s, 1),
+                "odom_turn_scale": self._cal.turn_scale if self._cal.confident else 1.0,
+                "odom_dist_scale": self._cal.dist_scale if self._cal.confident else 1.0,
+                "drift_scale": self._cal.applied_drift_scale,
+            },
+            "learning": {
+                "scan_delay_ms": round(1000.0 * learned.delay_s, 1),
+                "odom_turn_scale": learned.turn_scale,
+                "odom_dist_scale": learned.dist_scale,
+                "turn_seen_deg": learned.turn_seen_deg,
+                "pairs": learned.pairs,
+                "drift_scale": learned.drift_scale,
+                "drift_windows": learned.drift_windows,
+                "confident": learned.confident,
+            },
+        }
+
+    def _note_fit_for_anchor(self) -> None:
+        """After a correction: a run of good fits makes this pose the reference."""
+        good = (
+            self._fine_from_prior
+            and math.isfinite(self._fine_share)
+            and self._fine_share >= self._DRIFT_ANCHOR_SHARE
+        )
+        self._anchor_streak = self._anchor_streak + 1 if good else 0
+        if self._anchor_streak >= self._DRIFT_ANCHOR_FITS:
+            self._anchor_locked(self._pose, seed=False)
+
+    def _fine_match_on(self) -> bool:
+        return bool(getattr(self._cfg, "fine_match", False)) and (
+            self._mode == MODE_LOCALIZING
+        )
+
+    # Build the wall field on the update loop instead of beside it. Replays
+    # set this so a run is the same every time; a robot builds it in the
+    # background (1-2 s on its computer, once per map) and matches as
+    # without fine_match until it is ready.
+    _FINE_FIELD_INLINE = False
+
+    def _fine_field_for(self, occ_map: OccupancyMap) -> Optional[np.ndarray]:
+        """Distance-to-wall field for ``occ_map``; None while it is being built."""
+        with self._lock:
+            if self._fine_field_map is occ_map and self._fine_field is not None:
+                return self._fine_field
+            if self._fine_field_building is occ_map:
+                return None
+            self._fine_field_building = occ_map
+        if self._FINE_FIELD_INLINE:
+            self._build_fine_field(occ_map)
+            return self._fine_field
+        threading.Thread(
+            target=self._build_fine_field,
+            args=(occ_map,),
+            name="slam-wall-field",
+            daemon=True,
+        ).start()
+        return None
+
+    def _build_fine_field(self, occ_map: OccupancyMap) -> None:
+        t0 = perf_counter()
+        field = scan_match.wall_field(occ_map)
+        with self._lock:
+            if self._fine_field_building is not occ_map:
+                return  # the map changed meanwhile
+            self._fine_field = field
+            self._fine_field_map = occ_map
+            self._fine_field_building = None
+            self._fine_stats["fields"] += 1
+            self._fine_stats["field_s"] += perf_counter() - t0
+
+    def _fine_polish(
+        self, occ_map: OccupancyMap, found: tuple, scan_pose: conv.Pose2D
+    ) -> tuple:
+        """The pose for this scan: the fit from the predicted pose, or a vetted proposal.
+
+        The fit starts from the pose odometry predicts. The grid search's
+        answer is only a proposal: it takes the best score in a window of
+        20-60 cm, and in a room whose furniture moved that is often a wrong
+        pose (from 3 cm off the truth it answered more than 10 cm wrong on 13
+        to 20% of LILocBench's moved-furniture scans, up to 1 m; the fit from
+        the same start stayed within 12 cm, 3 cm rms). A proposal is taken
+        when, closed by the same fit, it explains the scan clearly better.
+        """
+        pose, score, prior_score, rival, used = found
+        self._fine_from_prior = False
+        self._fine_vetted = False
+        self._fine_share = float("nan")
+        self._fine_info = None
+        t0 = perf_counter()
+        field = self._fine_field_for(occ_map)
+        if field is None:
+            return found
+        stats = self._fine_stats
+        stats["calls"] += 1
+        local = scan_match.fine_fit(occ_map, field, used, scan_pose)
+        if local is not None:
+            local_cost, local_inliers = local.cost, local.inliers
+        else:
+            local_cost, local_inliers = scan_match.fine_cost(
+                occ_map, field, used, scan_pose
+            )
+        out = None
+        if pose is not None:
+            closed = scan_match.fine_fit(occ_map, field, used, pose)
+            if closed is not None:
+                cand, cost, inliers = closed.pose, closed.cost, closed.inliers
+            else:
+                cand = pose
+                cost, inliers = scan_match.fine_cost(occ_map, field, used, pose)
+            if cost < self._FINE_VET_RATIO * local_cost and inliers >= local_inliers:
+                stats["vetted"] += 1
+                self._fine_vetted = True
+                self._fine_info = closed.info if closed is not None else None
+                out = (cand, score, prior_score, rival, used)
+        if out is None and local is not None:
+            stats["from_prior"] += 1
+            self._fine_from_prior = True
+            self._fine_share = local.inliers / float(max(1, local.points))
+            self._fine_info = local.info
+            out = (local.pose, score, prior_score, rival, used)
+        if out is None:
+            stats["refused"] += 1
+            out = (None, score, prior_score, rival, used)
+        else:
+            stats["applied"] += 1
+        stats["s"] += perf_counter() - t0
+        held = self._fine_from_prior and self._fine_share >= self._FIT_HEALTH_SHARE
+        with self._lock:
+            self._fit_history.append((time.monotonic(), bool(held)))
+        return out
+
+    def _match_pose_on_grid(
+        self, occ_map: OccupancyMap, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
+    ) -> tuple:
         lookup = self._occupied_lookup_for(occ_map)
         merged = scan_match.refine_pose(
             occ_map, scan, scan_pose, occupied_lookup=lookup
         )
+        merged_fit = float(merged[1]) if math.isfinite(merged[1]) else float("-inf")
+        if merged_fit + self._MATCH_HEIGHT_MARGIN > 1.0:
+            # A score is at most 1: no height can beat this one by the
+            # margin, so none is searched.
+            self._match_detail = {
+                "rule": "merged_scan",
+                "merged_score": round(merged_fit, 3),
+                "heights": "not searched: none can do better",
+            }
+            return (*merged, scan)
         bands, votes = self._heights_at(occ_map, scan_pose)
         if len(votes) < 2:
             self._match_detail = {"rule": "merged_scan"}
             return (*merged, scan)
+        votes = sorted(votes, key=lambda vote: -vote.score)[
+            : self._MATCH_HEIGHTS_SEARCHED
+        ]
         from .height_bands import BAND_M
 
         best = None
@@ -3279,6 +5155,7 @@ class BuiltinSlamEngine:
         }
         return (*found, band_scan)
 
+    @_step("fit")
     def _scan_fits_map(self, scan: conv.LaserScan2D, pose: conv.Pose2D) -> bool:
         """True when the map does not yet constrain ``pose``, or the scan lands on it."""
         return self._scan_map_fit(scan, pose) != "miss"
@@ -3296,6 +5173,10 @@ class BuiltinSlamEngine:
             return None, float("-inf")
         lookup = self._occupied_lookup_for(occ_map)
         bands, votes = self._heights_at(occ_map, pose)
+        # ``heading_recover_max_deg``: 180 (default) searches the whole circle.
+        reach = math.radians(
+            float(getattr(self._cfg, "heading_recover_max_deg", 180.0))
+        )
         if len(votes) < 2:
             return scan_match.search_heading(
                 occ_map,
@@ -3303,6 +5184,7 @@ class BuiltinSlamEngine:
                 pose,
                 min_score=_MAP_INSERT_MIN_SCORE,
                 occupied_lookup=lookup,
+                max_turn_rad=reach,
             )
         # Each height searches with its own returns, and a heading counts
         # only if that height's walls then sit on the map.
@@ -3314,6 +5196,7 @@ class BuiltinSlamEngine:
                 pose,
                 min_score=_MAP_INSERT_MIN_SCORE,
                 occupied_lookup=lookup,
+                max_turn_rad=reach,
             )
             if found is None:
                 continue
@@ -3398,6 +5281,7 @@ class BuiltinSlamEngine:
             if clear_yaw_rate:
                 self._last_yaw_rate = 0.0
 
+    @_step("heading_recover")
     def _try_recover_heading_for_paint(
         self,
         scan: conv.LaserScan2D,
@@ -3436,6 +5320,7 @@ class BuiltinSlamEngine:
         )
         return True
 
+    @_step("paint_spin")
     def _flush_spin_hold(
         self,
         scan: conv.LaserScan2D,
@@ -3470,8 +5355,18 @@ class BuiltinSlamEngine:
             # uses ``end`` directly, so snap the live pose the same way.
             self._snap_pose_yaw(found.theta, clear_yaw_rate=True)
         corrected = rewind_spin_poses([item[1] for item in held], end)
-        for (held_scan, _pose, frames, held_now), paint_at in zip(held, corrected):
-            self._paint_mapping_scan(held_scan, paint_at, held_now, frames=frames)
+        # A turn holds a scan every tick: 30 for a quarter turn. They are all
+        # drawn, and the map is published once. Painting them one at a time
+        # copied, aligned and collapsed the whole grid for each, which held
+        # the update loop for seconds on a large map.
+        self._paint_mapping_scans(
+            [
+                (held_scan, paint_at, held_now, frames)
+                for (held_scan, _pose, frames, held_now), paint_at in zip(
+                    held, corrected
+                )
+            ]
+        )
 
     def _paint_mapping_scan(
         self,
@@ -3482,72 +5377,130 @@ class BuiltinSlamEngine:
         frames: Optional[list] = None,
     ) -> None:
         """Draw one mapping scan at ``pose_snap``. Caller already decided it fits."""
-        scan = self._mask_dynamic_scan(scan, now)
-        if frames is None:
-            frames = self._mapping_frames()
-        with self._lock:
+        self._paint_mapping_scans([(scan, pose_snap, now, frames)])
+
+    def _paint_mapping_scans(self, items: list) -> None:
+        """Draw ``(scan, pose, now, frames)`` items in order; publish the map once.
+
+        The map that results is the one drawing them one at a time gives:
+        every scan lands in its height band in the same order, and the
+        published grid is collapsed from the bands. What is saved is the
+        copying, aligning and collapsing of the whole grid between scans.
+        """
+        prepared = []
+        for scan, pose_snap, now, frames in items:
+            scan = self._mask_dynamic_scan(scan, now)
+            if frames is None:
+                frames = self._mapping_frames()
+            band_scans = self._band_scans(frames)
+            if band_scans:
+                band_scans = {
+                    band: self._mask_dynamic_scan(band_scan, now)
+                    for band, band_scan in band_scans.items()
+                }
+            prepared.append((scan, pose_snap, now, band_scans))
+        if not prepared:
+            return
+        if len({bool(item[3]) for item in prepared}) > 1:
+            # Some with height bands and some without: drawn into different
+            # grids, so one publish each, in order.
+            for item in prepared:
+                self._paint_prepared([item])
+            return
+        self._paint_prepared(prepared)
+
+    def _paint_prepared(self, prepared: list) -> None:
+        from .height_bands import compress_bands
+
+        with self._turn_lock():
             src = self._grid
             extend_only = not self._baseline_trusted_locked()
             protect = self._session_baseline if extend_only else None
-        band_scans = self._band_scans(frames)
-        if band_scans:
-            band_scans = {
-                band: self._mask_dynamic_scan(band_scan, now)
-                for band, band_scan in band_scans.items()
-            }
-        primary_band = 0
-        if band_scans:
-            painted, bands, primary, extras, primary_band = self._paint_height_bands(
-                pose_snap, band_scans, src, extend_only=extend_only, protect=protect
-            )
+            stored = dict(self._height_bands)
+        drawn = []
+        touched: list = []
+        seeded_from_grid = False
+        if prepared[0][3]:
+            bands = {b: occ.copy_grid(g) for b, g in stored.items()}
+            if not bands and np.any(np.abs(src.log_odds) > 0.05):
+                bands[0] = occ.copy_grid(src)
+                seeded_from_grid = True
+            for scan, pose_snap, now, band_scans in prepared:
+                self._insert_band_scans(
+                    bands,
+                    pose_snap,
+                    band_scans,
+                    src,
+                    extend_only=extend_only,
+                    protect=protect,
+                    touched=touched,
+                )
+                first_band, primary = next(iter(band_scans.items()))
+                extras = list(band_scans.items())[1:]
+                drawn.append((scan, pose_snap, now, primary, extras, int(first_band)))
+            began = perf_counter()
+            painted = compress_bands(bands)
+            self._count_step("paint_compress", perf_counter() - began)
         else:
-            painted = occ.insert_scan(
-                occ.copy_grid(src),
-                pose_snap.x,
-                pose_snap.y,
-                pose_snap.theta,
-                np.asarray(scan.ranges, dtype=float),
-                float(scan.angle_min),
-                float(scan.angle_increment),
-                range_min=float(scan.range_min),
-                range_max=float(scan.range_max)
-                if math.isfinite(scan.range_max)
-                else 30.0,
-                extend_only=extend_only,
-                protect=protect,
-            )
             bands = None
-            primary, extras = scan, None
-        hook = None
-        with self._lock:
+            painted = occ.copy_grid(src)
+            for scan, pose_snap, now, _bands in prepared:
+                painted = occ.insert_scan(
+                    painted,
+                    pose_snap.x,
+                    pose_snap.y,
+                    pose_snap.theta,
+                    np.asarray(scan.ranges, dtype=float),
+                    float(scan.angle_min),
+                    float(scan.angle_increment),
+                    range_min=float(scan.range_min),
+                    range_max=float(scan.range_max)
+                    if math.isfinite(scan.range_max)
+                    else 30.0,
+                    extend_only=extend_only,
+                    protect=protect,
+                    touched=touched,
+                )
+                drawn.append((scan, pose_snap, now, scan, None, 0))
+        hooks = []
+        with self._turn_lock():
             if self._grid is not src:
                 return
             self._grid = painted
             if bands is not None:
                 self._height_bands = bands
-            self._last_insert_pose = pose_snap
-            self._last_insert_at = now
-            self._updates += 1
-            self._note_paint(
-                "extend_only" if extend_only else "painting", now, fit="fit"
-            )
-            if self._mode == MODE_MAPPING:
-                hook = self._keyframe_hook
-                nodes = len(self._graph)
-                self._graph.add_scan(pose_snap, primary, band=primary_band, also=extras)
-                if (
-                    len(self._graph) > nodes
-                    and self._loop_closure_enabled()
-                    and now - self._loop_last_attempt_at
-                    >= float(self._cfg.builtin_loop_check_interval_s)
-                ):
-                    self._loop_event.set()
+                if seeded_from_grid:
+                    self._bands_clean = False
+            for scan, pose_snap, now, primary, extras, primary_band in drawn:
+                self._last_insert_pose = pose_snap
+                self._last_insert_at = now
+                self._insert_pose_painted = True
+                self._last_insert_scan = scan
+                self._updates += 1
+                self._note_paint(
+                    "extend_only" if extend_only else "painting", now, fit="fit"
+                )
+                if self._mode == MODE_MAPPING:
+                    hook = self._keyframe_hook
+                    nodes = len(self._graph)
+                    self._graph.add_scan(
+                        pose_snap, primary, band=primary_band, also=extras
+                    )
+                    if (
+                        len(self._graph) > nodes
+                        and self._loop_closure_enabled()
+                        and now - self._loop_last_attempt_at
+                        >= float(self._cfg.builtin_loop_check_interval_s)
+                    ):
+                        self._loop_event.set()
+                    if hook is not None:
+                        hooks.append((hook, scan, pose_snap))
+                if self._updates % 20 == 0:
+                    self._generation += 1
             # The next scan is judged against this paint. Leaving the match
             # grid stale would let a wrong heading draw for another 20 scans.
-            self._invalidate_occ_cache()
-            if self._updates % 20 == 0:
-                self._generation += 1
-        if hook is not None:
+            self._invalidate_occ_cache(touched=touched)
+        for hook, scan, pose_snap in hooks:
             try:
                 hook(scan, [], pose_snap)
             except Exception as exc:  # noqa: BLE001
@@ -3563,6 +5516,7 @@ class BuiltinSlamEngine:
             return []
         return list(frames or [])
 
+    @_step("height_scans")
     def _band_scans(self, frames: list) -> dict:
         """Per-height scans when the sensors are not all in one plane."""
         clouds = []
@@ -3592,21 +5546,25 @@ class BuiltinSlamEngine:
             range_max=range_max,
         )
 
-    def _paint_height_bands(
-        self,
+    @staticmethod
+    @_step("paint_draw")
+    def _insert_band_scans(
+        bands: dict,
         pose: conv.Pose2D,
         scans: dict,
         src: LogOddsGrid,
         *,
         extend_only: bool = False,
         protect: Optional[LogOddsGrid] = None,
-    ):
-        from .height_bands import compress_bands, cover_bands
+        touched: Optional[list] = None,
+    ) -> None:
+        """Draw one read's per-height scans into ``bands`` (updated in place).
 
-        with self._lock:
-            bands = {b: occ.copy_grid(g) for b, g in self._height_bands.items()}
-            if not bands and np.any(np.abs(src.log_odds) > 0.05):
-                bands[0] = occ.copy_grid(src)
+        The bands are left aligned to one origin and shape, as the next scan
+        and the collapse into one grid need them.
+        """
+        from .height_bands import cover_bands
+
         for band, scan in scans.items():
             base = bands.get(band)
             if base is None:
@@ -3630,13 +5588,27 @@ class BuiltinSlamEngine:
                 range_max=limit if math.isfinite(limit) else 30.0,
                 extend_only=extend_only,
                 protect=protect,
+                touched=touched,
             )
-        bands = cover_bands(bands)
-        fused = compress_bands(bands)
-        items = list(scans.items())
-        primary_band, primary = items[0]
-        return fused, bands, primary, items[1:], int(primary_band)
+        shapes = {(g.origin_x, g.origin_y, g.log_odds.shape) for g in bands.values()}
+        if len(shapes) > 1:
+            # A scan past the edge grew one band; the others grow to match.
+            aligned = cover_bands(bands)
+            bands.clear()
+            bands.update(aligned)
 
+    # A robot standing still paints a view it has already painted only this
+    # often. Every second, as it was, an hour parked drew one view 3,600
+    # times, and any stray return among them stayed as a dot: one hit is
+    # enough, and no ray from the same spot passes the cells beyond what it
+    # hit to clear them. On tracer2a that left a band of specks beyond the
+    # walls of a room it sat in. A move of 3 cm or 1.5 deg, a corrected
+    # pose, scans that stopped fitting the map, or something nearby that
+    # moved (a door, a person, a chair: ``scan_change``) still repaint
+    # within a second.
+    _PARKED_REPAINT_S = 30.0
+
+    @_step("paint")
     def _maybe_insert_scan(
         self,
         scan,
@@ -3658,12 +5630,21 @@ class BuiltinSlamEngine:
             if last is not None:
                 moved = math.hypot(pose.x - last.x, pose.y - last.y)
                 turned = abs(conv.normalize_angle(pose.theta - last.theta))
-                if (
-                    moved < 0.03
-                    and turned < math.radians(1.5)
-                    and now - self._last_insert_at < 1.0
-                ):
-                    return
+                if moved < 0.03 and turned < math.radians(1.5):
+                    since = now - self._last_insert_at
+                    if since < 1.0:
+                        return
+                    # A run of misses ends only with a painted scan, so a hold
+                    # keeps the one-second repaint that ends it.
+                    parked = (
+                        self._insert_pose_painted and self._paint_miss_since is None
+                    )
+                    if (
+                        parked
+                        and since < self._PARKED_REPAINT_S
+                        and not self._view_changed_locked(scan, pose, last)
+                    ):
+                        return
             pose_snap = conv.Pose2D(pose.x, pose.y, pose.theta)
         # With lidars at more than one height, paint where the deciding
         # height's walls sit on the map, or not at all.
@@ -3680,6 +5661,25 @@ class BuiltinSlamEngine:
             self._pose_polishes += 1
             pose_snap = polished
         self._paint_mapping_scan(scan, pose_snap, now)
+
+    def _view_changed_locked(
+        self, scan, pose: conv.Pose2D, painted_at: conv.Pose2D
+    ) -> bool:
+        """Something nearby moved since the view from here was last painted."""
+        before = self._last_insert_scan
+        if before is None or scan is None:
+            return False
+        inc = float(scan.angle_increment)
+        if (
+            abs(float(before.angle_increment) - inc) > 1e-12
+            or abs(float(before.angle_min) - float(scan.angle_min)) > 1e-12
+            or inc <= 0.0
+        ):
+            return False
+        turned = conv.normalize_angle(pose.theta - painted_at.theta)
+        return scan_change.view_changed(
+            before.ranges, scan.ranges, inc, shift_bins=int(round(turned / inc))
+        )
 
     def _poses_agree(self, a: conv.Pose2D, b: conv.Pose2D) -> bool:
         return math.hypot(a.x - b.x, a.y - b.y) <= 0.08 and abs(
@@ -3719,6 +5719,8 @@ class BuiltinSlamEngine:
     # drift outrun the correction rate (pose "arrived" before the robot).
     _SMALL_CORRECTION_M = 0.15
     _SMALL_CORRECTION_RAD = math.radians(8.0)
+    # Share of a drift-sized correction taken per match.
+    _DRIFT_BLEND = 0.6
 
     # Continuous local refine is only trusted as drift tracking when the
     # published pose already explains the scan. Below this, odom-only until
@@ -3777,6 +5779,7 @@ class BuiltinSlamEngine:
     _YAW_ONLY_STEP_RAD = math.radians(4.0)
     _YAW_ONLY_ALPHA = 0.5
 
+    @_step("yaw_fix")
     def _yaw_only_fix(
         self, occ_map, scan: conv.LaserScan2D, scan_pose: conv.Pose2D
     ) -> Optional[tuple]:
@@ -3976,13 +5979,18 @@ class BuiltinSlamEngine:
         matched: Optional[conv.Pose2D],
         driving: bool,
     ) -> bool:
+        if self._fine_match_on() and self._ref_T is None:
+            # A pose restored with the map: the first reference, as a seed.
+            self._anchor_locked(predicted, seed=True)
         if matched is None:
             return self._hold(predicted)
 
         # A scan taken mid-spin is smeared and lags the wheels; matching it
         # pulls the heading back toward where the turn started. Odometry
         # carries the turn and the first still scan settles it.
-        if not self._calm_for_correction():
+        if not self._calm_for_correction() and not (
+            self._fine_match_on() and (self._fine_from_prior or self._fine_vetted)
+        ):
             return self._hold(predicted)
         # During MoveOnMap / routes the pose keeps following odometry and a
         # match may pull it back by a drift-sized step. A wide sideways search
@@ -3996,25 +6004,52 @@ class BuiltinSlamEngine:
         prior = float(self._last_prior_score)
         prior_ok = math.isfinite(prior) and prior >= self._PRIOR_TRUST_SCORE
         strong = self._match_is_strong()
+        if self._fine_match_on() and (self._fine_from_prior or self._fine_vetted):
+            # The fit's own evidence stands in for the grid score, which in a
+            # changed room is low at the true pose too.
+            prior_ok = True
+            strong = strong or self._fine_vetted
 
         if small:
             # Bad prior while idle/paused: never creep toward twins.
             if not prior_ok:
                 return self._hold(predicted)
-            if driving and not (
-                prior >= self._DRIVE_TRUST_SCORE and self._peak_is_unique()
+            weighed = (
+                self._fine_kalman_on()
+                and self._fk_P is not None
+                and self._fine_info is not None
+            )
+            # The grid score stands guard while driving, unless the fit's
+            # own uncertainty weighs the correction: in a room whose
+            # furniture moved it is low at the true pose too, and after a
+            # skid in a pivot it held every right fit until the pose was
+            # 20 cm off and out of the fit's reach.
+            if (
+                driving
+                and not weighed
+                and not (prior >= self._DRIVE_TRUST_SCORE and self._peak_is_unique())
             ):
                 return self._hold(predicted)
             # Continuous drift correction: no confirmation needed.
             self._pending_match = None
             self._pending_count = 0
-            self._pose = self._blend_pose(
-                predicted,
-                matched,
-                alpha=0.6,
-                max_xy=self._SMALL_CORRECTION_M,
-                max_yaw=self._SMALL_CORRECTION_RAD,
-            )
+            if (
+                self._fine_kalman_on()
+                and self._fk_P is not None
+                and self._fine_info is not None
+            ):
+                self._pose = self._fk_update(predicted, matched, self._fine_info)
+            else:
+                self._pose = self._blend_pose(
+                    predicted,
+                    matched,
+                    alpha=self._DRIFT_BLEND,
+                    max_xy=self._SMALL_CORRECTION_M,
+                    max_yaw=self._SMALL_CORRECTION_RAD,
+                )
+            if self._drift_budget_on():
+                self._pose = self._within_drift(self._pose)
+                self._note_fit_for_anchor()
             if driving:
                 self._drive_applies += 1
             return True
@@ -4029,18 +6064,35 @@ class BuiltinSlamEngine:
             return self._hold(predicted)
         if driving and not strong:
             return self._hold(predicted)
+        if self._drift_budget_on() and self._outside_drift(matched):
+            # Farther than odometry can have drifted: not a correction. A
+            # robot that is truly elsewhere is the lost filter's to find.
+            self._drift_stats["refused"] += 1
+            return self._hold(predicted)
+        if self._fk_beyond_gate(predicted, matched):
+            # Far outside what the pose's own uncertainty allows: in a room
+            # whose furniture moved, mid-turn, a proposal 40 cm and 5-10
+            # degrees off passed the fit's vetting twice running while the
+            # pose was 2 cm from the truth.
+            self._drift_stats["gated"] = self._drift_stats.get("gated", 0) + 1
+            if not self._fine_from_prior:
+                # No fit from the prediction either: the covariance may be
+                # what is wrong. On LILocBench a pose 46 cm off, sure to 2 cm,
+                # refused the right proposal 60 times running until the lost
+                # filter moved it to a pose turned half around.
+                self._fk_widen()
+            return self._hold(predicted)
 
-        if self._pending_match is not None and self._poses_agree(
-            matched, self._pending_match
-        ):
+        expected = self._pending_carried(predicted)
+        if expected is not None and self._poses_agree(matched, expected):
             self._pending_count += 1
-            self._pending_match = matched
         else:
-            self._pending_match = matched
             self._pending_count = 1
+        self._pending_match = matched
 
         if self._pending_count < 2:
             self._pose = predicted
+            self._pending_from = predicted
             return False
 
         if driving:
@@ -4053,9 +6105,36 @@ class BuiltinSlamEngine:
         self._pose = self._blend_pose(
             predicted, matched, alpha=0.6, max_xy=max_xy, max_yaw=max_yaw
         )
+        if self._drift_budget_on():
+            self._pose = self._within_drift(self._pose)
+            self._anchor_streak = 0
+        if self._fine_kalman_on():
+            self._fk_after_jump()
+        self._pending_from = self._pose
         # Keep the streak so a persistent target keeps applying every match.
         self._pending_count = 2
         return True
+
+    # Two frames agree when the second match is where the first one would be
+    # after the robot's motion since. Compared in place, the matches of a
+    # robot driving at 0.45 m/s are 15-30 cm apart and never agreed, so a
+    # correction past the drift size was never confirmed while moving: on
+    # LILocBench the matcher answered within 3 cm of the truth for 20 s
+    # running, scoring 0.6-0.77, while the pose stayed 40-75 cm off.
+
+    def _pending_carried(self, predicted: conv.Pose2D) -> Optional[conv.Pose2D]:
+        """The pending match, carried along the odometry driven since it was made."""
+        pending = self._pending_match
+        if pending is None:
+            return None
+        at = self._pending_from
+        if at is None or not self._fine_match_on():
+            # Without the fit vetting what the grid search proposes, confirming
+            # its answers on the move let wrong ones through in changed rooms.
+            return pending
+        return conv.compose_poses(
+            pending, conv.compose_poses(conv.invert_pose(at), predicted)
+        )
 
     def _hold(self, predicted: conv.Pose2D) -> bool:
         """Stay on odometry and forget any half-confirmed jump."""
@@ -4155,17 +6234,54 @@ class BuiltinSlamEngine:
     _MAX_BODY_YAW_RATE = math.radians(120.0)
     _YAW_STEP_WINDOW_S = 0.5
 
-    def _plausible_yaw_step(self, gap_s: float, prev_yaw_rate: float) -> float:
+    # The update loop itself can fall behind while the reader keeps up, and
+    # the step it then sees is real. On one robot the loop stalled 2.8 s in
+    # the middle of a turn that reached 32 deg/s; the 91 degrees that followed
+    # were refused as a jump, the heading was left a quarter turn out and the
+    # whole pose went with it. So the turn is taken at the rate the gyro shows
+    # at either end of the gap, not only before it, with a quarter over for
+    # one still speeding up. A parked cart shows no rate at either end, so a
+    # magnetometer flip there is refused as before, and the hold still caps
+    # how long any rate can account for.
+    _YAW_STEP_RATE_MARGIN = 1.25
+    # Added to a turn the background sampler's gyro measured before a step that
+    # size is called a jump: integration and timing slack.
+    _SAMPLED_TURN_SLACK_RAD = math.radians(5.0)
+
+    def _plausible_yaw_step(
+        self,
+        gap_s: float,
+        prev_yaw_rate: float,
+        yaw_rate: float = 0.0,
+        *,
+        sampled_turn: Optional[float] = None,
+    ) -> float:
         """Most yaw one odom sample can honestly carry.
 
         The body's top rate over the sample gap (never less than a nominal
-        period, never more than half a second), or the turn already underway
-        held across a stalled read for as long as the reader holds it.
+        period, never more than half a second), or a turn measured just
+        before or just after a late sample, for as long as the reader holds
+        a twist across a stalled read. With ``sampled_turn`` (the gyro summed
+        by the background odometry sampler over the same interval) the turn
+        the gyro measured, plus a margin, is honest however long it took; a
+        step the gyro did not see is still refused.
         """
         gap = max(0.0, float(gap_s))
         window = min(max(gap, self._period), self._YAW_STEP_WINDOW_S)
         hold = min(gap, self._ODOM_YAW_HOLD_MAX_S)
-        return max(self._MAX_BODY_YAW_RATE * window, abs(prev_yaw_rate) * hold)
+        turning = max(abs(prev_yaw_rate), abs(yaw_rate))
+        measured = (
+            0.0
+            if sampled_turn is None
+            else self._YAW_STEP_RATE_MARGIN * abs(float(sampled_turn))
+            + self._SAMPLED_TURN_SLACK_RAD
+        )
+        return max(
+            self._MAX_BODY_YAW_RATE * window,
+            abs(prev_yaw_rate) * hold,
+            self._YAW_STEP_RATE_MARGIN * turning * hold,
+            measured,
+        )
 
     def _predict(self, odom: Optional[conv.OdomReading], now: float) -> conv.Pose2D:
         if odom is None:
@@ -4179,6 +6295,13 @@ class BuiltinSlamEngine:
             # of correct↔wrong pose flapping.
             prev = self._last_odom_pose
             prev_at = self._last_odom_pose_at
+            sampled_turn = None
+            if odom.yaw_integrated is not None:
+                if prev is not None and self._last_yaw_integrated is not None:
+                    sampled_turn = (
+                        float(odom.yaw_integrated) - self._last_yaw_integrated
+                    )
+                self._last_yaw_integrated = float(odom.yaw_integrated)
             self._last_odom_pose = odom.pose
             self._last_odom_pose_at = now
             self._last_odom_time = now
@@ -4197,7 +6320,9 @@ class BuiltinSlamEngine:
                 return self._pose
             delta = conv.compose_poses(conv.invert_pose(prev), odom.pose)
             gap_s = (now - prev_at) if prev_at is not None else 0.0
-            max_yaw = self._plausible_yaw_step(gap_s, prev_yaw_rate)
+            max_yaw = self._plausible_yaw_step(
+                gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_turn
+            )
             # Prefer dedicated heading_sensor deltas for yaw so velocity-only
             # wheel odom does not dead-reckon heading from gyro vtheta alone.
             # A step the body cannot have turned is a magnetometer snap; the
@@ -4238,22 +6363,32 @@ class BuiltinSlamEngine:
         if self._last_odom_time is not None:
             gap_s = max(0.0, now - self._last_odom_time)
             dt = min(gap_s, 0.5)
+        had_odom = self._last_odom_time is not None
         self._last_odom_time = now
         prev_yaw_rate = abs(float(self._last_odom_twist[2]))
+        # The background sampler's gyro sum covers the whole gap at its own
+        # rate; vtheta * dt stretches one reading across it (and caps at 0.5 s).
+        sampled_dth = None
+        if odom.yaw_integrated is not None:
+            if had_odom and self._last_yaw_integrated is not None:
+                sampled_dth = float(odom.yaw_integrated) - self._last_yaw_integrated
+            self._last_yaw_integrated = float(odom.yaw_integrated)
         if dt <= 0.0:
             if odom.heading_rad is not None and self._last_odom_heading is None:
                 self._last_odom_heading = odom.heading_rad
             self._last_odom_twist = (odom.vx, odom.vy, odom.vtheta)
             return self._pose
 
-        dth = odom.vtheta * dt
+        dth = odom.vtheta * dt if sampled_dth is None else sampled_dth
         if odom.heading_rad is not None:
             if self._last_odom_heading is not None:
                 heading_delta = conv.normalize_angle(
                     odom.heading_rad - self._last_odom_heading
                 )
                 # Reject magnetometer jumps; fall back to gyro integration.
-                if abs(heading_delta) <= self._plausible_yaw_step(gap_s, prev_yaw_rate):
+                if abs(heading_delta) <= self._plausible_yaw_step(
+                    gap_s, prev_yaw_rate, odom.vtheta, sampled_turn=sampled_dth
+                ):
                     dth = heading_delta
                 else:
                     self._heading_snaps += 1
@@ -4267,7 +6402,9 @@ class BuiltinSlamEngine:
             dth = self._imu_yaw_delta(dth, dt)
 
         if self._lidar_odom_active(odom):
-            self._yaw_check_gyro += float(odom.vtheta) * dt
+            self._yaw_check_gyro += (
+                float(odom.vtheta) * dt if sampled_dth is None else sampled_dth
+            )
         c = math.cos(self._pose.theta)
         s = math.sin(self._pose.theta)
         if self._lidar_odom_active(odom) and self._lidar_odom_fresh(now):

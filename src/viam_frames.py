@@ -105,13 +105,13 @@ def _matrix_to_mount(T: np.ndarray) -> MountPose:
     )
 
 
-def _viam_y_forward_base_to_ros(T: np.ndarray) -> np.ndarray:
-    """Map a pose expressed in Viam Y-forward ``base`` into ROS X-forward ``base_link``.
+def _viam_y_forward_base_to_x_forward(T: np.ndarray) -> np.ndarray:
+    """Map a pose expressed in Viam Y-forward ``base`` into X-forward ``base_link``.
 
     Viam wheeled / Tracer / MiR: +Y forward, +X right, +Z up.
-    Nav-stack mounts + SLAM map: +X forward, +Y left, +Z up (ROS).
+    Nav-stack mounts + SLAM map: +X forward, +Y left, +Z up.
 
-    ``p_ros = Rz(-π/2) @ p_viam`` so forward (+Y_v) → (+X_r) and right (+X_v) → (−Y_r).
+    ``p_nav = Rz(-π/2) @ p_viam`` so forward (+Y_v) → (+X_n) and right (+X_v) → (−Y_n).
     Odom already applies this via ``base_velocity_convention: viam``; framesystem
     mounts must too or every scan is painted 90° CW relative to drive.
     """
@@ -150,7 +150,7 @@ def pose_of_frame_in_destination(
     Each framesystem entry is the named frame's pose in its parent (observer).
 
     When ``y_forward_base`` is true (Viam/Tracer/MiR ``base``), the result is
-    converted into nav-stack ROS X-forward ``base_link`` axes.
+    converted into nav-stack X-forward ``base_link`` axes.
     """
     frames = _frame_entries(configs)
     if frame_name not in frames and frame_name != destination:
@@ -195,7 +195,7 @@ def pose_of_frame_in_destination(
             )
             return None
     if y_forward_base:
-        T = _viam_y_forward_base_to_ros(T)
+        T = _viam_y_forward_base_to_x_forward(T)
     return _matrix_to_mount(T)
 
 
@@ -302,7 +302,7 @@ def apply_framesystem_to_slam_cfg(
     Mutates existing ``LidarConfig`` objects in place so live sensor facades
     that hold the same instances pick up mounts without a rebuild.
 
-    ``y_forward_base`` converts Viam Y-forward ``base`` poses into ROS X-forward
+    ``y_forward_base`` converts Viam Y-forward ``base`` poses into nav-stack X-forward
     mounts (default True — all Viam bases are Y-forward).
 
     Returns ``(cfg, notes)`` where notes are human-readable resolution lines.
@@ -317,7 +317,7 @@ def apply_framesystem_to_slam_cfg(
 
     if y_forward_base is None:
         # All Viam bases are Y-forward in the framesystem; nav-stack mounts are
-        # ROS X-forward. Always convert unless a caller opts out (tests).
+        # X-forward. Always convert unless a caller opts out (tests).
         y_forward_base = True
 
     base_name = str(getattr(cfg, "base", "") or "base")
@@ -351,7 +351,7 @@ def apply_framesystem_to_slam_cfg(
         # Framesystem pose is the component frame → base. RealSense
         # GetPointCloud is still camera-optical (Z forward). The FS camera
         # orientation is typically an optical/camera_link OV (±90° roll, and
-        # after Y-forward→ROS convert often ±90° yaw) — not the lens aim in
+        # after the Y-forward→X-forward convert often ±90° yaw) — not the lens aim in
         # the map. Using that RPY (with or without optical remap) paints the
         # cloud to the robot's side/rear so ahead-right obstacles never enter
         # the reactive corridor (live: center ray → −Y, grazes with
@@ -385,10 +385,77 @@ def apply_framesystem_to_slam_cfg(
     _apply_movement_sensor_yaw(
         cfg, configs, raw, notes, y_forward_base=bool(y_forward_base)
     )
+    _apply_lean_sensor_mount(
+        cfg, configs, raw, notes, y_forward_base=bool(y_forward_base)
+    )
     _apply_footprint_crop(cfg, configs, raw, notes)
     for line in notes:
         log.info("framesystem: %s", line)
     return cfg, notes
+
+
+def _apply_lean_sensor_mount(
+    cfg,
+    configs: Sequence[Any],
+    raw: Mapping,
+    notes: List[str],
+    *,
+    y_forward_base: bool,
+) -> None:
+    """Set ``lean_sensor_mount`` (its axes in base_link) from the framesystem.
+
+    A lean sensor framed on one of SLAM's lidars (an X2's ``imu-lidar`` on
+    ``lidar``) is placed through that lidar's mount as SLAM uses it, which
+    may be set in config: the frame system's own walk to ``base`` misses a
+    lidar hung from a joint chain such as a humanoid's waist.
+    """
+    from .geom import conversions as conv
+
+    name = str(getattr(cfg, "lean_sensor", "") or "")
+    if not name:
+        return
+    if "lean_sensor_mount" in raw:
+        notes.append(f"lean sensor {name}: mount from config (override)")
+        return
+    frames = _frame_entries(configs)
+    lidars = {lidar.name: lidar for lidar in getattr(cfg, "lidars", [])}
+    carrier = None
+    cur, seen = name, set()
+    while cur in frames and cur not in seen:
+        seen.add(cur)
+        parent = str(
+            getattr(frames[cur].pose_in_observer_frame, "reference_frame", "") or ""
+        )
+        if parent in lidars:
+            carrier = parent
+            break
+        cur = parent
+    if carrier is not None:
+        rel = pose_of_frame_in_destination(configs, name, carrier)
+        lidar = lidars[carrier]
+        T = np.eye(4, dtype=float)
+        T[:3, :3] = conv._mount_rotation(  # noqa: SLF001
+            lidar.theta, lidar.pitch, lidar.roll
+        ) @ conv._mount_rotation(rel.theta, rel.pitch, rel.roll)  # noqa: SLF001
+        mount = _matrix_to_mount(T)
+        where = f"on lidar {carrier}"
+    else:
+        base_name = str(getattr(cfg, "base", "") or "base")
+        mount = pose_of_frame_in_destination(
+            configs, name, base_name, y_forward_base=y_forward_base
+        )
+        where = f"in {base_name}"
+    if mount is None:
+        notes.append(
+            f"lean sensor {name}: no framesystem frame; its axes are taken as base_link's"
+        )
+        return
+    cfg.lean_sensor_mount = (mount.theta, mount.pitch, mount.roll)
+    notes.append(
+        f"lean sensor {name}: mount from framesystem {where} "
+        f"θ={math.degrees(mount.theta):.1f}° pitch={math.degrees(mount.pitch):.1f}° "
+        f"roll={math.degrees(mount.roll):.1f}°"
+    )
 
 
 def _apply_movement_sensor_yaw(

@@ -108,11 +108,16 @@ class BuiltinSlamHost:
         self._engine.set_pose(pose)
 
     def get_pose_in_map(self) -> Optional[conv.Pose2D]:
-        return self._engine.get_pose()
+        """Map pose now: SLAM's pose moved on by odometry since its last turn."""
+        return self._engine.get_pose_now()
 
     def get_pose_in_map_at(self, t: float) -> Optional[conv.Pose2D]:
         """Map pose at monotonic time ``t`` (``None`` outside recent history)."""
-        return self._engine.get_pose_at(t)
+        return self._engine.get_pose_now_at(t)
+
+    def get_pose_age_s(self) -> Optional[float]:
+        """Seconds since the reading ``get_pose_in_map`` ends on."""
+        return self._engine.pose_now_age_s()
 
     def pose_restored_from_disk(self) -> bool:
         return self._engine.pose_restored_from_disk()
@@ -125,6 +130,13 @@ class BuiltinSlamHost:
         force: bool = False,
     ) -> Dict:
         return self._engine.apply_map_pose_correction(pose, score=score, force=force)
+
+    def paint_hold(self) -> Dict:
+        """How long scans have gone unpainted, and what the position search found."""
+        return dict(self._engine.paint_hold())
+
+    def hold_paint_while_pose_in_doubt(self, in_doubt: bool) -> None:
+        self._engine.hold_paint_while_pose_in_doubt(in_doubt)
 
     def set_still_keyframe_hook(self, hook) -> None:
         self._still_keyframe_hook = hook

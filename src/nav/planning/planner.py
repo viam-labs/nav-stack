@@ -96,6 +96,27 @@ def _cell_step_cost(costs: np.ndarray, cell: Cell, base_step: float) -> float:
     return base_step * _cost_multiplier(int(costs[cell]))
 
 
+# The searches below read the costmap once per cell visited, millions of times
+# for a long plan. Every per-cell predicate depends only on the 0..255 cost,
+# so they are tabulated once, and the costmap is read as nested lists (numpy
+# scalar indexing costs several times more per read). Results are identical.
+_MULT = tuple(_cost_multiplier(c) for c in range(256))
+_TRAV = tuple(is_traversable(c) for c in range(256))
+_DIAG_STEP = math.hypot(1, 1)
+
+
+def _cost_rows(costs: np.ndarray) -> List[List[int]]:
+    """Costmap as nested lists of 0..255 ints.
+
+    Clipping keeps every predicate unchanged: negatives behave like 0 (free)
+    and anything above 255 like 255 (unknown, non-traversable).
+    """
+    arr = np.asarray(costs)
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    return arr.tolist()
+
+
 def _segment_traversal_cost(costs: np.ndarray, a: Cell, b: Cell) -> float:
     """Bresenham path length with per-cell soft-inflation multipliers.
 
@@ -174,6 +195,85 @@ def line_of_sight(costs: np.ndarray, a: Cell, b: Cell) -> bool:
                 and int(costs[y, x - sx]) <= _LOS_MAX_SOFT_COST
             ):
                 return False
+
+
+_LOS_OK = tuple(_TRAV[c] and c <= _LOS_MAX_SOFT_COST for c in range(256))
+
+
+def _line_of_sight_rows(
+    rows: List[List[int]], h: int, w: int, a: Cell, b: Cell
+) -> bool:
+    """:func:`line_of_sight` on :func:`_cost_rows` output (same cells, same result)."""
+    ok = _LOS_OK
+    y0, x0 = a
+    y1, x1 = b
+    dy = abs(y1 - y0)
+    dx = abs(x1 - x0)
+    sy = 1 if y1 >= y0 else -1
+    sx = 1 if x1 >= x0 else -1
+    err = dx - dy
+    y, x = y0, x0
+    while True:
+        if not (0 <= y < h and 0 <= x < w) or not ok[rows[y][x]]:
+            return False
+        if y == y1 and x == x1:
+            return True
+        e2 = 2 * err
+        stepped_x = False
+        if e2 > -dy:
+            err -= dy
+            x += sx
+            stepped_x = True
+        if e2 < dx:
+            err += dx
+            y += sy
+            if stepped_x:
+                # Corner cut: both flanking orthogonal cells must pass too.
+                yy, xx = y - sy, x - sx
+                if not (0 <= yy < h and 0 <= x < w and ok[rows[yy][x]]):
+                    return False
+                if not (0 <= y < h and 0 <= xx < w and ok[rows[y][xx]]):
+                    return False
+
+
+def _segment_traversal_cost_rows(rows: List[List[int]], a: Cell, b: Cell) -> float:
+    """:func:`_segment_traversal_cost` on :func:`_cost_rows` output.
+
+    Walks the same Bresenham cells and adds the same terms in the same order,
+    so the float result is identical, without building the cell list.
+    """
+    if a == b:
+        return 0.0
+    mult = _MULT
+    y0, x0 = a
+    y1, x1 = b
+    dy = abs(y1 - y0)
+    dx = abs(x1 - x0)
+    sy = 1 if y1 >= y0 else -1
+    sx = 1 if x1 >= x0 else -1
+    err = dx - dy
+    y, x = y0, x0
+    total = 0.0
+    peak = 1.0
+    while y != y1 or x != x1:
+        e2 = 2 * err
+        step = 1.0
+        if e2 > -dy:
+            err -= dy
+            x += sx
+            if e2 < dx:
+                err += dx
+                y += sy
+                step = _DIAG_STEP
+        elif e2 < dx:
+            err += dx
+            y += sy
+        m = mult[rows[y][x]]
+        if m > peak:
+            peak = m
+        total += step * m
+    euclid = math.hypot(y1 - y0, x1 - x0)
+    return max(total, euclid * peak)
 
 
 def bresenham_cells(a: Cell, b: Cell) -> List[Cell]:
@@ -320,7 +420,10 @@ def _astar(
     goal: Cell,
 ) -> Optional[List[Cell]]:
     h, w = costs.shape
-    if not is_traversable(int(costs[start])) or not is_traversable(int(costs[goal])):
+    rows = _cost_rows(costs)
+    trav = _TRAV
+    mult = _MULT
+    if not trav[rows[start[0]][start[1]]] or not trav[rows[goal[0]][goal[1]]]:
         return None
 
     open_heap: List[Tuple[float, int, Cell]] = []
@@ -339,14 +442,16 @@ def _astar(
         closed.add(current)
 
         cy, cx = current
+        g_cur = g_score[current]
         for dy, dx, step in _NEIGHBORS:
             ny, nx = cy + dy, cx + dx
             if not (0 <= ny < h and 0 <= nx < w):
                 continue
-            neighbor = (ny, nx)
-            if not is_traversable(int(costs[neighbor])):
+            c = rows[ny][nx]
+            if not trav[c]:
                 continue
-            tentative = g_score[current] + _cell_step_cost(costs, neighbor, step)
+            neighbor = (ny, nx)
+            tentative = g_cur + step * mult[c]
             if tentative >= g_score.get(neighbor, math.inf):
                 continue
             came_from[neighbor] = current
@@ -365,7 +470,10 @@ def _lazy_theta_star(
 ) -> Optional[List[Cell]]:
     """Lazy Theta* (Nash et al.): any-angle paths with deferred LOS checks."""
     h, w = costs.shape
-    if not is_traversable(int(costs[start])) or not is_traversable(int(costs[goal])):
+    rows = _cost_rows(costs)
+    trav = _TRAV
+    mult = _MULT
+    if not trav[rows[start[0]][start[1]]] or not trav[rows[goal[0]][goal[1]]]:
         return None
 
     g_score: dict = {start: 0.0}
@@ -375,11 +483,22 @@ def _lazy_theta_star(
     heapq.heappush(open_heap, (_heuristic(start, goal), counter, start))
     closed: set = set()
     in_open: set = {start}
+    # Chord costs depend only on the two end cells, and most are asked for
+    # more than once (about 2.4x on an apartment map).
+    seg_cache: dict = {}
+
+    def _seg(a: Cell, b: Cell) -> float:
+        key = (a, b)
+        cost = seg_cache.get(key)
+        if cost is None:
+            cost = _segment_traversal_cost_rows(rows, a, b)
+            seg_cache[key] = cost
+        return cost
 
     def _set_vertex(s: Cell) -> None:
         """Validate (or repair) the lazy parent assumption when expanding ``s``."""
         p = parent[s]
-        if p == s or line_of_sight(costs, p, s):
+        if p == s or _line_of_sight_rows(rows, h, w, p, s):
             return
         # No LOS to assumed parent: fall back to best visible closed neighbor.
         best_p = None
@@ -392,12 +511,12 @@ def _lazy_theta_star(
                 continue
             if not (0 <= ny < h and 0 <= nx < w):
                 continue
-            if not is_traversable(int(costs[n])):
+            if not trav[rows[ny][nx]]:
                 continue
-            if not line_of_sight(costs, n, s):
+            if not _line_of_sight_rows(rows, h, w, n, s):
                 continue
             # Euclidean parent→s weighted by soft inflation along the chord.
-            cand = g_score[n] + _segment_traversal_cost(costs, n, s)
+            cand = g_score[n] + _seg(n, s)
             if cand < best_g:
                 best_g = cand
                 best_p = n
@@ -412,9 +531,9 @@ def _lazy_theta_star(
                     continue
                 if not (0 <= ny < h and 0 <= nx < w):
                     continue
-                if not is_traversable(int(costs[n])):
+                if not trav[rows[ny][nx]]:
                     continue
-                cand = g_score[n] + _cell_step_cost(costs, s, step)
+                cand = g_score[n] + step * mult[rows[sy][sx]]
                 if cand < best_g:
                     best_g = cand
                     best_p = n
@@ -426,9 +545,15 @@ def _lazy_theta_star(
     def _compute_cost(s: Cell, sp: Cell) -> None:
         """Lazy update: assume LOS from parent(s) to ``sp`` (Path 2)."""
         ps = parent[s]
+        g_ps = g_score[ps]
+        g_sp = g_score.get(sp, math.inf)
+        # A chord never costs less than its length (multipliers are >= 1), so
+        # skip walking it when even that cannot beat sp's current cost.
+        if g_ps + math.hypot(sp[0] - ps[0], sp[1] - ps[1]) >= g_sp:
+            return
         # Any-angle length × inflation along the assumed parent chord.
-        tentative = g_score[ps] + _segment_traversal_cost(costs, ps, sp)
-        if tentative < g_score.get(sp, math.inf):
+        tentative = g_ps + _seg(ps, sp)
+        if tentative < g_sp:
             parent[sp] = ps
             g_score[sp] = tentative
 
@@ -450,7 +575,7 @@ def _lazy_theta_star(
             sp = (ny, nx)
             if sp in closed:
                 continue
-            if not is_traversable(int(costs[sp])):
+            if not trav[rows[ny][nx]]:
                 continue
             if sp not in in_open and sp not in g_score:
                 g_score[sp] = math.inf
@@ -595,7 +720,6 @@ def connect_plan_start(
     xy_tolerance_m: float = 0.15,
     scan: Optional[conv.LaserScan2D] = None,
     local_view: Optional[LocalCostmapView] = None,
-    mapping: bool = False,
     keepout_mask: Optional[np.ndarray] = None,
 ) -> PlanResult:
     """Prepend a feasible segment when the robot cannot reach ``path[0]`` safely.
@@ -629,7 +753,6 @@ def connect_plan_start(
             body_radius_m=body_radius_m,
             cost_scaling_factor=cost_scaling_factor,
             clearance_preference_m=clearance_preference_m,
-            mapping=mapping,
         )
     sx, sy = result.path.points[0]
     at_start = math.hypot(pose.x - sx, pose.y - sy) <= xy_tolerance_m
@@ -653,7 +776,6 @@ def connect_plan_start(
         scan=scan,
         scan_pose=pose if scan is not None else None,
         local_view=local_view,
-        mapping=mapping,
         keepout_mask=keepout_mask,
     )
     if not bridge.feasible:
@@ -697,6 +819,43 @@ def _segment_crosses_lethal(
         if not lethal:
             left_start = True
     return False
+
+
+def _nearest_free_without_crossing(
+    costs: np.ndarray, start: Cell, max_steps: int
+) -> Optional[Cell]:
+    """Nearest traversable cell reachable from ``start`` through inflation only.
+
+    Breadth-first over cells that are not obstacles themselves (inflation
+    around obstacles may be crossed; lethal and unknown cells may not), at
+    most ``max_steps`` cells out.
+    """
+    h, w = costs.shape
+    rows = _cost_rows(costs)
+    r0, c0 = start
+    if not (0 <= r0 < h and 0 <= c0 < w):
+        return None
+    seen = {start}
+    ring = [start]
+    for _ in range(max(1, int(max_steps))):
+        nxt = []
+        for r, c in ring:
+            for dr, dc, _step in _NEIGHBORS:
+                nr, nc = r + dr, c + dc
+                cell = (nr, nc)
+                if not (0 <= nr < h and 0 <= nc < w) or cell in seen:
+                    continue
+                seen.add(cell)
+                cost = rows[nr][nc]
+                if _TRAV[cost]:
+                    return cell
+                if cost >= LETHAL:  # an obstacle itself, or unknown
+                    continue
+                nxt.append(cell)
+        ring = nxt
+        if not ring:
+            return None
+    return None
 
 
 def plan_on_costmap(
@@ -745,9 +904,18 @@ def plan_on_costmap(
         costs, occ, (start.x, start.y), start_xy
     ):
         # Snapping out of our own inflation is fine; snapping *through* an
-        # obstacle (to the free side of a plug) is a teleport.
-        start_xy = None
-        start_cell = None
+        # obstacle (to the free side of a plug) is a teleport. The nearest
+        # free cell in a straight line is often across a wall when the robot
+        # sits in a pocket narrower than its inflated radius, so look for the
+        # nearest one it can reach without crossing an obstacle: the way out.
+        start_cell = _nearest_free_without_crossing(
+            costs, occ.world_to_cell(start.x, start.y), snap_radius_cells * 3
+        )
+        start_xy = (
+            occ.cell_to_world(start_cell[0], start_cell[1])
+            if start_cell is not None
+            else None
+        )
     gr, gc = occ.world_to_cell(goal.x, goal.y)
     goal_cell = nearest_free_cell(costs, gr, gc, max_radius_cells=snap_radius_cells)
     if goal_cell is None:
@@ -844,7 +1012,6 @@ def plan_path(
     paint_corridor: bool = True,
     dynamic_obstacle_radius_m: float = 0.35,
     max_goal_snap_m: float = 0.5,
-    mapping: bool = False,
     keepout_mask: Optional[np.ndarray] = None,
 ) -> PlanResult:
     """Plan from a bridge-style map dict.
@@ -879,20 +1046,20 @@ def plan_path(
             origin_x=occ.origin_x,
             origin_y=occ.origin_y,
         )
-    # Paint lidar hits as occupied *cells* (small radius). build_costmap then
-    # applies inflation once. Using inflation_radius here double-inflates walls
-    # already on the map and can seal narrow corridors.
+    # A lidar or depth return is the obstacle's surface, so it marks only its
+    # own cell, the same as a mapped wall. build_costmap then adds the robot
+    # radius and clearance once. A thicker hit is a second inflation: the old
+    # 0.12 m disc made every live obstacle block 0.54 m instead of 0.40 m, and
+    # a doorway between live hits had to be 1.10 m wide instead of 0.80 m.
     if scan is not None and scan_pose is not None:
-        hit_r = max(float(occ.resolution), min(float(dynamic_obstacle_radius_m), 0.12))
-        occ = mark_scan_on_occupancy(occ, scan_pose, scan, obstacle_radius_m=hit_r)
+        occ = mark_scan_on_occupancy(occ, scan_pose, scan, obstacle_radius_m=0.0)
     if local_view is not None:
-        hit_r = max(float(occ.resolution), min(float(dynamic_obstacle_radius_m), 0.12))
         # Copy only raw, novel scan hits from the cached local view. Its merged
         # cost layer includes global inflation and must not be painted/reinflated.
         occ = mark_local_costmap_on_occupancy(
             occ,
             local_view,
-            radius_m=hit_r,
+            radius_m=0.0,
         )
         # The seal is a corridor paint: a 0.35 m band on the old centerline
         # also closes the free side when the obstacle only clips one shoulder
@@ -944,7 +1111,6 @@ def plan_path(
         body_radius_m=body_radius_m,
         cost_scaling_factor=cost_scaling_factor,
         clearance_preference_m=clearance_preference_m,
-        mapping=mapping,
     )
     if local_view is not None:
         costs = overlay_local_costs_on_costmap(costs, occ, local_view, min_cost=200)
@@ -972,7 +1138,6 @@ def path_blocked(
     sample_step_m: float = 0.15,
     from_pose: Optional[Pose2D] = None,
     ahead_m: Optional[float] = None,
-    mapping: bool = False,
     keepout_mask: Optional[np.ndarray] = None,
 ) -> bool:
     """True if any sample along ``path`` is non-traversable on a fresh costmap.
@@ -998,7 +1163,6 @@ def path_blocked(
         occ,
         inflation_radius_m=inflation_radius_m,
         robot_radius_m=robot_radius_m,
-        mapping=mapping,
     )
     return path_blocked_on_costmap(
         occ,

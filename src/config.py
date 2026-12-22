@@ -10,24 +10,33 @@ import math
 from dataclasses import MISSING, dataclass, field, fields
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+# How the base can move, as nav uses it:
+# - ``differential``: forward/back and turn (``vy`` is always 0).
+# - ``crab``: that, or forward/back and sideways, but never sideways while
+#   turning: four-wheel steering with Ackermann and crab modes (AgiBot G2).
+# - ``omni``: any mix of forward, sideways and turn (mecanum, omni wheels, swerve).
+# - ``ackermann``: a car-like base that turns only while it drives, no tighter
+#   than ``min_turning_radius_m``; it never turns in place or slides.
 DIFFERENTIAL = "differential"
+CRAB = "crab"
 OMNI = "omni"
-KINEMATICS = {DIFFERENTIAL, OMNI}
+ACKERMANN = "ackermann"
+KINEMATICS = {DIFFERENTIAL, CRAB, OMNI, ACKERMANN}
+# Kinematics that can move sideways.
+SIDEWAYS_KINEMATICS = {CRAB, OMNI}
 
 MODE_MAPPING = "mapping"
 MODE_LOCALIZING = "localizing"
 SLAM_MODES = {MODE_MAPPING, MODE_LOCALIZING}
 
 BASE_VELOCITY_VIAM = "viam"
-# Body frame with +X forward, +Y left (same as classic ROS cmd_vel).
+# Body frame with +X forward, +Y left.
 BASE_VELOCITY_X_FORWARD = "x_forward"
-# Legacy aliases accepted in config.
-BASE_VELOCITY_ROS = "ros"  # alias of x_forward
+# Legacy alias accepted in config.
 BASE_VELOCITY_MIR = "mir"  # alias of viam (Y-forward)
 BASE_VELOCITY_CONVENTIONS = {
     BASE_VELOCITY_VIAM,
     BASE_VELOCITY_X_FORWARD,
-    BASE_VELOCITY_ROS,
     BASE_VELOCITY_MIR,
 }
 # Conventions that put body forward (vx) on Viam ``linear.y``.
@@ -48,6 +57,42 @@ LIDAR_SCAN_SOURCES = {
 CLOUD_FRAME_SENSOR = "sensor"
 CLOUD_FRAME_CAMERA_OPTICAL = "camera_optical"
 CLOUD_FRAMES = {CLOUD_FRAME_SENSOR, CLOUD_FRAME_CAMERA_OPTICAL}
+
+
+PLANE_ODOMETRY_MODES = ("auto", "on", "off")
+
+
+def _plane_odometry_mode(value) -> str:
+    """``plane_odometry`` as one of ``PLANE_ODOMETRY_MODES`` (true/false read as on/off)."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    mode = str(value).strip().lower()
+    if mode not in PLANE_ODOMETRY_MODES:
+        raise ValueError(f"plane_odometry must be one of {list(PLANE_ODOMETRY_MODES)}")
+    return mode
+
+
+def _lean_sensor_mount(value) -> Optional[Tuple[float, float, float]]:
+    """``lean_sensor_mount`` ``{"theta", "pitch", "roll"}`` (radians) as a tuple, or None."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            'lean_sensor_mount must be an object such as {"theta": 0, "pitch": 0, "roll": 0}'
+        )
+    return (
+        float(value.get("theta", 0.0)),
+        float(value.get("pitch", 0.0)),
+        float(value.get("roll", 0.0)),
+    )
+
+
+def _heading_recover_max_deg(value) -> float:
+    """``heading_recover_max_deg`` in (0, 180]; 180 searches the whole circle."""
+    deg = float(value)
+    if not 0.0 < deg <= 180.0:
+        raise ValueError("heading_recover_max_deg must be above 0 and at most 180")
+    return deg
 
 
 def default_lidar_shm_name(component_name: str) -> str:
@@ -79,15 +124,20 @@ def body_linear_to_viam_mm_s(
 ) -> tuple[float, float]:
     """Convert body-frame linear speeds (m/s) to Viam base ``SetVelocity`` mm/s.
 
-    Default ``viam`` convention (also ``mir``): Viam ``linear.y`` = body forward
-    (``vx``), Viam ``linear.x`` = body lateral (``vy``). Matches ``rdk:builtin:wheeled``
-    and MiR bases, which only drive on Y.
+    The body frame is +x forward, +y left.
 
-    ``x_forward`` / ``ros``: Viam ``linear.x`` = body forward, ``linear.y`` = lateral —
+    Default ``viam`` convention (also ``mir``): Viam ``linear.y`` is forward and
+    ``linear.x`` is to the right. Body forward (``vx``) goes on ``linear.y``;
+    body left (``vy``) goes on ``linear.x`` with its sign turned, the inverse
+    of ``sensor_twist_to_body``. ``rdk:builtin:wheeled`` and MiR bases only
+    drive on Y; a base that moves sideways (an AgiBot G2) reads ``linear.x``.
+
+    ``x_forward``: Viam ``linear.x`` = body forward, ``linear.y`` = body left —
     for bases that consume X as forward.
     """
     if convention in BASE_VELOCITY_Y_FORWARD:
-        vx_mps, vy_mps = vy_mps, vx_mps
+        # "+ 0.0" keeps a zero sideways speed from going out as -0.0.
+        return -vy_mps * 1000.0 + 0.0, vx_mps * 1000.0
     return vx_mps * 1000.0, vy_mps * 1000.0
 
 
@@ -123,11 +173,26 @@ def sensor_twist_to_body(
     """Map sensor-native body linear twist to nav body (x forward, y left).
 
     ``viam`` / ``mir``: sensor +y is forward, +x is right → body ``(vy, -vx)``.
-    ``x_forward`` / ``ros``: already X-forward / Y-left — pass through.
+    ``x_forward``: already X-forward / Y-left — pass through.
     """
     if convention in BASE_VELOCITY_Y_FORWARD:
         return float(vy), -float(vx)
     return float(vx), float(vy)
+
+
+def twist_between_conventions(
+    vx: float, vy: float, source: str, target: str
+) -> tuple[float, float]:
+    """Re-express a linear twist given in ``source`` axes in ``target`` axes.
+
+    For a movement sensor whose axes differ from the base's: an AgiBot X2's leg
+    odometry reports +x forward while its base drives on Viam ``linear.y``.
+    """
+    fwd, left = sensor_twist_to_body(vx, vy, source)
+    if target in BASE_VELOCITY_Y_FORWARD:
+        # +y forward, +x right.
+        return -left + 0.0, fwd
+    return fwd, left
 
 
 def viam_set_velocity_to_body_twist(
@@ -142,8 +207,8 @@ def viam_set_velocity_to_body_twist(
     lx = float(linear_x_mm_s) / 1000.0
     ly = float(linear_y_mm_s) / 1000.0
     if convention in BASE_VELOCITY_Y_FORWARD:
-        # Forward was packed on Viam linear.y; lateral on linear.x.
-        vx_mps, vy_mps = ly, lx
+        # Forward is on Viam linear.y; linear.x is to the right, body +y is left.
+        vx_mps, vy_mps = ly, -lx + 0.0
     else:
         vx_mps, vy_mps = lx, ly
     return vx_mps, vy_mps, math.radians(float(angular_z_deg_s))
@@ -158,6 +223,9 @@ class SimConfig:
     world_name: str = "default"
     # Optional ``.npy`` (+ sibling ``.json`` meta). Empty → built-in L-corridor.
     map_path: Optional[str] = None
+    # Built-in preset name ("corridor", "apartment"). Takes precedence over
+    # ``map_path`` when set; empty falls through to ``map_path`` or the default.
+    map_preset: Optional[str] = None
     seed_x: float = 1.0
     seed_y: float = 1.0
     seed_theta: float = 0.0
@@ -179,12 +247,12 @@ class SimConfig:
             )
         if convention == BASE_VELOCITY_MIR:
             convention = BASE_VELOCITY_VIAM
-        if convention == BASE_VELOCITY_ROS:
-            convention = BASE_VELOCITY_X_FORWARD
         map_path = d.get("map_path")
+        map_preset = d.get("map_preset")
         overrides: Dict[str, Any] = {
             "base_velocity_convention": str(convention),
             "map_path": str(map_path).strip() or None if map_path else None,
+            "map_preset": str(map_preset).strip() or None if map_preset else None,
         }
         if "world_name" in d:
             overrides["world_name"] = str(d.get("world_name") or "default")
@@ -251,6 +319,51 @@ class LidarConfig:
     footprint_length_m: float = 0.0
     footprint_width_m: float = 0.0
     footprint_radius_m: float = 0.0
+    # Set at runtime, not from config: which base_link (N, 3) points are the
+    # robot seeing its own arms, grippers and attachments, posed from their
+    # joints (``robot_body``). Only with ``crop_inside_footprint``.
+    self_filter: Optional[Any] = field(default=None, repr=False, compare=False)
+    # Ask the driver for only the points kept here (``extra.crop`` on
+    # GetPointCloud; see ``driver_crop``). A driver that does not know it
+    # ignores it; one that rejects it is asked without it from then on.
+    crop_in_driver: bool = True
+
+    def driver_crop(self) -> Optional[dict]:
+        """``extra`` for GetPointCloud asking for this lidar's band, range and the points off the robot.
+
+        Judged with this mount, the way ``prepare_lidar_point_cloud`` judges
+        them; the driver sends the points it keeps unchanged, in its own
+        frame. The cloud is still cropped here too. On G2-Genie's Livox
+        lidars about half of each 20,000-point scan is floor, ceiling or the
+        robot itself, and every SLAM tick read two of them over gRPC.
+        """
+        if not self.crop_in_driver or self.cloud_frame != CLOUD_FRAME_SENSOR:
+            return None
+        crop: dict = {
+            "z_min": float(self.z_min),
+            "z_max": float(self.z_max),
+            "min_range": max(0.0, float(self.min_range)),
+        }
+        if self.max_range > 0:
+            crop["max_range"] = float(self.max_range)
+        if not self.points_in_base_link:
+            crop["mount"] = {
+                "x": float(self.x),
+                "y": float(self.y),
+                "z": float(self.z),
+                "roll": float(self.roll),
+                "pitch": float(self.pitch),
+                "theta": float(self.theta),
+            }
+        if self.crop_inside_footprint:
+            if self.footprint_length_m > 0 and self.footprint_width_m > 0:
+                crop["footprint"] = {
+                    "length": float(self.footprint_length_m),
+                    "width": float(self.footprint_width_m),
+                }
+            elif self.footprint_radius_m > 0:
+                crop["footprint"] = {"radius": float(self.footprint_radius_m)}
+        return {"crop": crop}
 
     @classmethod
     def from_dict(cls, d: Mapping) -> "LidarConfig":
@@ -300,6 +413,7 @@ class LidarConfig:
             fov_deg=float(d.get("fov_deg", 87.0)),
             vfov_deg=float(d.get("vfov_deg", 58.0)),
             crop_inside_footprint=bool(d.get("crop_inside_footprint", True)),
+            crop_in_driver=bool(d.get("crop_in_driver", True)),
         )
 
 
@@ -309,8 +423,6 @@ class MapSettings:
 
     Config attribute is ``map``. Common knobs ``resolution`` and
     ``max_laser_range`` may also be set at the SLAM service top level.
-    The legacy attribute name ``slam_toolbox`` is still accepted in
-    ``from_dict`` for existing machine configs.
     """
 
     resolution: float = 0.05  # meters/cell
@@ -331,12 +443,6 @@ NAV_BACKENDS = frozenset({NAV_BACKEND_BUILTIN})
 SLAM_BACKEND_BUILTIN = "builtin"
 SLAM_BACKENDS = frozenset({SLAM_BACKEND_BUILTIN})
 
-_REMOVED_BACKEND_HINT = (
-    "Legacy backends were removed; use slam_backend/nav_backend "
-    "'builtin' only. For the last ROS-based release, check out git tag "
-    "pre-ros-removal."
-)
-
 # Common nav tuning accepted at the service top level (also under ``builtin``).
 _TOP_LEVEL_NAV_TUNING_KEYS = ("xy_goal_tolerance", "yaw_goal_tolerance")
 
@@ -354,6 +460,36 @@ def _optional_positive(value) -> Optional[float]:
         return None
     parsed = float(value)
     return parsed if parsed > 0.0 else None
+
+
+def _safety_arc_overrides(d: Mapping) -> Dict[str, Any]:
+    """Parse the ``safety_arc_*`` attributes; a bad one is refused, never ignored.
+
+    A limit that quietly fell back to "off" would let the robot reverse at
+    full speed with nobody the wiser.
+    """
+    out: Dict[str, Any] = {}
+    ranges = {
+        "safety_arc_deg": (0.0, 360.0, "0 to 360 degrees"),
+        "safety_arc_center_deg": (-180.0, 180.0, "-180 to 180 degrees"),
+        "safety_arc_outside_max_velocity": (0.0, math.inf, ">= 0 m/s"),
+    }
+    for key, (low, high, wanted) in ranges.items():
+        raw = d.get(key)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = math.nan
+        if (
+            isinstance(raw, bool)
+            or not math.isfinite(value)
+            or not low <= value <= high
+        ):
+            raise ValueError(f"{key} must be {wanted}, got {raw!r}")
+        out[key] = value
+    return out
 
 
 @dataclass(frozen=True)
@@ -483,7 +619,7 @@ def _dataclass_from_dict(
 def _merge_top_level_nav_tuning(d: Mapping) -> dict:
     """Build the ``builtin`` attribute dict: nested block wins over top-level."""
     merged = {key: d[key] for key in _TOP_LEVEL_NAV_TUNING_KEYS if key in d}
-    nested = d.get("builtin") or d.get("nav2") or {}
+    nested = d.get("builtin") or {}
     merged.update(dict(nested))
     return merged
 
@@ -528,8 +664,7 @@ class BuiltinNavConfig:
 
     Config attribute is ``builtin``. Common knobs ``xy_goal_tolerance`` and
     ``yaw_goal_tolerance`` may also be set at the navigation service top
-    level. The legacy attribute name ``nav2`` is still accepted in
-    ``NavConfig.from_dict`` for existing machine configs.
+    level.
     """
 
     # ``lazy_theta_star`` (default) or ``astar``.
@@ -565,6 +700,14 @@ class BuiltinNavConfig:
     max_goal_snap_m: float = 0.5
     # Final approach: cap linear speed within this distance of the goal.
     approach_dist_m: float = 0.35
+    # Stop and turn in place when the path ahead bears more than
+    # ``rotate_in_place_rad`` off the heading, and keep turning until it is
+    # under ``rotate_exit_rad``. Between the two the robot drives an arc. The
+    # defaults suit a base that can hold an arc. Lower both (say 0.26 and
+    # 0.09) for a base that turns slowly or tracks arcs badly, so it turns,
+    # drives straight and turns again.
+    rotate_in_place_rad: float = math.radians(60.0)
+    rotate_exit_rad: float = math.radians(25.0)
     # Post-process global plans (shortcut + resample) before following.
     # Coarser densify: cell-scale jogs feed pure-pursuit κ flicker on straights.
     smooth_path: bool = True
@@ -679,7 +822,13 @@ class BuiltinNavConfig:
             overrides["local_costmap_rate_hz"] = _positive_hz(
                 d["local_costmap_rate_hz"], "local_costmap_rate_hz"
             )
-        return _dataclass_from_dict(cls, d, overrides=overrides)
+        cfg = _dataclass_from_dict(cls, d, overrides=overrides)
+        if not 0.0 < cfg.rotate_exit_rad <= cfg.rotate_in_place_rad:
+            raise ValueError(
+                "builtin.rotate_exit_rad must be above 0 and no larger than "
+                "builtin.rotate_in_place_rad"
+            )
+        return cfg
 
 
 @dataclass
@@ -687,6 +836,67 @@ class Frames:
     map: str = "map"
     odom: str = "odom"
     base_link: str = "base_link"
+
+
+@dataclass(frozen=True)
+class MapSource:
+    """One ``maps`` entry: where map ``name`` comes from and where saves go.
+
+    ``source`` (``from``) is a map bundle, a folder or ``.tar.gz`` on the robot,
+    usually ``${packages.<name>}`` for a registry archive the machine lists
+    under ``packages``; it is copied in once (``src/nav/stores/bundle.py``).
+    ``target`` (``to``) is a registry package name, ``"<name>"`` in the
+    machine's organization or ``"<org-id>/<name>"``; each ``save_map`` of the
+    map uploads a new version of it (``src/nav/stores/publish.py``).
+    """
+
+    name: str
+    source: Optional[str] = None
+    target: Optional[str] = None
+
+
+def _parse_map_sources(raw: Any) -> List[MapSource]:
+    # Imported here: the nav package imports this module.
+    from .nav.naming import validate_name
+    from .nav.stores.registry import parse_package
+
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('\'maps\' must be a list of {"name", "from", "to"} objects')
+    out: List[MapSource] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"maps[{i}] must be an object with 'name' and 'from' or 'to'"
+            )
+        name = validate_name(str(item.get("name") or ""), "map")
+        if any(entry.name == name for entry in out):
+            raise ValueError(f"maps lists {name!r} twice")
+        unknown = sorted(set(item) - {"name", "from", "to"})
+        if unknown:
+            raise ValueError(f"maps[{i}] ({name}): unknown keys {unknown}")
+        source = str(item.get("from") or "").strip() or None
+        target = str(item.get("to") or "").strip() or None
+        if source is None and target is None:
+            raise ValueError(
+                f"maps[{i}] ({name}) needs 'from' (a bundle, e.g. "
+                f"\"${{packages.{name}-map}}\"), 'to' (a registry package name) or both"
+            )
+        if source is not None and source.startswith("${"):
+            raise ValueError(
+                f"maps[{i}] ({name}): {source} was not replaced; list that package "
+                "under the machine's 'packages'"
+            )
+        if target is not None:
+            if target.startswith("${"):
+                raise ValueError(
+                    f"maps[{i}] ({name}): 'to' is a package name such as "
+                    f'"{name}-map", not a ${{packages...}} folder'
+                )
+            parse_package(target)
+        out.append(MapSource(name=name, source=source, target=target))
+    return out
 
 
 @dataclass
@@ -735,6 +945,9 @@ class SlamConfig:
     slam_backend: str = SLAM_BACKEND_BUILTIN
     maps_dir: str = "/root/.viam/nav-stack/maps"
     active_map: Optional[str] = None
+    # Maps to copy in once from a bundle and/or save to a registry package
+    # (``MapSource``); a map that already exists on the robot is never copied over.
+    maps: List[MapSource] = field(default_factory=list)
     # Write ``<map>/last_pose.json`` while running; on localizing restart, seed
     # from it so GetPosition / odom tracking resume near where the module left
     # off (instead of waiting at origin for full-map global_localize).
@@ -753,6 +966,17 @@ class SlamConfig:
     # matching stays throttled separately (``match_period_s`` ≈ 0.3 s).
     scan_rate_hz: float = 10.0
     odom_rate_hz: float = 10.0
+    # Builtin SLAM reads the movement sensor in its own loop at this rate,
+    # apart from the SLAM tick, and sums the gyro between real readings. A
+    # slow tick (two big point clouds on a busy computer) then no longer
+    # stretches one turn-rate sample across half a second. 0 reads once per
+    # tick, as before.
+    odom_sample_hz: float = 20.0
+    # With a movement sensor that reports wheel speed: while the wheels say the
+    # robot is still and the gyro shows no real turn, hold the heading and
+    # learn the gyro's zero, then take that zero off every reading. A parked
+    # robot's heading otherwise creeps with the gyro's bias.
+    gyro_still_bias: bool = True
     sensor_read_timeout_s: float = 10.0
     # External-SLAM navigation (navigation-external) poll rates (unused by builtin
     # slam; retained for config compatibility).
@@ -771,6 +995,34 @@ class SlamConfig:
     # scans, and only paint scans that matched. Defaults on with
     # ``accel_only`` (no wheel speed); a sample with wheel speed never uses it.
     lidar_odometry: bool = False
+    # Builtin SLAM: take the robot's motion from registering each lidar frame
+    # against a rolling map of planes (``slam_builtin/plane_odom.py``), with
+    # the robot's own odometry as the starting guess. ``auto``: for 3D lidars
+    # (point clouds with height); ``on``: for 2D lidars too; ``off``: never.
+    plane_odometry: str = "auto"
+    # Level each 3D lidar's cloud by the robot's lean (roll and pitch from the
+    # movement sensor) before cutting the height band: a robot leaning 5
+    # degrees otherwise cuts the floor 2 m ahead into the band (an X2
+    # standing). 2D lidars and robots whose movement sensor reports no
+    # orientation are unaffected.
+    level_3d_clouds: bool = True
+    # A movement sensor whose accelerometer and gyro give the lean to level
+    # by, instead of the movement sensor's orientation: one on the lidar's own
+    # body (an AgiBot X2's ``imu-lidar``) when the odometry's orientation is
+    # another body's. ``lean_sensor_mount`` is its axes' (theta, pitch, roll)
+    # in base_link, radians; omitted, from the frame system.
+    lean_sensor: Optional[str] = None
+    lean_sensor_mount: Optional[Tuple[float, float, float]] = None
+    # How far either side of the odometry heading a mapping heading recovery
+    # may turn the pose. 180: the whole circle, for wheel yaw that can be tens
+    # of degrees off after a spin. Lower it for a narrow lidar on a robot with
+    # a good gyro: an AgiBot X2's 100-degree scan once fit a wall 120 degrees
+    # away and mapping never recovered.
+    heading_recover_max_deg: float = 180.0
+    # Ask polled lidars for when each cloud was measured (GetPointCloud
+    # ``extra.stamp``) and time scans by it instead of by the read. Drivers
+    # that do not stamp are unaffected.
+    lidar_capture_stamps: bool = True
     # Deprecated alias for ``imu_odom_mode=none``.
     heading_only_odom: bool = False
     # Scan-to-scan lidar odometry; Livox uses loose range-flow hints only.
@@ -900,6 +1152,8 @@ class SlamConfig:
     builtin_repair_max_s: float = 600.0
     # start_localizing / start_mapping on the map a repair is still working
     # on waits this long for it to land; past that the repair is cancelled.
+    # A repair whose own pace shows it cannot finish in this time is cancelled
+    # at once instead of after the wait.
     builtin_repair_switch_wait_s: float = 120.0
     # Allow mapping revisit / loop-closure corrections while the robot is
     # moving. Default on for continuous-scan backends (builtin); off when
@@ -915,6 +1169,10 @@ class SlamConfig:
     scan_max_age_s: float = 2.0
     # How body twist (vx forward, vy lateral) maps to the Viam base SetVelocity axes.
     base_velocity_convention: str = BASE_VELOCITY_VIAM
+    # Axes of the movement sensor's GetLinearVelocity when they differ from the
+    # base's (an AgiBot X2's leg odometry reports +x forward; its base drives on
+    # linear.y). Empty: the same as ``base_velocity_convention``.
+    movement_sensor_velocity_convention: str = ""
     map: MapSettings = field(default_factory=MapSettings)
     slam_params: Mapping = field(default_factory=dict)
     # Automatically run global_localize shortly after starting in localizing mode.
@@ -953,6 +1211,27 @@ class SlamConfig:
             "search_radius_m": 6.0,
         }
     )
+    # Lost filter (localizing mode only): a particle filter over the whole map
+    # that finds a robot with no pose, as it drives, and checks in the
+    # background when the scans stop fitting (slam_builtin/lost_filter.py).
+    lost_filter: bool = True
+    lost_filter_rate_hz: float = 10.0
+    # Localizing mode: track by a local fit of each scan to the walls from the
+    # pose odometry predicts; the grid search only proposes, and corrections
+    # stay within how far odometry can have drifted (slam_builtin/engine.py,
+    # scan_match.fine_fit). Off: the grid search's best score places the pose.
+    fine_match: bool = True
+    # With ``fine_match``: learn the scans' delay and the wheel odometry's
+    # scale from the fits while localizing, use them once two full turns'
+    # worth of good fits agree, and keep them in ``maps_dir`` for the next
+    # start (slam_builtin/calibration.py).
+    sensor_calibration: bool = True
+    # With ``fine_match``: weigh each fit against how far odometry can have
+    # drifted since the pose was last confirmed (a Kalman gain), instead of
+    # taking a fixed share of it, so a run of scans pulled one way by moved
+    # furniture or people cannot walk a confirmed pose off; large corrections
+    # far outside that uncertainty wait until it widens (slam_builtin/engine.py).
+    fine_kalman: bool = True
     # Periodic localization drift watchdog (localizing mode only). Runs a cheap
     # local scan-match on an interval and re-localizes when pose has drifted.
     periodic_relocalize: bool = True
@@ -1187,10 +1466,6 @@ class SlamConfig:
         slam_backend = str(
             d.get("slam_backend", SLAM_BACKEND_BUILTIN) or SLAM_BACKEND_BUILTIN
         )
-        if slam_backend in ("slam_toolbox", "toolbox"):
-            raise ValueError(
-                f"slam_backend={slam_backend!r} is no longer supported. {_REMOVED_BACKEND_HINT}"
-            )
         if slam_backend not in SLAM_BACKENDS:
             raise ValueError(
                 f"slam_backend must be {SLAM_BACKEND_BUILTIN!r}, got {slam_backend!r}"
@@ -1207,8 +1482,14 @@ class SlamConfig:
         # Normalize legacy ``mir`` to the canonical Y-forward name.
         if convention == BASE_VELOCITY_MIR:
             convention = BASE_VELOCITY_VIAM
-        if convention == BASE_VELOCITY_ROS:
-            convention = BASE_VELOCITY_X_FORWARD
+        sensor_convention = str(d.get("movement_sensor_velocity_convention") or "")
+        if sensor_convention and sensor_convention not in BASE_VELOCITY_CONVENTIONS:
+            raise ValueError(
+                "movement_sensor_velocity_convention must be one of "
+                f"{sorted(BASE_VELOCITY_CONVENTIONS)}"
+            )
+        if sensor_convention == BASE_VELOCITY_MIR:
+            sensor_convention = BASE_VELOCITY_VIAM
         # Prefer slam-level convention for the sim world when not overridden in sim{}.
         if "base_velocity_convention" not in (d.get("sim") or {}):
             sim = SimConfig(
@@ -1240,10 +1521,9 @@ class SlamConfig:
         heading_only_odom = bool(d.get("heading_only_odom", False))
         if heading_only_odom:
             imu_odom_mode = IMU_ODOM_NONE
-        # Prefer ``map``; accept legacy ``slam_toolbox`` block from older configs.
         # Top-level ``resolution`` / ``max_laser_range`` fill in when the nested
         # block omits them (nested wins on conflict).
-        stb_raw = dict(d.get("map") or d.get("slam_toolbox") or {})
+        stb_raw = dict(d.get("map") or {})
         for key in ("resolution", "max_laser_range"):
             if key in d and key not in stb_raw:
                 stb_raw[key] = d[key]
@@ -1389,6 +1669,7 @@ class SlamConfig:
             "mode": mode,
             "slam_backend": slam_backend,
             "active_map": d.get("active_map"),
+            "maps": _parse_map_sources(d.get("maps")),
             "frames": Frames(
                 map=frames_d.get("map", frames_default.map),
                 odom=frames_d.get("odom", frames_default.odom),
@@ -1399,6 +1680,14 @@ class SlamConfig:
             "lidar_odometry": bool(
                 d.get("lidar_odometry", imu_odom_mode == IMU_ODOM_ACCEL_ONLY)
             ),
+            "plane_odometry": _plane_odometry_mode(d.get("plane_odometry", "auto")),
+            "level_3d_clouds": bool(d.get("level_3d_clouds", True)),
+            "lean_sensor": str(d.get("lean_sensor") or "") or None,
+            "lean_sensor_mount": _lean_sensor_mount(d.get("lean_sensor_mount")),
+            "heading_recover_max_deg": _heading_recover_max_deg(
+                d.get("heading_recover_max_deg", 180.0)
+            ),
+            "lidar_capture_stamps": bool(d.get("lidar_capture_stamps", True)),
             "heading_only_odom": heading_only_odom,
             "lidar_odom_enabled": lidar_odom_enabled,
             "lidar_odom_range_flow_only": lidar_odom_range_flow_only,
@@ -1411,6 +1700,7 @@ class SlamConfig:
             "map_health_auto_heal": map_health_auto_heal,
             "map_health_auto_clear": map_health_auto_clear,
             "base_velocity_convention": convention,
+            "movement_sensor_velocity_convention": sensor_convention,
             "map": MapSettings.from_dict(stb_raw),
             "slam_params": slam_params_raw,
             # Sim seeds SLAM pose from sim.seed_*; startup global_localize is
@@ -1430,6 +1720,13 @@ class SlamConfig:
             overrides["scan_rate_hz"] = _positive_hz(d["scan_rate_hz"], "scan_rate_hz")
         if "odom_rate_hz" in d:
             overrides["odom_rate_hz"] = _positive_hz(d["odom_rate_hz"], "odom_rate_hz")
+        if "gyro_still_bias" in d:
+            overrides["gyro_still_bias"] = bool(d["gyro_still_bias"])
+        if "odom_sample_hz" in d:
+            sample_hz = float(d["odom_sample_hz"])
+            if not 0.0 <= sample_hz <= 100.0:
+                raise ValueError("odom_sample_hz must be 0 (off) to 100")
+            overrides["odom_sample_hz"] = sample_hz
         if "mapping_revisit_slice_bands" in d:
             overrides["mapping_revisit_slice_bands"] = [
                 [float(pair[0]), float(pair[1])]
@@ -1475,6 +1772,8 @@ class SlamConfig:
             deps.append(self.movement_sensor)
         if self.heading_sensor:
             deps.append(self.heading_sensor)
+        if self.lean_sensor and self.lean_sensor not in deps:
+            deps.append(self.lean_sensor)
         return deps
 
     def uses_sim(self) -> bool:
@@ -1509,6 +1808,10 @@ class NavConfig:
     slam_service: str
     base: str
     kinematics: str = DIFFERENTIAL
+    # Car-like bases only: tightest turn the base can drive (metres, measured
+    # at the base origin). Set a little above the mechanical minimum so the
+    # driver never saturates its steering. None for differential / omni.
+    min_turning_radius_m: Optional[float] = None
     robot_radius: float = 0.22  # meters
     # Rectangular footprint (metres, optional). A single ``robot_radius`` has to
     # cover both driving and spinning, so it must be the half-diagonal — which
@@ -1525,13 +1828,35 @@ class NavConfig:
     # Forward/backward speed cap (m/s), along the base's forward axis — Viam
     # ``linear.y`` on a Y-forward base. Legacy key: ``max_vel_x``.
     max_linear_velocity: float = 0.6
-    max_vel_y: float = 0.0  # m/s (omni only)
+    # Sideways speed cap (m/s) for a ``crab`` or ``omni`` base. Unset, it is
+    # half of ``max_linear_velocity``. A ``differential`` base never slides.
+    max_vel_y: float = 0.0
+    # A ``crab`` or ``omni`` base slides, holding its heading, through the
+    # last ``slide_max_m`` of a path instead of turning toward it: a goal
+    # beside or just behind the robot is reached without turning twice, and
+    # a goal pose is parked on precisely. 0 turns sliding off.
+    slide_max_m: float = 1.0
     max_vel_theta: float = 1.5  # rad/s
+    # A certified safety sensor covers an arc of travel directions this wide
+    # (degrees), centered ``safety_arc_center_deg`` from straight ahead
+    # (positive to the left). Any point of the body, arms included, that moves
+    # in a direction outside the arc is held to
+    # ``safety_arc_outside_max_velocity`` (m/s): reversing, sliding sideways
+    # and the corners' swing in a turn (``nav/motion/safety_arc``). Unset, there
+    # is no such limit; ``0`` means no direction is covered.
+    safety_arc_deg: Optional[float] = None
+    safety_arc_center_deg: float = 0.0
+    safety_arc_outside_max_velocity: float = 0.3
     acc_lim_x: float = 1.0
     acc_lim_theta: float = 2.0
     # Soft-inflation band width *past* the hard clearance (additive).
     inflation_margin_m: Optional[float] = None
-    cmd_vel_timeout: float = 2.0  # seconds (watchdog)
+    # Stop the base when the control loop has sent nothing for this long while
+    # the robot moves (seconds; 0 turns it off). Viam bases keep the last
+    # command, so a stalled tick otherwise leaves the robot driving blind.
+    # 1.0 s, not 0.5: on G2-Genie, whose SLAM shares the process, nav's loop
+    # goes up to 0.67 s between commands in ordinary driving.
+    cmd_vel_timeout: float = 1.0
     # Builtin nav control rate (Hz). Local costmap refreshes separately via
     # ``builtin.local_costmap_rate_hz`` (default 10) so follower ticks stay cheap.
     control_rate_hz: float = 10.0
@@ -1551,7 +1876,7 @@ class NavConfig:
     simple_stop_distance: float = 0.4  # meters: stop forward + turn away inside this
     simple_slow_distance: float = 1.0  # meters: scale speed down inside this
     # Max scan age (s) still trusted for avoidance. Larger tolerates slower MiR
-    # rosbridge lidar reads; too small makes avoidance fail closed (no drive).
+    # lidar reads; too small makes avoidance fail closed (no drive).
     simple_scan_max_age: float = 2.0
     # Optional stiction floors (m/s and rad/s) for simple go_to_* motion only.
     min_cmd_vel_x: float = 0.0
@@ -1565,11 +1890,13 @@ class NavConfig:
         kinematics = d.get("kinematics", DIFFERENTIAL)
         if kinematics not in KINEMATICS:
             raise ValueError(f"kinematics must be one of {sorted(KINEMATICS)}")
-        backend = str(d.get("nav_backend", NAV_BACKEND_BUILTIN) or NAV_BACKEND_BUILTIN)
-        if backend in ("nav2", "ros"):
+        min_turn = _optional_positive(d.get("min_turning_radius_m"))
+        if kinematics == ACKERMANN and min_turn is None:
             raise ValueError(
-                f"nav_backend={backend!r} is no longer supported. {_REMOVED_BACKEND_HINT}"
+                "kinematics 'ackermann' needs min_turning_radius_m > 0, got "
+                f"{d.get('min_turning_radius_m')!r}"
             )
+        backend = str(d.get("nav_backend", NAV_BACKEND_BUILTIN) or NAV_BACKEND_BUILTIN)
         if backend not in NAV_BACKENDS:
             raise ValueError(
                 f"nav_backend must be {NAV_BACKEND_BUILTIN!r}, got {backend!r}"
@@ -1580,12 +1907,12 @@ class NavConfig:
             "slam_service": d["slam_service"],
             "base": d["base"],
             "kinematics": kinematics,
+            "min_turning_radius_m": min_turn if kinematics == ACKERMANN else None,
             "footprint_length_m": footprint.length_m,
             "footprint_width_m": footprint.width_m,
             "robot_radius": footprint_robot_radius(footprint, defs["robot_radius"]),
             "inflation_margin_m": _optional_positive(d.get("inflation_margin_m")),
             "nav_backend": backend,
-            # Prefer ``builtin``; accept legacy ``nav2`` block from older configs.
             # Top-level goal tolerances fill in when the nested block omits them
             # (nested wins on conflict).
             "builtin": BuiltinNavConfig.from_dict(_merge_top_level_nav_tuning(d)),
@@ -1635,7 +1962,40 @@ class NavConfig:
                 "inflation_radius is removed; use clearance_m (hard buffer past "
                 "the body) and inflation_margin_m (optional soft band past that)"
             )
+        for key in ("max_vel_y", "slide_max_m"):
+            if key in d:
+                value = float(d[key])
+                if not math.isfinite(value) or value < 0.0:
+                    raise ValueError(f"{key} must be >= 0, got {d[key]!r}")
+                overrides[key] = value
+        if kinematics in SIDEWAYS_KINEMATICS and overrides.get("max_vel_y", 0.0) <= 0.0:
+            overrides["max_vel_y"] = 0.5 * float(overrides["max_linear_velocity"])
+        if "cmd_vel_timeout" in d:
+            timeout = float(d["cmd_vel_timeout"])
+            if not math.isfinite(timeout) or timeout < 0.0:
+                raise ValueError(
+                    f"cmd_vel_timeout must be >= 0 seconds (0 turns it off), "
+                    f"got {d['cmd_vel_timeout']!r}"
+                )
+            overrides["cmd_vel_timeout"] = timeout
+        overrides.update(_safety_arc_overrides(d))
         return _dataclass_from_dict(cls, d, overrides=overrides)
+
+    def moves_sideways(self) -> bool:
+        """Whether nav may command this base sideways (``crab`` or ``omni``)."""
+        return self.kinematics in SIDEWAYS_KINEMATICS and self.max_vel_y > 0.0
+
+    def safety_arc(self):
+        """The safety sensor's arc and the limit outside it; None when not set."""
+        if self.safety_arc_deg is None:
+            return None
+        from .nav.motion.safety_arc import SafetyArc
+
+        return SafetyArc(
+            width_deg=float(self.safety_arc_deg),
+            center_deg=float(self.safety_arc_center_deg),
+            outside_max_mps=float(self.safety_arc_outside_max_velocity),
+        )
 
     def inscribed_radius_m(self) -> float:
         """Body half-width (or ``robot_radius``): the physical driving radius."""
@@ -1806,3 +2166,109 @@ class NavCameraConfig:
         # Depend on the navigation service so Viam constructs it (and registers
         # its viz store) before this camera.
         return [self.navigation]
+
+
+@dataclass
+class ExploreConfig:
+    """Config for ``viam-labs:nav-stack:explore``.
+
+    Autonomous mapping drive: sends the navigation service to frontiers of the
+    live SLAM grid until none are reachable (or ``start``'s optional
+    ``duration_s`` runs out), then saves the map and returns home.
+    """
+
+    slam_service: str
+    navigation_service: str
+    base: str
+    max_linear_mps: float = 0.4
+    home_tolerance_m: float = 0.5
+    # Frontiers shorter than this are ignored (map speckle, gaps under furniture).
+    min_frontier_m: float = 0.5
+
+    @classmethod
+    def from_dict(cls, d: Mapping) -> "ExploreConfig":
+        names = {}
+        for key in ("slam_service", "navigation_service", "base"):
+            value = d.get(key)
+            if not value:
+                raise ValueError(f"explore config requires {key!r}")
+            names[key] = str(value)
+        return cls(
+            **names,
+            max_linear_mps=float(d.get("max_linear_mps", 0.4)),
+            home_tolerance_m=float(d.get("home_tolerance_m", 0.5)),
+            min_frontier_m=float(d.get("min_frontier_m", 0.5)),
+        )
+
+    def required_dependencies(self) -> List[str]:
+        return [self.slam_service, self.navigation_service, self.base]
+
+
+@dataclass
+class ExploreViewConfig:
+    """Config for ``viam-labs:nav-stack:explore-view``.
+
+    Wraps the ``nav-camera`` render and stamps an exploration-status HUD on top
+    (phase, elapsed/remaining, map coverage, keyframe count, leg counters).
+    Reads the nav viz bridge keyed by ``navigation`` and queries the explore
+    service named by ``explore`` via ``do_command({"command": "status"})``.
+    """
+
+    navigation: str
+    explore: str
+    max_dim: int = 700
+    plan_history_len: int = 8
+    robot_radius_m: float = 0.22
+    show_global_plan: bool = True
+    show_local_plan: bool = True
+    show_pose: bool = True
+    show_footprint: bool = True
+    show_goal: bool = True
+    show_history: bool = True
+    window_mode: str = "full"
+    window_size_m: float = 6.0
+    window_min_x: Optional[float] = None
+    window_min_y: Optional[float] = None
+    window_max_x: Optional[float] = None
+    window_max_y: Optional[float] = None
+    # Max wait on the explore status DoCommand before falling back to a
+    # stats-less render. Keeps the camera stream snappy if explore is wedged.
+    status_timeout_s: float = 0.5
+
+    @classmethod
+    def from_dict(cls, d: Mapping) -> "ExploreViewConfig":
+        def _optf(k: str) -> Optional[float]:
+            v = d.get(k)
+            return None if v is None else float(v)
+
+        navigation = d.get("navigation")
+        explore = d.get("explore")
+        if not navigation:
+            raise ValueError("explore-view config requires 'navigation'")
+        if not explore:
+            raise ValueError("explore-view config requires 'explore'")
+        return cls(
+            navigation=str(navigation),
+            explore=str(explore),
+            max_dim=int(d.get("max_dim", 700)),
+            plan_history_len=int(d.get("plan_history_len", 8)),
+            robot_radius_m=float(d.get("robot_radius_m", 0.22)),
+            show_global_plan=bool(d.get("show_global_plan", True)),
+            show_local_plan=bool(d.get("show_local_plan", True)),
+            show_pose=bool(d.get("show_pose", True)),
+            show_footprint=bool(d.get("show_footprint", True)),
+            show_goal=bool(d.get("show_goal", True)),
+            show_history=bool(d.get("show_history", True)),
+            window_mode=str(d.get("window_mode", "full")).lower(),
+            window_size_m=float(d.get("window_size_m", 6.0)),
+            window_min_x=_optf("window_min_x"),
+            window_min_y=_optf("window_min_y"),
+            window_max_x=_optf("window_max_x"),
+            window_max_y=_optf("window_max_y"),
+            status_timeout_s=float(d.get("status_timeout_s", 0.5)),
+        )
+
+    def required_dependencies(self) -> List[str]:
+        # The navigation service supplies the viz bridge; the explore service
+        # supplies the status DoCommand. Both must be constructed first.
+        return [self.navigation, self.explore]

@@ -26,7 +26,12 @@ integrating acceleration (drifts quadratically), which is unusable as odometry.
 
 * ``viam`` / ``mir``: keep Y-forward (``vy`` = forward, ``vx`` = right). Do **not**
   apply the body X/Y swap.
-* ``x_forward`` / ``ros``: keep X-forward (``vx`` = forward, ``vy`` = left).
+* ``x_forward``: keep X-forward (``vx`` = forward, ``vy`` = left).
+
+A sensor whose own axes differ (``sensor_velocity_convention``, e.g. an AgiBot
+X2's +x-forward leg odometry on a base that drives on ``linear.y``) has its
+twist turned into ``velocity_convention`` axes here, so nothing downstream
+needs to know.
 
 When linear velocity is available but ``trust_pose`` is off, this reader
 dead-reckons an odom ``pose`` from twist (so ``has_pose`` is true for
@@ -44,8 +49,13 @@ from typing import Any, Dict, Mapping, Optional
 
 from viam.components.movement_sensor import MovementSensor
 
-from ..config import BASE_VELOCITY_VIAM, BASE_VELOCITY_Y_FORWARD
+from ..config import (
+    BASE_VELOCITY_VIAM,
+    BASE_VELOCITY_Y_FORWARD,
+    twist_between_conventions,
+)
 from ..geom import conversions as conv
+from .still_gyro import StillGyro
 
 
 @dataclass(frozen=True)
@@ -71,8 +81,18 @@ class TypedOdomConfig:
     # (y, x) map-frame overload when read.
     trust_pose: bool = False
     # How GetLinearVelocity is framed. ``viam`` / ``mir``: +y is forward (Tracer,
-    # rdk:builtin:wheeled). ``ros``: +x is forward.
+    # rdk:builtin:wheeled). ``x_forward``: +x is forward.
     velocity_convention: str = BASE_VELOCITY_VIAM
+    # How the sensor itself frames GetLinearVelocity, when that differs from
+    # ``velocity_convention``; readings are turned into ``velocity_convention``.
+    # Empty: the same.
+    sensor_velocity_convention: str = ""
+    # With wheel speed: hold the heading and learn the gyro's zero while the
+    # wheels say the robot is still (still_gyro.py).
+    still_gyro: bool = True
+    # Read the orientation for the robot's lean (roll, pitch) even when nothing
+    # else needs it. ``TypedMovementSensorOdom.want_lean`` turns it on later.
+    read_lean: bool = False
 
 
 @dataclass
@@ -122,6 +142,26 @@ class TypedMovementSensorOdom:
         self._integ_last_twist: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self.last_gap_s: float = 0.0
         self.gap_hold_events: int = 0
+        self.still_gyro: Optional[StillGyro] = (
+            StillGyro() if self._cfg.still_gyro else None
+        )
+        self._read_lean = bool(self._cfg.read_lean)
+        sensor_axes = self._cfg.sensor_velocity_convention
+        self._remap_from = (
+            sensor_axes
+            if sensor_axes
+            and (sensor_axes in BASE_VELOCITY_Y_FORWARD)
+            != (self._cfg.velocity_convention in BASE_VELOCITY_Y_FORWARD)
+            else None
+        )
+
+    def want_lean(self) -> None:
+        """Read the orientation from now on, for the robot's lean.
+
+        SLAM calls this when it first sees a 3D cloud it may level, so a robot
+        with only 2D lidars makes no extra call.
+        """
+        self._read_lean = True
 
     # Beyond this gap the held velocity is no longer trusted (robot may have
     # been stopped by a command that landed after our last sample).
@@ -199,10 +239,13 @@ class TypedMovementSensorOdom:
             and p.linear_acceleration_supported
             and not use_lv  # never double-integrate accel on top of wheel twist
         )
-        # Orientation is needed to remove gravity from accel, to snap heading, or
-        # to orient a trusted pose.
+        # Orientation is needed to remove gravity from accel, to snap heading, to
+        # orient a trusted pose, or for the lean that levels 3D clouds.
         need_orientation = p.orientation_supported and (
-            use_accel or cfg.snap_heading or (cfg.trust_pose and p.position_supported)
+            use_accel
+            or cfg.snap_heading
+            or (cfg.trust_pose and p.position_supported)
+            or self._read_lean
         )
 
         # Fire every needed typed getter concurrently (one round-trip).
@@ -243,10 +286,22 @@ class TypedMovementSensorOdom:
             ly = float(getattr(lv, "y", 0.0) or 0.0)
             lz = float(getattr(lv, "z", 0.0) or 0.0)
             raw_lv = (lx, ly, lz)
-            # Keep sensor-native axes. Body-frame conversion belongs at the
-            # drive/publish boundary, not here (builtin probe expects viam
-            # forward on vy).
+            # Keep the base's axes (``velocity_convention``). Body-frame
+            # conversion belongs at the drive/publish boundary, not here
+            # (builtin probe expects viam forward on vy).
             vx, vy = lx, ly
+            if self._remap_from is not None:
+                vx, vy = twist_between_conventions(
+                    lx, ly, self._remap_from, cfg.velocity_convention
+                )
+                remapped = True
+
+        # One timestamp per reading, for the gyro zero and the integration.
+        now = self._clock() if use_lv else None
+        if use_lv and self.still_gyro is not None and "av" in results:
+            # Wheel speed says whether the robot is still: hold the heading
+            # then, and take the learned gyro zero off every reading.
+            vtheta = self.still_gyro.correct(vtheta, vx, vy, now)
 
         rpy = None
         if "orient" in results:
@@ -273,7 +328,7 @@ class TypedMovementSensorOdom:
         elif use_lv:
             # Velocity-only wheeled sensors: build odom pose from twist so
             # sensor_probe.has_pose / absolute-odom predict both work.
-            pose = self._integrate_twist_pose(vx, vy, vtheta, self._clock())
+            pose = self._integrate_twist_pose(vx, vy, vtheta, now)
 
         self.last_debug = TypedOdomDebug(
             source="typed",
@@ -289,7 +344,16 @@ class TypedMovementSensorOdom:
         )
 
         return conv.OdomReading(
-            vx, vy, vtheta, pose=pose, heading_rad=heading_rad, ax=ax, ay=ay
+            vx,
+            vy,
+            vtheta,
+            pose=pose,
+            heading_rad=heading_rad,
+            ax=ax,
+            ay=ay,
+            # The lean, wherever the orientation was read.
+            roll=None if rpy is None else float(rpy[0]),
+            pitch=None if rpy is None else float(rpy[1]),
         )
 
     def sync_heading(self, heading_rad: float) -> None:
@@ -316,10 +380,13 @@ class TypedMovementSensorOdom:
             "remapped": d.remapped,
             "last_sample_gap_s": round(self.last_gap_s, 3),
             "gap_hold_events": self.gap_hold_events,
+            "gyro": None if self.still_gyro is None else self.still_gyro.debug(),
         }
 
 
-async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, Any]]:
+async def read_typed_heading(
+    sensor, props: Any = None
+) -> tuple[Optional[float], str, Dict[str, Any]]:
     """Read yaw (rad) from a MovementSensor via typed getters.
 
     Matches ``viam-modules/wit-motion``: the Wit 0x53 angle packet is Z-Y-X
@@ -328,19 +395,34 @@ async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, An
     use ``GetOrientation``; for a near-vertical axis, yaw is the OrientationVector
     ``theta`` (rotation about +Z), not an axis-component atan2.
 
+    ``props`` is the sensor's ``get_properties()`` if the caller has it cached;
+    otherwise it is fetched here. ``GetOrientation`` and ``GetReadings`` are
+    asked at the same time: on a sensor whose every call is slow (TF lookups)
+    reading them one after the other doubled the time a heading took.
+
     Returns ``(yaw_rad, source, debug)``.
     """
     debug: Dict[str, Any] = {}
 
-    # Always capture GetOrientation raw OV for sensor_probe diagnosis.
-    orient = None
-    try:
-        props = await sensor.get_properties()
-    except Exception:  # noqa: BLE001
-        props = None
-    if props is not None and getattr(props, "orientation_supported", False):
+    if props is None:
         try:
-            orient = await sensor.get_orientation()
+            props = await sensor.get_properties()
+        except Exception:  # noqa: BLE001
+            props = None
+    want_orientation = props is not None and getattr(
+        props, "orientation_supported", False
+    )
+    calls = [sensor.get_readings()]
+    if want_orientation:
+        # Always capture GetOrientation raw OV for sensor_probe diagnosis.
+        calls.append(sensor.get_orientation())
+    results = await asyncio.gather(*calls, return_exceptions=True)
+    readings = results[0]
+    if want_orientation:
+        orient = results[1]
+        try:
+            if isinstance(orient, BaseException):
+                raise orient
             _yaw_ov, meta = conv.yaw_rad_from_viam_orientation(orient)
             debug["orientation"] = {
                 "o_x": meta["o_x"],
@@ -352,34 +434,36 @@ async def read_typed_heading(sensor) -> tuple[Optional[float], str, Dict[str, An
                 "yaw_from_ov_deg": round(meta["yaw_deg"], 3),
             }
             debug["yaw_from_ov_rad"] = _yaw_ov
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             debug["orientation_error"] = repr(exc)
 
     # Native AHRS euler (Wit 0x53 / wit-motion EulerAngles.Yaw).
-    try:
-        readings = await sensor.get_readings()
-        orient_block = (
-            readings.get("orientation") if isinstance(readings, Mapping) else None
-        )
-        if isinstance(orient_block, Mapping) and "yaw" in orient_block:
-            yaw = float(orient_block["yaw"])
-            debug["native_yaw_rad"] = yaw
-            debug["native_yaw_deg"] = round(math.degrees(yaw), 3)
-            if "roll" in orient_block:
-                debug["native_roll_deg"] = round(
-                    math.degrees(float(orient_block["roll"])), 3
-                )
-            if "pitch" in orient_block:
-                debug["native_pitch_deg"] = round(
-                    math.degrees(float(orient_block["pitch"])), 3
-                )
-            return yaw, "orientation_euler", debug
-        parsed = conv.parse_heading_sensor_readings(readings)
-        if parsed is not None:
-            debug["readings_yaw_deg"] = round(math.degrees(parsed), 3)
-            return float(parsed), "readings", debug
-    except Exception:  # noqa: BLE001
-        pass
+    if not isinstance(readings, BaseException):
+        try:
+            orient_block = (
+                readings.get("orientation") if isinstance(readings, Mapping) else None
+            )
+            if isinstance(orient_block, Mapping) and "yaw" in orient_block:
+                yaw = float(orient_block["yaw"])
+                debug["native_yaw_rad"] = yaw
+                debug["native_yaw_deg"] = round(math.degrees(yaw), 3)
+                if "roll" in orient_block:
+                    debug["native_roll_deg"] = round(
+                        math.degrees(float(orient_block["roll"])), 3
+                    )
+                if "pitch" in orient_block:
+                    debug["native_pitch_deg"] = round(
+                        math.degrees(float(orient_block["pitch"])), 3
+                    )
+                return yaw, "orientation_euler", debug
+            parsed = conv.parse_heading_sensor_readings(readings)
+            if parsed is not None:
+                debug["readings_yaw_deg"] = round(math.degrees(parsed), 3)
+                return float(parsed), "readings", debug
+        except Exception:  # noqa: BLE001
+            pass
 
     if "yaw_from_ov_rad" in debug:
         return float(debug["yaw_from_ov_rad"]), "orientation", debug

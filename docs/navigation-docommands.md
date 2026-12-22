@@ -59,7 +59,7 @@ Renaming a location (`update_location` + `new_name`) rewrites matching waypoints
 
 ## Routes & waypoints (CRUD)
 
-A **route** is an ordered series of **waypoints**. Each waypoint is a **location name** on the same map (pose comes from the location store). Persisted per map as `routes.json`.
+A **route** is an ordered series of **waypoints**. Each waypoint is a **location name** on the same map (pose comes from the location store). Kept in the map's `metadata.json` with its locations and zones.
 
 Returned route shape (poses resolved when the location exists):
 
@@ -260,6 +260,8 @@ Direct map-frame approach without full builtin planning (useful for short hops /
 
 With `wait: false`, starts a background task and returns `{ "status": "navigating", ... }` immediately.
 
+On car-like (`ackermann`) bases these stop at the position without aligning heading, and can circle until the timeout if the goal is inside the turning circle; use the navigation service for those cases.
+
 ---
 
 ## Suspend / resume
@@ -303,8 +305,8 @@ Probes the SetVelocity path without navigating.
 
 | Arg                                 | Notes                                             |
 | ----------------------------------- | ------------------------------------------------- |
-| `vx` / `body_vx_mps` / `ros_vx_mps` | Body forward m/s (default `0`)                    |
-| `vy` / `body_vy_mps`                | Body lateral m/s                                  |
+| `vx` / `body_vx_mps`                | Body forward m/s (default `0`)                    |
+| `vy` / `body_vy_mps`                | Body sideways m/s, positive to the left           |
 | `vtheta` / `body_vtheta_rad_s`      | Body yaw rate rad/s                               |
 | `angular_z_deg_s`                   | Alt yaw input in deg/s (used if `vtheta` omitted) |
 | `duration_s`                        | Clamped to `[0.1, 5.0]` (default `1.5`)           |

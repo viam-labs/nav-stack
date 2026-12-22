@@ -30,7 +30,7 @@ from src.semantic.types import Detection, PatchToken
 from src.slam_builtin.engine import BuiltinSlamEngine
 
 from .features import FrameFeatures
-from .lilocbench import LilocSequence
+from .lilocbench import LIDAR3D, LilocSequence
 
 # The loop-closure worker wakes at least this often.
 LOOP_WORKER_PERIOD_S = 1.0
@@ -65,8 +65,10 @@ class ReplaySensors:
     def __init__(self, seq: LilocSequence, clock: ReplayClock) -> None:
         self._seq, self._clock = seq, clock
         self._odom_t, self._odom_pose, self._odom_twist = seq.odometry()
+        self._odom_yaw_sum = _gyro_sum(self._odom_t, self._odom_twist[:, 2])
         self._scan: Optional[conv.LaserScan2D] = None
         self._scan_taken = float("nan")
+        self.odom_taken = float("nan")
 
     def get_scan(self, max_age_s: float = 2.0, *, fresh: bool = False):
         del fresh
@@ -79,6 +81,13 @@ class ReplaySensors:
             self._scan, self._scan_taken = scan, taken
         return self._scan
 
+    def mapping_frames(self) -> list:
+        """The 3D lidar's scan, for the engine's per-height maps; none for 2D lidars."""
+        scan = self._scan
+        if scan is None or getattr(scan, "cloud_xyz", None) is None:
+            return []
+        return [(LIDAR3D, scan)]
+
     def scan_captured_at(self) -> float:
         return self._clock.of(self._scan_taken)
 
@@ -87,14 +96,40 @@ class ReplaySensors:
         i = int(np.searchsorted(self._odom_t, stamp, side="right")) - 1
         if i < 0:
             return None
+        # When the sample the engine is given was taken: the pose it then
+        # publishes describes the robot at that moment, not at the tick.
+        self.odom_taken = float(self._odom_t[i])
         x, y, yaw = self._odom_pose[i]
         vx, vy, wz = self._odom_twist[i]
+        # The robot's lean, where the run has its IMU's (IILABS 3D).
+        tilt_fn = getattr(self._seq, "tilt", None)
+        tilt = tilt_fn(self.odom_taken) if callable(tilt_fn) else None
         return conv.OdomReading(
             float(vx),
             float(vy),
             float(wz),
             pose=conv.Pose2D(float(x), float(y), float(yaw)),
+            roll=None if tilt is None else tilt[0],
+            pitch=None if tilt is None else tilt[1],
+            yaw_integrated=float(self._odom_yaw_sum[i]),
         )
+
+
+def _gyro_sum(stamps: np.ndarray, wz: np.ndarray) -> np.ndarray:
+    """The turn rate summed over the readings, as the robot's odometry sampler sums it.
+
+    ``BuiltinSensors._record_sample``: a trapezoid between each two readings,
+    over at most ``_SAMPLE_MAX_INTEGRATE_S``. The engine checks each odometry
+    step's turn against this sum, so a fast real turn is not refused as a jump.
+    """
+    from src.slam_builtin.io_sensors import BuiltinSensors
+
+    cap = float(BuiltinSensors._SAMPLE_MAX_INTEGRATE_S)  # noqa: SLF001
+    out = np.zeros(len(stamps))
+    if len(stamps) > 1:
+        span = np.minimum(np.maximum(np.diff(stamps), 0.0), cap)
+        out[1:] = np.cumsum(0.5 * (wz[1:] + wz[:-1]) * span)
+    return out
 
 
 def align_se2(
@@ -253,6 +288,14 @@ def _slam_config(
     return SlamConfig.from_dict(cfg)
 
 
+def follow_config(seq, cfg: SlamConfig) -> None:
+    """Make ``seq``'s scans as the stack would under ``cfg`` (3D clouds leveled or not)."""
+    level = bool(getattr(cfg, "level_3d_clouds", True))
+    if getattr(seq, "level_clouds", True) != level:
+        seq.level_clouds = level
+        seq._scan3d_made = None
+
+
 class CachedWorker:
     """Runs the vision worker on dataset frames without repeating inference.
 
@@ -344,6 +387,7 @@ def replay_mapping(
 
     with tempfile.TemporaryDirectory(prefix="nav-replay-") as tmp, clock:
         cfg = _slam_config(Path(tmp), vision=vision, extra=config)
+        follow_config(seq, cfg)
         store = MapStore(tmp)
         handle = store.get_or_create_map("replay")
         store.set_active_map("replay")

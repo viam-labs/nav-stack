@@ -1,4 +1,4 @@
-"""Footprint collision guard (Nav2 RPP / DWB-style) for a rectangular base.
+"""Footprint collision guard for a rectangular base.
 
 The last stage of every control tick. Given the nominal twist (pursuit or
 DWA), project the *oriented rectangle* along the commanded arc against the
@@ -13,9 +13,21 @@ actual obstacles — live lidar returns plus lethal cells of the local costmap
 
 It never reverses: backing up is a supervisor recovery, not a reflex.
 
+A base that moves sideways (``crab`` / ``omni``) has its slides checked the
+same way: the rectangle is swept along the sideways or diagonal line, speed
+is regulated by the free distance along it, and a slide with no room stops.
+
 Obstacles are checked as points against the padded rectangle, so a 0.85 m
 doorway is passable for a 0.59 m wide robot as long as the body actually
 clears the jambs — no circular approximation of a rectangle.
+
+The body is more than the base when something reaches past it: an arm held
+out in front, a gripper, a mast. Those come from ``robot_body`` as parts, a
+rectangle each in the base frame, read again whenever the joints move. They
+are swept with the base, so the robot does not drive its arm into a wall or a
+person, nor turn it through one. A point inside the base is the robot seeing
+itself; a point inside a part may be real (under the arm, or in the corner of
+its rectangle), so it may be left but not gone deeper into.
 """
 
 from __future__ import annotations
@@ -26,6 +38,7 @@ from typing import Optional, Tuple
 
 import numpy as np
 
+from ... import native
 from ...geom import conversions as conv
 from ..motion.base_envelope import (
     ANG_EPS_RAD_S as BASE_ANG_EPS_RAD_S,
@@ -39,6 +52,11 @@ from ..motion.base_envelope import (
 )
 from ..planning.costmap import LETHAL
 from ..types import Pose2D
+from .maneuver import ManeuverRunner
+
+# How much closer the body may get to a point it is already within
+# ``min_gap_m`` of (numerical slack only).
+TOUCHING_SLACK_M = 0.002
 
 
 @dataclass(frozen=True)
@@ -74,15 +92,25 @@ class GuardConfig:
     # Defaults come from ``base_envelope`` so every layer agrees.
     base_spin_vx_floor: float = 0.125  # CRAWL_FLOOR_MPS
     base_spin_w_cap: float = 0.25  # SPIN_W_CAP_RAD_S
+    # Car-like base: tightest drivable arc. None = can turn in place.
+    min_turn_radius_m: Optional[float] = None
+    # Goal tolerances for a reach-pose (parking) maneuver.
+    goal_xy_tol_m: float = 0.1
+    goal_yaw_tol_rad: float = math.radians(10.0)
+    # The base can slide sideways (``crab`` / ``omni``): the maneuver search
+    # may use slides, at up to ``max_vel_y``.
+    sideways: bool = False
+    max_vel_y: float = 0.0
 
 
 @dataclass
 class GuardResult:
     vx: float
     vtheta: float
-    state: str  # clear | slow | steer | rotate | blocked
+    state: str  # clear | slow | steer | rotate | blocked | maneuver
     free_m: float
     rotation_blocked: bool
+    vy: float = 0.0
 
 
 def open_corridor_yaw(
@@ -200,8 +228,8 @@ def obstacle_points(
         if r1 > r0 and c1 > c0:
             # Observed-occupied only: unknown (255) speckle on open floor is
             # not inflated by the planner, so routes pass beside it and a
-            # guard that treated it as solid stalled there (Nav2 RPP likewise
-            # ignores NO_INFORMATION). Real unmapped obstacles come via scan.
+            # guard that treated it as solid stalled there. Real unmapped
+            # obstacles come via scan.
             lethal = costs[r0:r1, c0:c1] == LETHAL
             raw = getattr(local_view.occ, "grid", None)
             if raw is not None and np.shape(raw) == costs.shape:
@@ -236,45 +264,173 @@ def _arc_poses(
     return np.stack([xs, ys, ths], axis=1)
 
 
+def _twist_poses(
+    pose: Pose2D, vx: float, vy: float, w: float, dist_m: float, step_m: float
+) -> np.ndarray:
+    """Poses along a constant body twist, every ``step_m`` of travel.
+
+    The general form of ``_arc_poses`` for a base that also moves sideways:
+    ``(vx, vy)`` is the velocity in the body frame (+x forward, +y left) and
+    ``w`` the turn rate, for ``dist_m`` of travel.
+    """
+    speed = math.hypot(vx, vy)
+    n = max(1, int(math.ceil(dist_m / step_m)))
+    if speed < 1e-9:
+        return np.repeat(np.array([[pose.x, pose.y, pose.theta]]), n, axis=0)
+    t = np.arange(1, n + 1) * (dist_m / n) / speed
+    th0 = pose.theta
+    if abs(w) < 1e-9:
+        c, s = math.cos(th0), math.sin(th0)
+        xs = pose.x + (vx * c - vy * s) * t
+        ys = pose.y + (vx * s + vy * c) * t
+        ths = np.full_like(t, th0)
+    else:
+        ths = th0 + w * t
+        ds, dc = np.sin(ths) - math.sin(th0), np.cos(ths) - math.cos(th0)
+        xs = pose.x + (vx * ds + vy * dc) / w
+        ys = pose.y + (-vx * dc + vy * ds) / w
+    return np.stack([xs, ys, ths], axis=1)
+
+
 def _rot_poses(pose: Pose2D, sign: float, angle: float, step: float) -> np.ndarray:
     n = max(1, int(math.ceil(angle / step)))
     ths = pose.theta + sign * np.arange(1, n + 1) * (angle / n)
     return np.stack([np.full(n, pose.x), np.full(n, pose.y), ths], axis=1)
 
 
+# The geometry is C (``src/native/footprint.c``); a pose array has rows
+# ``x, y, theta``. Its cosine and sine are NumPy's, as before.
+
+
+def _pose_args(poses: np.ndarray):
+    poses = np.asarray(poses, dtype=float).reshape(-1, 3)
+    return poses[:, 0], poses[:, 1], np.cos(poses[:, 2]), np.sin(poses[:, 2])
+
+
 def _inside(poses: np.ndarray, pts: np.ndarray, hl: float, hw: float) -> np.ndarray:
     """(K, N) bool: point n inside the rectangle at pose k."""
-    dx = pts[None, :, 0] - poses[:, 0:1]
-    dy = pts[None, :, 1] - poses[:, 1:2]
-    c = np.cos(poses[:, 2:3])
-    s = np.sin(poses[:, 2:3])
-    bx = c * dx + s * dy
-    by = -s * dx + c * dy
-    return (np.abs(bx) <= hl) & (np.abs(by) <= hw)
+    return native.fp_inside(*_pose_args(poses), pts, hl, hw)
 
 
 def _rect_dist(poses: np.ndarray, pts: np.ndarray, hl: float, hw: float) -> np.ndarray:
     """(K, N) distance from the rectangle at pose k to point n (0 inside)."""
-    dx = pts[None, :, 0] - poses[:, 0:1]
-    dy = pts[None, :, 1] - poses[:, 1:2]
-    c = np.cos(poses[:, 2:3])
-    s = np.sin(poses[:, 2:3])
-    ex = np.maximum(np.abs(c * dx + s * dy) - hl, 0.0)
-    ey = np.maximum(np.abs(-s * dx + c * dy) - hw, 0.0)
-    return np.hypot(ex, ey)
+    return native.fp_rect_dist(*_pose_args(poses), pts, hl, hw)
+
+
+def _to_body(poses: np.ndarray, pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(K, N) body-frame x and y of point n with the robot at pose k."""
+    return native.fp_body(*_pose_args(poses), pts)
+
+
+def _parts_inside(
+    bx: np.ndarray, by: np.ndarray, parts: np.ndarray, pad: float
+) -> np.ndarray:
+    """Inside any part (rows ``x0, x1, y0, y1`` in the body frame), grown by ``pad``."""
+    return native.fp_parts_inside(bx, by, parts, pad)
+
+
+def _parts_signed_dist(bx: np.ndarray, by: np.ndarray, parts: np.ndarray) -> np.ndarray:
+    """Signed distance to the nearest part: negative inside, by how deep."""
+    return native.fp_parts_dist(bx, by, parts)
+
+
+def _floor(dist: np.ndarray, cfg: "GuardConfig") -> np.ndarray:
+    """How close a motion may bring the body to points it is already near."""
+    floor = np.maximum(cfg.min_gap_m, dist - cfg.near_slack_m)
+    # A point already closer than ``min_gap_m`` (parked against a table
+    # leg, or lidar noise on one 2 cm away) used to fail that floor at the
+    # current pose, which blocked every motion, including straight away
+    # from it. Such a point may not be approached, but it may be left.
+    floor = np.minimum(floor, np.maximum(0.0, dist - TOUCHING_SLACK_M))
+    # Inside a part already (signed distance below 0): no deeper.
+    return np.where(dist < 0.0, dist - TOUCHING_SLACK_M, floor)
+
+
+# A part this close to inside the base adds nothing to it.
+_PART_TOLERANCE_M = 0.01
 
 
 class FootprintGuard:
-    def __init__(self, cfg: GuardConfig):
+    def __init__(self, cfg: GuardConfig, body=None):
         self.cfg = cfg
         self._hl = cfg.length_m / 2.0
         self._hw = cfg.width_m / 2.0
+        # Parts of the body past the base (``robot_body``): anything with
+        # ``version`` and ``parts()``; rows ``x0, x1, y0, y1`` in the body frame.
+        self._body = body
+        self._body_version: Optional[int] = None
+        self._parts = np.empty((0, 4))
+        # Multi-point maneuver for a turn that is blocked where the body
+        # stands (see ``maneuver``). Only the follower's own call (``plan``)
+        # starts, advances or cancels it; veto calls leave it alone.
+        self.maneuver = ManeuverRunner()
+
+    # --- the body -----------------------------------------------------
+    def _refresh_parts(self) -> np.ndarray:
+        body = self._body
+        if body is None:
+            return self._parts
+        try:
+            version = body.version
+            if version == self._body_version:
+                return self._parts
+            parts = body.parts()
+        except Exception:  # noqa: BLE001 - keep the last parts
+            return self._parts
+        hl, hw, tol = self._hl, self._hw, _PART_TOLERANCE_M
+        rows = [
+            (p.x_min, p.x_max, p.y_min, p.y_max)
+            for p in parts
+            if not (
+                p.x_min >= -hl - tol
+                and p.x_max <= hl + tol
+                and p.y_min >= -hw - tol
+                and p.y_max <= hw + tol
+            )
+        ]
+        self._parts = np.array(rows, dtype=float).reshape(-1, 4)
+        self._body_version = version
+        return self._parts
+
+    @property
+    def parts(self) -> np.ndarray:
+        """Rows ``x0, x1, y0, y1`` (body frame) of what reaches past the base."""
+        return self._refresh_parts()
+
+    @property
+    def front_m(self) -> float:
+        """How far the body reaches ahead of the base origin."""
+        parts = self._refresh_parts()
+        return max([self._hl] + [float(x1) for _, x1, _, _ in parts])
+
+    @property
+    def rear_m(self) -> float:
+        """How far the body reaches behind the base origin."""
+        parts = self._refresh_parts()
+        return max([self._hl] + [-float(x0) for x0, _, _, _ in parts])
+
+    @property
+    def half_width_m(self) -> float:
+        """How far the body reaches to either side of the base origin."""
+        parts = self._refresh_parts()
+        return max(
+            [self._hw] + [max(abs(float(y0)), abs(float(y1))) for _, _, y0, y1 in parts]
+        )
+
+    @property
+    def reach_m(self) -> float:
+        """The farthest corner of the body from the base origin (a turn's sweep)."""
+        parts = self._refresh_parts()
+        corners = [math.hypot(self._hl, self._hw)]
+        for x0, x1, y0, y1 in parts:
+            corners.append(math.hypot(max(abs(x0), abs(x1)), max(abs(y0), abs(y1))))
+        return max(corners)
 
     # --- primitives ---------------------------------------------------
     def _split(self, pose: Pose2D, pts: np.ndarray, padding: Optional[float] = None):
-        """Split into (far, near) points relative to the current pose.
+        """Split into (far, near, floor) relative to the current pose.
 
-        Points inside the body itself are dropped (Nav2 footprint clearing:
+        Points inside the base itself are dropped (footprint clearing:
         self-returns from the chassis/mast, or a stale mark we already
         occupy — a real obstacle there would already be a collision).
         Points between the body and the padding may be passed alongside or
@@ -282,19 +438,33 @@ class FootprintGuard:
         distance minus ``near_slack_m`` (never below ``min_gap_m``). A path
         planned without an unmapped table leg otherwise converges onto it and
         the 2 cm margin is eaten by scan latency and track slip.
+
+        ``floor`` has two columns, one for the base and one for the parts; NaN
+        where the point is not near that one, so it is checked as a far point.
         """
         p = self.cfg.padding_m if padding is None else padding
         if pts.size == 0:
-            return pts, pts, np.empty(0)
+            return pts, pts, np.empty((0, 2))
+        parts = self._refresh_parts()
         here = np.array([[pose.x, pose.y, pose.theta]])
         body = _inside(here, pts, self._hl, self._hw)[0]
         pts = pts[~body]
-        near = _inside(here, pts, self._hl + p, self._hw + p)[0]
+        near_base = _inside(here, pts, self._hl + p, self._hw + p)[0]
+        near_part = np.zeros_like(near_base)
+        if len(parts):
+            bx, by = _to_body(here, pts)
+            near_part = _parts_inside(bx, by, parts, p)[0]
+        near = near_base | near_part
         near_pts = pts[near]
-        floor = np.maximum(
-            self.cfg.min_gap_m,
-            _rect_dist(here, near_pts, self._hl, self._hw)[0] - self.cfg.near_slack_m,
-        )
+        floor = np.full((len(near_pts), 2), np.nan)
+        nb = near_base[near]
+        if nb.any():
+            dist = _rect_dist(here, near_pts[nb], self._hl, self._hw)[0]
+            floor[nb, 0] = _floor(dist, self.cfg)
+        npart = near_part[near]
+        if npart.any():
+            bx, by = _to_body(here, near_pts[npart])
+            floor[npart, 1] = _floor(_parts_signed_dist(bx, by, parts)[0], self.cfg)
         return pts[~near], near_pts, floor
 
     def _hits(
@@ -305,14 +475,24 @@ class FootprintGuard:
         floor: np.ndarray,
         padding: Optional[float] = None,
     ) -> np.ndarray:
-        hit = np.zeros(len(poses), dtype=bool)
+        """Whether each pose collides with the points (``_split`` gives them).
+
+        A far point collides inside the base or a part, each grown by the
+        padding. A near point collides when the base (or a part) comes closer
+        than its floor for that shape; with no floor for a shape (NaN), when
+        inside it grown by the padding. In C, stopping at a pose's first hit.
+        """
         p = self.cfg.padding_m if padding is None else padding
-        if far.size:
-            hit |= _inside(poses, far, self._hl + p, self._hw + p).any(axis=1)
-        if near.size:
-            d = _rect_dist(poses, near, self._hl, self._hw)
-            hit |= (d < floor[None, :]).any(axis=1)
-        return hit
+        return native.fp_hits(
+            *_pose_args(poses),
+            far,
+            near,
+            floor,
+            self._refresh_parts(),
+            self._hl,
+            self._hw,
+            p,
+        )
 
     def _first_hit(
         self, poses: np.ndarray, far: np.ndarray, near: np.ndarray, floor: np.ndarray
@@ -322,10 +502,20 @@ class FootprintGuard:
         return int(idx[0]) if idx.size else len(poses)
 
     def free_distance(
-        self, pose: Pose2D, v: float, w: float, pts: np.ndarray, horizon_m: float
+        self,
+        pose: Pose2D,
+        v: float,
+        w: float,
+        pts: np.ndarray,
+        horizon_m: float,
+        vy: float = 0.0,
     ) -> float:
+        """Free travel along the twist ``(v, vy, w)`` before the body hits something."""
         far, near, floor = self._split(pose, pts)
-        poses = _arc_poses(pose, v, w, horizon_m, self.cfg.step_m)
+        if abs(vy) > 1e-9:
+            poses = _twist_poses(pose, v, vy, w, horizon_m, self.cfg.step_m)
+        else:
+            poses = _arc_poses(pose, v, w, horizon_m, self.cfg.step_m)
         k = self._first_hit(poses, far, near, floor)
         if k >= len(poses):
             return math.inf
@@ -348,7 +538,7 @@ class FootprintGuard:
         step_m = self.cfg.step_m
         out = np.full(len(kappas), math.inf)
         far, near, floor = self._split(pose, pts)
-        reach = horizon_m + math.hypot(self._hl, self._hw) + self.cfg.padding_m
+        reach = horizon_m + self.reach_m + self.cfg.padding_m
         if far.size:
             d2 = (far[:, 0] - pose.x) ** 2 + (far[:, 1] - pose.y) ** 2
             far = far[d2 <= reach * reach]
@@ -375,21 +565,20 @@ class FootprintGuard:
         return int(idx[0]) * (ang / len(poses))
 
     def clearance(self, pose: Pose2D, pts: np.ndarray) -> float:
-        """Distance from the (unpadded) body rectangle to the nearest point."""
+        """Distance from the (unpadded) body to the nearest point."""
         return self.nearest(pose, pts)[0]
 
     def nearest(self, pose: Pose2D, pts: np.ndarray) -> Tuple[float, float, float]:
-        """(distance from body rectangle, body-frame x, y) of the nearest point."""
+        """(distance from the body, body-frame x, y) of the nearest point."""
         if pts.size == 0:
             return math.inf, math.nan, math.nan
-        dx = pts[:, 0] - pose.x
-        dy = pts[:, 1] - pose.y
-        c, s = math.cos(pose.theta), math.sin(pose.theta)
-        fx = c * dx + s * dy
-        fy = -s * dx + c * dy
-        bx = np.abs(fx) - self._hl
-        by = np.abs(fy) - self._hw
-        d = np.hypot(np.maximum(bx, 0.0), np.maximum(by, 0.0))
+        here = (pose.x, pose.y, math.cos(pose.theta), math.sin(pose.theta))
+        fx, fy = (a[0] for a in native.fp_body(*here, pts))
+        d = native.fp_rect_dist(*here, pts, self._hl, self._hw)[0]
+        parts = self._refresh_parts()
+        if len(parts):
+            sd = _parts_signed_dist(fx, fy, parts)
+            d = np.minimum(d, np.maximum(sd, 0.0))
         i = int(np.argmin(d))
         return float(d[i]), float(fx[i]), float(fy[i])
 
@@ -404,7 +593,12 @@ class FootprintGuard:
 
     def _drivable(self, v: float, w: float) -> Tuple[float, float]:
         """Keep an arc that the base sanitizer will not turn into a spin."""
-        return keep_arc_inside_envelope(v, w, spin_vx_floor=self.cfg.base_spin_vx_floor)
+        return keep_arc_inside_envelope(
+            v,
+            w,
+            spin_vx_floor=self.cfg.base_spin_vx_floor,
+            min_turn_radius_m=self.cfg.min_turn_radius_m,
+        )
 
     def guard(
         self,
@@ -417,23 +611,100 @@ class FootprintGuard:
         max_dist_m: Optional[float] = None,
         prefer_sign: float = 0.0,
         allow_steer: bool = True,
+        plan: bool = False,
+        maneuver_ok: bool = True,
+        goal_pose: Optional[Pose2D] = None,
+        vy: float = 0.0,
     ) -> GuardResult:
+        """Shape one command so the rectangle does not hit anything.
+
+        ``vy`` is the sideways speed of a base that slides (+ left). A slide
+        is regulated along its own line and never steered: with no room it
+        stops, and the caller decides what to do instead.
+
+        ``plan`` marks the follower's own call for this tick. Only that call
+        may run a multi-point maneuver when a turn is blocked; the final
+        gate's veto calls (``plan=False``) only check a command.
+        ``maneuver_ok=False`` says something else owns the turn this tick
+        (the blocked-path logic is steering round an obstacle): no maneuver
+        is started and a running one is dropped.
+        ``goal_pose`` (car-like base near its goal) asks for a parking
+        maneuver to that pose, even inside the xy tolerance.
+        """
         cfg = self.cfg
+        if plan:
+            self.maneuver.tick()
+            if not maneuver_ok:
+                self.maneuver.cancel()
         horizon = cfg.horizon_m
         if max_dist_m is not None:
             horizon = max(0.1, min(horizon, float(max_dist_m) + cfg.stop_gap_m + 0.05))
+        if abs(vy) >= 1e-3:
+            if plan:
+                # The follower slides on: any maneuver has done its job.
+                self.maneuver.cancel()
+            return self._guard_slide(pose, vx, vy, vtheta, pts, horizon)
         if abs(vx) < 1e-3:
             if abs(vtheta) < 1e-3:
+                if plan:
+                    # The follower wants nothing (at the goal): a half-run
+                    # maneuver must not resume later from a stale start.
+                    self.maneuver.cancel()
                 return GuardResult(0.0, 0.0, "clear", math.inf, False)
+            if plan and self.maneuver.active:
+                # Mid-maneuver: finish it. It may be turning the other way
+                # or translating to make the room this turn needs.
+                move = self.maneuver.step(self, pose, pts)
+                if move is not None:
+                    return GuardResult(
+                        move[0], move[2], "maneuver", math.inf, False, vy=move[1]
+                    )
+            if plan and maneuver_ok and self.maneuver.holding:
+                # A plan was just abandoned. Stand still for a moment, then
+                # plan again from where the robot now is.
+                return GuardResult(0.0, 0.0, "maneuver", math.inf, False)
+            if cfg.min_turn_radius_m is not None:
+                # A car cannot turn where it stands: every turn is a maneuver.
+                if plan and maneuver_ok and (allow_steer or goal_pose is not None):
+                    move = self.maneuver.start(
+                        self, pose, pts, target, goal_pose=goal_pose
+                    )
+                    if move is not None:
+                        return GuardResult(
+                            move[0], move[2], "maneuver", math.inf, False, vy=move[1]
+                        )
+                if allow_steer:
+                    alt = self.best_forward_arc(pose, pts, target, horizon, prefer_sign)
+                    if alt is not None:
+                        return GuardResult(alt[0], alt[1], "steer", alt[2], True)
+                return GuardResult(0.0, 0.0, "blocked", 0.0, True)
             free = self.free_rotation(pose, math.copysign(1.0, vtheta), pts)
             if free >= min(cfg.rot_horizon_rad, abs(vtheta) * 0.5 + cfg.rot_step_rad):
+                if plan and self.maneuver.searching:
+                    # Whatever blocked the turn has gone: no maneuver needed.
+                    self.maneuver.cancel()
                 return GuardResult(0.0, vtheta, "clear", math.inf, False)
             if allow_steer:
+                if plan and maneuver_ok:
+                    # The turn does not fit here. Search for a short sequence
+                    # of moves (other way, back up, ...) that ends facing the
+                    # route with room to drive.
+                    move = self.maneuver.start(self, pose, pts, target)
+                    if move is not None:
+                        return GuardResult(
+                            move[0], move[2], "maneuver", math.inf, False, vy=move[1]
+                        )
+                # No maneuver within reach: creep along a free forward arc
+                # in case the room to turn is further on.
                 alt = self.best_forward_arc(pose, pts, target, horizon, prefer_sign)
                 if alt is not None:
                     return GuardResult(alt[0], alt[1], "steer", alt[2], True)
             return GuardResult(0.0, 0.0, "blocked", 0.0, True)
 
+        if plan:
+            # The follower is translating again (driving on, or its short
+            # reverse at the goal): any maneuver has done its job.
+            self.maneuver.cancel()
         free = self.free_distance(pose, vx, vtheta, pts, horizon)
         v_ok = self._regulate(vx, free)
         need = cfg.alt_min_free_m if allow_steer else cfg.stop_gap_m + 0.02
@@ -463,7 +734,7 @@ class FootprintGuard:
                 if twist_reaches_base(v, w):
                     return GuardResult(v, w, "slow", free, False)
             # Nothing forward: rotate toward the target only if the sweep is free.
-            if target is not None:
+            if target is not None and cfg.min_turn_radius_m is None:
                 bearing = conv.normalize_angle(
                     math.atan2(target.y - pose.y, target.x - pose.x) - pose.theta
                 )
@@ -477,6 +748,31 @@ class FootprintGuard:
                         return GuardResult(0.0, sg * 0.4, "rotate", free, False)
         return GuardResult(0.0, 0.0, "blocked", free, True)
 
+    def _guard_slide(
+        self,
+        pose: Pose2D,
+        vx: float,
+        vy: float,
+        vtheta: float,
+        pts: np.ndarray,
+        horizon: float,
+    ) -> GuardResult:
+        """Regulate a sideways or diagonal command by the free travel along it."""
+        cfg = self.cfg
+        speed = math.hypot(vx, vy)
+        free = self.free_distance(pose, vx, vtheta, pts, horizon, vy=vy)
+        v_ok = self._regulate(speed, free)
+        if v_ok >= min(speed, BASE_LIN_EPS_MPS) and free >= min(
+            cfg.stop_gap_m + 0.02, horizon
+        ):
+            scale = v_ok / speed
+            if twist_reaches_base(vx * scale, vtheta * scale, vy * scale):
+                state = "clear" if scale >= 0.999 else "slow"
+                return GuardResult(
+                    vx * scale, vtheta * scale, state, free, False, vy=vy * scale
+                )
+        return GuardResult(0.0, 0.0, "blocked", free, False)
+
     def best_forward_arc(
         self,
         pose: Pose2D,
@@ -488,9 +784,10 @@ class FootprintGuard:
     ) -> Optional[Tuple[float, float, float]]:
         cfg = self.cfg
         v = max(cfg.alt_speed_mps, min(float(speed), 0.25))
-        kappas = np.linspace(
-            -cfg.alt_max_curvature, cfg.alt_max_curvature, cfg.alt_samples
-        )
+        kmax = cfg.alt_max_curvature
+        if cfg.min_turn_radius_m is not None:
+            kmax = min(kmax, 1.0 / float(cfg.min_turn_radius_m))
+        kappas = np.linspace(-kmax, kmax, cfg.alt_samples)
         frees = self._free_distances_batch(pose, v, kappas, pts, horizon)
         best = None
         best_score = math.inf
@@ -517,7 +814,10 @@ class FootprintGuard:
                 v_cmd, w_cmd = self._drivable(v_ok, w * v_ok / v)
                 # |w| under the base deadband is deleted, so this arc is
                 # driven straight. Do not offer it as a way around a bumper.
-                if 0.0 < abs(w_cmd) < BASE_ANG_EPS_RAD_S:
+                if (
+                    cfg.min_turn_radius_m is None
+                    and 0.0 < abs(w_cmd) < BASE_ANG_EPS_RAD_S
+                ):
                     continue
                 best_score = score
                 best = (v_cmd, w_cmd, free)

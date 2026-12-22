@@ -208,7 +208,7 @@ def test_unmatched_scan_is_not_painted(tmp_path, monkeypatch):
     rng = np.random.default_rng(1)
     junk = conv.points_to_scan(rng.uniform(-6.0, 6.0, size=(600, 2)), num_bins=720)
     sensors.get_scan = lambda max_age_s=2.0, fresh=False: junk  # type: ignore[method-assign]
-    engine._last_insert_at -= 5.0  # noqa: SLF001  heartbeat would paint
+    engine._last_insert_at -= engine._PARKED_REPAINT_S + 5.0  # noqa: SLF001  heartbeat would paint
     engine._tick()  # noqa: SLF001
     assert engine._updates == painted  # noqa: SLF001
     assert engine.diagnostics()["lidar_odometry"]["inserts_held"] == 1
@@ -221,7 +221,7 @@ def test_turning_scan_tracks_but_is_not_painted(tmp_path, monkeypatch):
     _drive(engine, sensors, monkeypatch, speed=0.0, seconds=0.3)
     painted = engine._updates  # noqa: SLF001
     sensors.get_odom = lambda: conv.OdomReading(0.0, 0.0, math.radians(30.0))  # type: ignore[method-assign]
-    engine._last_insert_at -= 5.0  # noqa: SLF001  heartbeat would paint
+    engine._last_insert_at -= engine._PARKED_REPAINT_S + 5.0  # noqa: SLF001  heartbeat would paint
     engine._tick()  # noqa: SLF001
     assert engine._updates == painted  # noqa: SLF001
     assert engine.diagnostics()["insert_skips_turning"] == 1

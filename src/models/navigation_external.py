@@ -5,7 +5,7 @@ Like ``viam-labs:nav-stack:navigation`` (same Navigation service, shared
 the built-in SLAM model's in-process runtime it drives navigation from an
 **arbitrary Viam ``rdk:service:slam``** dependency.
 
-ROS-free: map and pose come from the SLAM service (``get_grid`` / ``GetPosition``),
+Map and pose come from the SLAM service (``get_grid`` / ``GetPosition``),
 scans from lidar cameras / shm, and drive from ``Base.SetVelocity``.
 """
 
@@ -181,13 +181,17 @@ class ExternalNavigationService(NavServiceBase):
             cameras=cameras,
             lidars=ext.bridge.lidars,
             base_velocity_convention=ext.bridge.base_velocity_convention,
+            min_turn_radius_m=ext.nav.min_turning_radius_m,
             viz=viz,
             shm_lidar=self._shm_lidar,
             scan_max_age_s=float(ext.bridge.scan_max_age_s or 2.0),
             obstacles_only_period_s=ext.nav.obstacles_only_period_s(),
             drive_timeout_s=float(getattr(ext.nav.builtin, "drive_timeout_s", 5.0)),
+            cmd_timeout_s=float(ext.nav.cmd_vel_timeout),
             logger=lambda m: LOGGER.info(m),
         )
+        world.safety_limit = self._limit_to_safety_arc
+        self._log_safety_arc(ext.nav)
         navigator = make_builtin_navigator(
             world, ext.nav, logger=lambda m: LOGGER.info(m)
         )
@@ -204,9 +208,14 @@ class ExternalNavigationService(NavServiceBase):
         register_nav_viz(self.name, viz)
         register_nav_host(self.name, host)
         self._refresh_zone_masks()
+        r_min = (
+            f", R_min={ext.nav.min_turning_radius_m} m"
+            if ext.nav.min_turning_radius_m
+            else ""
+        )
         LOGGER.info(
             f"nav-stack navigation-external '{self.name}' configured "
-            f"({ext.nav.kinematics}, nav_backend=builtin) against "
+            f"({ext.nav.kinematics}{r_min}, nav_backend=builtin) against "
             f"SLAM service {ext.slam_service!r}"
         )
 

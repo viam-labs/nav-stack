@@ -7,12 +7,16 @@ API plus map-management / mode / initial-pose commands through ``DoCommand``.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
 import math
 import threading
 import time
-from typing import ClassVar, Dict, List, Mapping, Optional, Sequence, cast
+from pathlib import Path
+from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple, cast
 
 import numpy as np
+from robot_body import live as robot_body
 from typing_extensions import Self
 from viam.components.base import Base
 from viam.components.camera import Camera
@@ -47,7 +51,11 @@ from ..nav.localize.pose_jump_gate import (
     PoseJumpGate,
     candidate_beats_previous,
 )
+from ..nav.stores import bundle, registry, transfer
 from ..nav.stores.maps import MapStore, validate_map_name
+from ..nav.stores.publish import MapPublisher
+from ..nav.stores.record import SAVE_TO_KEY
+from ..nav.stores.transfer import Transfers
 from ..runtime import (
     SlamRuntime,
     active_navigation_status,
@@ -62,6 +70,13 @@ from ..shm.lidar import ShmPointCloudClient
 from ..slam_builtin import BuiltinSlamEngine, BuiltinSlamHost
 from ..slam_builtin.io_sensors import BuiltinSensors
 from ..slam_builtin.localize_supervisor import LocalizeSupervisor
+from ..slam_builtin.lost_filter import (
+    CameraJudge,
+    LostFilter,
+    ParticleParams,
+    distance_field,
+)
+from ..slam_builtin.process_host import RemoteEngine
 from ..viam_frames import (
     apply_framesystem_to_slam_cfg,
     fetch_frame_system_config,
@@ -95,6 +110,24 @@ _SLAM_DO_ALIASES = build_alias_map(
 )
 
 
+def _engine_fit_health(engine) -> Optional[float]:
+    """The engine's recent fit health for the lost filter (None: it cannot say).
+
+    Only a real number counts: a stand-in engine without the method, or one
+    answering something else, gives None, as an engine that cannot say.
+    """
+    fn = getattr(engine, "tracker_fit_health", None)
+    if not callable(fn):
+        return None
+    try:
+        value = fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def _repair_apply_arg(value) -> object:
     """``repair_map`` ``apply``: ``"auto"`` (default), ``true``/``"force"``, ``false``."""
     if isinstance(value, bool):
@@ -119,16 +152,26 @@ class SlamService(SLAM):
         self._manager = None
         self._engine: Optional[BuiltinSlamEngine] = None
         self._map_store: Optional[MapStore] = None
+        self._transfers: Optional[Transfers] = None
+        self._publisher: Optional[MapPublisher] = None
+        self._last_dependencies: Dict[ResourceName, ResourceBase] = {}
         self._base: Optional[Base] = None
         self._cameras: dict = {}
         self._movement_sensor: Optional[MovementSensor] = None
         self._heading_sensor: Optional[MovementSensor] = None
+        self._lean_sensor: Optional[MovementSensor] = None
         self._map_display_hold = False
         self._visible_map_generation = 0
         self._startup_global_localize_task: Optional[asyncio.Task] = None
         self._startup_localize_started_at: Optional[float] = None
         self._startup_localize_local = False
         self._periodic_relocalize_task: Optional[asyncio.Task] = None
+        # Particle filter over the whole map for a robot with no pose or the
+        # wrong one (localizing mode); ``_lost_filter_camera`` lets a camera
+        # place check hold back its hand-overs.
+        self._lost_filter_task: Optional[asyncio.Task] = None
+        self._lost_filter: Optional[LostFilter] = None
+        self._lost_filter_camera: Optional[CameraJudge] = None
         self._nav_stopped_since: Optional[float] = None
         self._mapping_revisit_task: Optional[asyncio.Task] = None
         self._last_relocalize_check: dict = {"status": "idle"}
@@ -157,6 +200,8 @@ class SlamService(SLAM):
         self._vision_prepare_cancel: Optional[threading.Event] = None
         self._vision_runtime: Optional[dict] = None
         self._framesystem_task: Optional[asyncio.Task] = None
+        # The robot's arms, grippers and attachments, posed from their joints.
+        self._robot_body: Optional[robot_body.BodyTracker] = None
         self._framesystem_gen = 0
         self._framesystem_raw_attrs: Optional[Mapping] = None
         self._builtin_sensors: Optional[BuiltinSensors] = None
@@ -176,19 +221,33 @@ class SlamService(SLAM):
     ) -> tuple[Sequence[str], Sequence[str]]:
         attrs = struct_to_dict(config.attributes)
         cfg = SlamConfig.from_dict(attrs)
+        robot_body.BodySettings.from_attrs(attrs)
         return cfg.required_dependencies(), []
 
     def reconfigure(
         self, config: ServiceConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
+        new_attrs = struct_to_dict(config.attributes)
+        new_cfg = SlamConfig.from_dict(new_attrs)
+        if self._only_maps_changed(new_cfg, dependencies):
+            # A new version of a ``from`` package changes only its folder;
+            # copying is once, so nothing needs SLAM to restart.
+            assert self._map_store is not None and self._cfg is not None
+            active = self._map_store.get_active_map_name() or ""
+            self._copy_configured_maps(new_cfg, active)
+            # In place: the running SLAM keeps its config object.
+            self._cfg.maps = new_cfg.maps
+            LOGGER.info("SLAM 'maps' changed; nothing else did, so SLAM keeps running")
+            return
+        self._last_dependencies = dict(dependencies)
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_framesystem_task()
         self._stop_vision()
         self._skip_get_laser_scan = set()
-        attrs = struct_to_dict(config.attributes)
-        cfg = SlamConfig.from_dict(attrs)
+        attrs = new_attrs
+        cfg = new_cfg
         # Framesystem mounts are resolved async on the module loop after
         # reconfigure returns — never via a sync cross-thread parent RPC.
         self._cfg = cfg
@@ -211,6 +270,7 @@ class SlamService(SLAM):
             self._cameras = {}
             self._movement_sensor = None
             self._heading_sensor = None
+            self._lean_sensor = None
         else:
             self._cameras = {
                 lidar.name: cast(
@@ -234,16 +294,27 @@ class SlamService(SLAM):
                 if cfg.heading_sensor
                 else None
             )
+            self._lean_sensor = (
+                cast(
+                    MovementSensor,
+                    dependencies[MovementSensor.get_resource_name(cfg.lean_sensor)],
+                )
+                if cfg.lean_sensor
+                else None
+            )
 
         self._map_store = MapStore(cfg.maps_dir)
         active = cfg.active_map or self._map_store.get_active_map_name() or "default"
-        self._map_store.get_or_create_map(active, resolution=cfg.map.resolution)
+        self._copy_configured_maps(cfg, active)
+        self._map_store.get_or_create_map(active)
         self._map_store.set_active_map(active)
 
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None
         self._engine = None
+        if self._builtin_sensors is not None:
+            self._builtin_sensors.close()
 
         loop = asyncio.get_event_loop()
         sim_sensors = None
@@ -267,12 +338,18 @@ class SlamService(SLAM):
                 skip_get_laser_scan=self._skip_get_laser_scan,
                 scan_max_age_s=float(cfg.scan_max_age_s or 2.0),
                 odom_reader=odom_reader,
+                lean_sensor=self._lean_sensor,
             )
             self._builtin_sensors = sensors
             if self._lidars_need_framesystem(attrs) and get_parent_robot() is not None:
                 # Hold scans until FS mounts land — identity mounts poison maps.
                 sensors._mounts_ready = False  # noqa: SLF001
-        self._engine = BuiltinSlamEngine(
+        # The engine runs in its own process (``process_host``), so its work
+        # never holds this process's interpreter lock against navigation and
+        # the Viam API. The simulator's world lives here, so in sim the
+        # engine does too.
+        engine_cls = BuiltinSlamEngine if cfg.uses_sim() else RemoteEngine
+        self._engine = engine_cls(
             cfg,
             sensors,
             self._map_store,
@@ -300,6 +377,7 @@ class SlamService(SLAM):
         self._schedule_periodic_relocalize(loop)
         self._schedule_mapping_revisit(loop)
         self._schedule_framesystem_mounts(loop)
+        self._attach_robot_body(cfg, attrs, loop)
 
         register_slam(
             self.name,
@@ -327,10 +405,16 @@ class SlamService(SLAM):
         self._startup_localize_started_at = None
 
     def _cancel_periodic_relocalize_task(self) -> None:
+        """Stop the localizing-mode watchdogs: periodic relocalize and the lost filter."""
         task = self._periodic_relocalize_task
         if task is not None and not task.done():
             task.cancel()
         self._periodic_relocalize_task = None
+        task = self._lost_filter_task
+        if task is not None and not task.done():
+            task.cancel()
+        self._lost_filter_task = None
+        self._lost_filter = None
 
     def _cancel_mapping_revisit_task(self) -> None:
         task = self._mapping_revisit_task
@@ -363,6 +447,8 @@ class SlamService(SLAM):
             return True
         if cfg.heading_sensor and "heading_sensor_yaw_deg" not in raw_attrs:
             return True
+        if cfg.lean_sensor and "lean_sensor_mount" not in raw_attrs:
+            return True
         return False
 
     def _footprint_needs_framesystem(self, raw_attrs: Mapping) -> bool:
@@ -376,6 +462,34 @@ class SlamService(SLAM):
         sensors = self._builtin_sensors
         if sensors is not None:
             sensors._mounts_ready = bool(ready)  # noqa: SLF001
+
+    def _attach_robot_body(
+        self, cfg: SlamConfig, attrs: Mapping, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Track the body and drop returns from it on every cropped lidar.
+
+        Navigation reads the same lidar configs, so its scans lose the arm too.
+        """
+        old = self._robot_body
+        self._robot_body = None
+        robot_body.release(old)
+        for lidar in cfg.lidars:
+            lidar.self_filter = None
+        if cfg.uses_sim():
+            return
+        tracker = robot_body.acquire(
+            cfg.base,
+            robot_body.BodySettings.from_attrs(attrs),
+            get_parent_robot(),
+            loop,
+            logger=LOGGER.info,
+        )
+        self._robot_body = tracker
+        if tracker is None:
+            return
+        for lidar in cfg.lidars:
+            if lidar.crop_inside_footprint:
+                lidar.self_filter = tracker.self_returns
 
     def _cancel_framesystem_task(self) -> None:
         task = self._framesystem_task
@@ -447,6 +561,9 @@ class SlamService(SLAM):
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_startup_global_localize_task()
+        # Again, now that the old mode's checks are cancelled: one of them
+        # may have published while the new session was loading.
+        self._forget_pose_checks()
         self._schedule_periodic_relocalize(loop)
         self._schedule_mapping_revisit(loop)
         self._schedule_startup_global_localize(loop)
@@ -483,6 +600,10 @@ class SlamService(SLAM):
                     sleep_s = float(mgr.mapping_revisit_interval_s(interval_s))
                 except Exception:  # noqa: BLE001
                     sleep_s = float(interval_s)
+            if self._last_revisit_check.get("status") == "awaiting_confirm":
+                # The robot stands and nothing is painted until the second
+                # look: take it as soon as the first has had time to settle.
+                sleep_s = 0.0
             await asyncio.sleep(max(3.0, sleep_s))
             try:
                 await self._mapping_revisit_cycle()
@@ -601,14 +722,73 @@ class SlamService(SLAM):
         return await self._localize._stuck_pose_refine()
 
     def _schedule_periodic_relocalize(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Start the localizing-mode watchdogs: periodic relocalize and the lost filter."""
         cfg = self._cfg
-        if cfg is None or cfg.mode != MODE_LOCALIZING or not cfg.periodic_relocalize:
+        if cfg is None or cfg.mode != MODE_LOCALIZING:
+            return
+        if cfg.lost_filter and self._engine is not None:
+            self._lost_filter_task = loop.create_task(
+                self._run_lost_filter(period_s=1.0 / max(1.0, cfg.lost_filter_rate_hz))
+            )
+        if not cfg.periodic_relocalize:
             return
         self._periodic_relocalize_task = loop.create_task(
             self._run_periodic_relocalize(
                 interval_s=max(1.0, float(cfg.periodic_relocalize_interval_s)),
             )
         )
+
+    async def _run_lost_filter(self, *, period_s: float) -> None:
+        """Step the lost filter on the engine's odometry and newest scan (localizing mode).
+
+        It starts searching the whole map when the engine has no pose (no
+        saved pose and no full-map seed yet), and otherwise watches the scans'
+        fit and searches in the background when they stop fitting. A pose it
+        hands over goes in the way an initial pose does. The filter's work
+        runs off the event loop; it updates only after the robot has moved.
+        """
+        loop = asyncio.get_running_loop()
+        fields: Dict[int, np.ndarray] = {}
+        logged = 0
+        while True:
+            await asyncio.sleep(period_s)
+            engine, mgr = self._engine, self._manager
+            if engine is None or mgr is None:
+                continue
+            ident, occ = engine.localization_map()
+            filt = self._lost_filter
+            if filt is None or filt.map_id != ident:
+                if ident not in fields:
+                    fields.clear()
+                    fields[ident] = await loop.run_in_executor(
+                        None, distance_field, occ, ParticleParams().max_dist
+                    )
+                filt = LostFilter(
+                    occ,
+                    has_pose=not engine.awaiting_seed(),
+                    camera=self._lost_filter_camera,
+                    field=fields[ident],
+                    clock_origin=time.monotonic(),
+                )
+                filt.map_id = ident
+                self._lost_filter = filt
+                logged = 0
+            handover = await loop.run_in_executor(
+                None,
+                filt.step,
+                time.monotonic(),
+                engine.odometry_chain(),
+                engine.latest_scan(),
+                engine.get_pose(),
+                engine.pose_reach_m(),
+                _engine_fit_health(engine),
+            )
+            new = min(filt.log_count - logged, len(filt.log))
+            for line in list(filt.log)[len(filt.log) - new :] if new > 0 else []:
+                LOGGER.info(line)
+            logged = filt.log_count
+            if handover is not None:
+                mgr.set_initial_pose(handover.pose)
 
     async def _run_periodic_relocalize(self, *, interval_s: float) -> None:
         """Background drift watchdog: periodically re-localize when pose drifts.
@@ -617,7 +797,7 @@ class SlamService(SLAM):
         on long runs (or after CPU-starved navigation) the map->odom estimate can
         slide with no recovery. Uses a cheap local match each cycle, escalating
         to full-map global_localize (like a manual command) when the local match
-        is untrusted or Nav2 is struggling with recoveries.
+        is untrusted or navigation is struggling with recoveries.
 
         While a goal is active the match stays off, unless the base has been
         sitting still. A stall can fail the goal in about 8 s, so that case is
@@ -767,6 +947,55 @@ class SlamService(SLAM):
 
     def _publish_relocalize_check(self, result: Mapping[str, ValueTypes]) -> dict:
         return self._localize._publish_relocalize_check(result)
+
+    def _forget_pose_checks(self) -> None:
+        """Drop the last relocalize and revisit verdicts: a new session has begun.
+
+        They describe the pose and map of the session that just ended, and
+        navigation reads them to decide whether it has a pose it can trust.
+        Nothing in mapping replaces a relocalize verdict. On one robot a
+        large jump was left awaiting its second confirmation when SLAM went
+        from localizing back to mapping; navigation reported no trusted pose
+        for the whole mapping session, and explore accepted a start, waited
+        a minute for a pose and gave up without moving.
+        """
+        for check in (self._last_relocalize_check, self._last_revisit_check):
+            # Emptied in place: navigation holds these same dicts.
+            check.clear()
+            check["status"] = "idle"
+        self._pose_jump_gate.clear()
+        self._soft_nav_hold_since = None
+        self._soft_nav_hold_released = False
+        self._last_relocalize_check["state"] = self._loc_state.snapshot()
+        self._sync_paint_with_pending_jump()
+
+    def pending_pose_jump(self) -> Optional[dict]:
+        """A jump of meters that a check has found once and is yet to confirm.
+
+        Navigation holds the drive on the same status. Explore reads this, in
+        this process, so that it neither sets off again nor drives back along
+        its trail before the second look.
+        """
+        for check in (self._last_revisit_check, self._last_relocalize_check):
+            if check.get("status") != "awaiting_confirm":
+                continue
+            return {
+                "shift_m": float(
+                    check.get("jump_shift_m") or check.get("shift_m") or 0.0
+                ),
+                "shift_deg": float(
+                    check.get("jump_shift_deg") or check.get("shift_deg") or 0.0
+                ),
+                "confirm_count": int(check.get("confirm_count") or 0),
+                "confirm_needed": int(check.get("confirm_needed") or 0),
+            }
+        return None
+
+    def _sync_paint_with_pending_jump(self) -> None:
+        """Hold mapping paint for as long as the revisit check awaits its second look."""
+        hold = getattr(self._manager, "hold_paint_while_pose_in_doubt", None)
+        if callable(hold):
+            hold(self._last_revisit_check.get("status") == "awaiting_confirm")
 
     def _mark_pose_seeded(self, reason: str) -> None:
         """A pose was placed by hand or by an applied search: tracking again."""
@@ -1263,6 +1492,8 @@ class SlamService(SLAM):
             self._movement_sensor,
             TypedOdomConfig(
                 velocity_convention=self._cfg.base_velocity_convention,
+                sensor_velocity_convention=self._cfg.movement_sensor_velocity_convention,
+                still_gyro=bool(getattr(self._cfg, "gyro_still_bias", True)),
             ),
             logger=LOGGER,
         )
@@ -1390,7 +1621,7 @@ class SlamService(SLAM):
         return {"lidars": lidars, "odometry": odom_probe}
 
     async def _probe_sensors_builtin(self) -> dict:
-        """Probe via BuiltinSensors (no ROS bridge / IOProvider)."""
+        """Probe via BuiltinSensors."""
         assert self._engine is not None and self._cfg is not None
         sensors = self._engine._sensors  # noqa: SLF001
         lidars: list[dict] = []
@@ -1469,6 +1700,7 @@ class SlamService(SLAM):
         stem = handle.serialization_stem if handle else None
         self._manager.start_slam(stem, mode)
         self._cfg.mode = mode
+        self._forget_pose_checks()
         # Slice reference geometry is pose-graph-relative; a (re)started SLAM
         # session invalidates it.
         self._reset_slice_library()
@@ -1483,6 +1715,7 @@ class SlamService(SLAM):
         if mode == MODE_MAPPING and mgr.slam_running() and mgr.reset_slam_map():
             if self._cfg is not None:
                 self._cfg.mode = mode
+            self._forget_pose_checks()
             # The in-place reset wiped the pose graph, so pose-graph-relative
             # slice/keyframe references are stale too.
             self._reset_slice_library()
@@ -1586,6 +1819,12 @@ class SlamService(SLAM):
             return conv.chunk_bytes(handle.posegraph_path.read_bytes())
         return [b""]
 
+    def robot_lean(self) -> Optional[Tuple[float, float]]:
+        """The robot's ``(roll, pitch)`` from SLAM's movement sensor, for leveling 3D clouds; ``None`` if unknown or off."""
+        sensors = self._builtin_sensors
+        fn = getattr(sensors, "lean_now", None)
+        return fn() if callable(fn) else None
+
     def slam_mode(self) -> Optional[str]:
         """Current SLAM mode without a DoCommand round-trip."""
         cfg = self._cfg
@@ -1640,6 +1879,15 @@ class SlamService(SLAM):
             "clear_region": self._cmd_clear_region,
             "add_obstacles": self._cmd_add_obstacles,
             "delete_map": self._cmd_delete_map,
+            "export_map": self._cmd_export_map,
+            "import_map": self._cmd_import_map,
+            "read_export": self._cmd_read_export,
+            "upload_begin": self._cmd_upload_begin,
+            "upload_chunk": self._cmd_upload_chunk,
+            "upload_finish": self._cmd_upload_finish,
+            "upload_cancel": self._cmd_upload_cancel,
+            "check_registry_access": self._cmd_check_registry_access,
+            "set_map_registry": self._cmd_set_map_registry,
             "vision_status": self._cmd_vision_status,
         }
 
@@ -1700,12 +1948,27 @@ class SlamService(SLAM):
         status["slam_backend"] = self._cfg.slam_backend if self._cfg else None
         status["localize_worker"] = dict(self._localizer.stats)
         status["active_map"] = store.get_active_map_name()
+        if self._robot_body is not None:
+            status["robot_body"] = self._robot_body.status()
         if self._cfg is not None:
             status["base"] = self._cfg.base
             status["movement_sensor"] = self._cfg.movement_sensor
             status["movement_sensor_yaw_deg"] = self._cfg.movement_sensor_yaw_deg
             status["map_when_still"] = self._cfg.map_when_still
             status["heading_sensor"] = self._cfg.heading_sensor
+            lean_debug = getattr(self._builtin_sensors, "lean_debug", None)
+            if callable(lean_debug):
+                try:
+                    status["lean"] = lean_debug()
+                except Exception:  # noqa: BLE001
+                    pass
+            stamps = {}
+            stamp_debug = getattr(self._builtin_sensors, "stamp_debug", None)
+            if callable(stamp_debug):
+                try:
+                    stamps = stamp_debug()
+                except Exception:  # noqa: BLE001
+                    stamps = {}
             status["lidars"] = [
                 {
                     "name": lidar.name,
@@ -1725,11 +1988,15 @@ class SlamService(SLAM):
                     "shm_name": lidar.shm_name,
                     "shm_required": lidar.shm_required,
                     "obstacles_only": bool(lidar.obstacles_only),
+                    # How old the driver's capture stamps said its scans were.
+                    "capture_stamp": stamps.get(lidar.name),
                 }
                 for lidar in self._cfg.lidars
             ]
         status["localization_check"] = dict(self._last_relocalize_check)
         status["localization_state"] = self._loc_state.snapshot()
+        if self._lost_filter is not None:
+            status["lost_filter"] = self._lost_filter.status()
         status["revisit_check"] = dict(self._last_revisit_check)
         if self._vision is not None or self._cfg is not None:
             enabled = self._cfg is not None and bool(self._cfg.vision_enabled)
@@ -1801,8 +2068,8 @@ class SlamService(SLAM):
         handle = store.active_handle()
         if not handle:
             raise ValueError("no active map")
-        # save_map runs ros2 CLI subprocesses (30-40s timeouts); keep the
-        # event loop free so mapping TF/scans continue while saving.
+        # save_map writes the map files and can take a while; keep the
+        # event loop free so mapping scans continue while saving.
         result = await asyncio.to_thread(mgr.save_map, handle.serialization_stem)
         out = {"status": "saved", "map": handle.name}
         if isinstance(result, Mapping):
@@ -1815,7 +2082,125 @@ class SlamService(SLAM):
                     out["vision_keyframes"] = path
             except Exception as exc:  # noqa: BLE001
                 out["vision_keyframes_error"] = repr(exc)
+        target = command.get("to") or self._map_target(handle.name)
+        if target:
+            try:
+                out["registry"] = self._map_publisher().request(
+                    handle.root, str(target)
+                )
+            except ValueError as exc:
+                out["registry"] = {"error": str(exc)}
         return out
+
+    def _config_target(self, name: str) -> Optional[str]:
+        """The registry package the ``maps`` entry for ``name`` saves to, if any."""
+        for entry in self._cfg.maps if self._cfg else []:
+            if entry.name == name:
+                return entry.target
+        return None
+
+    def _map_target(self, name: str) -> Optional[str]:
+        """Where every save of map ``name`` goes: the config's ``to``, else the
+        map's own ``save_to`` (set with ``set_map_registry``)."""
+        target = self._config_target(name)
+        if target:
+            return target
+        store = self._map_store
+        if store is None:
+            return None
+        saved = store.handle(name).record.read().get(SAVE_TO_KEY)
+        return str(saved) if saved else None
+
+    def _save_to_summary(self, name: str) -> Optional[Dict[str, Any]]:
+        """``list_maps``' ``save_to``: the package and where that is set."""
+        config = self._config_target(name)
+        target = config or self._map_target(name)
+        if not target:
+            return None
+        try:
+            org, package = registry.parse_package(target, registry.default_org())
+            target = f"{org}/{package}" if org else package
+        except ValueError:
+            pass
+        return {"package": target, "set_in": "config" if config else "map"}
+
+    async def _cmd_set_map_registry(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Turn uploading every save of a map to the registry on or off.
+
+        ``enabled`` true stores the package (``package``, else
+        ``<machine>-<map>``) in the map's record and uploads the map as last
+        saved now; false removes it. A map whose ``maps`` entry has ``to`` is
+        set in the machine config instead.
+        """
+        store = self._map_store
+        assert store is not None
+        name = str(command.get("map") or store.get_active_map_name() or "")
+        if not name:
+            raise ValueError("no map specified and no active map")
+        handle = store.handle(name)
+        if not handle.exists():
+            raise ValueError(f"map {name!r} does not exist")
+        config = self._config_target(handle.name)
+        if config:
+            raise ValueError(
+                f"map {handle.name!r} saves to {config} from the machine config's "
+                "'maps'; change it there"
+            )
+        enabled = command.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")
+        out: Dict[str, Any] = {"map": handle.name}
+        if not enabled:
+            handle.record.update(lambda data: data.pop(SAVE_TO_KEY, None))
+            out["save_to"] = None
+            return out
+
+        requested = str(command.get("package") or "").strip()
+        package = requested or registry.package_name_for(
+            await registry.machine_name(), handle.name
+        )
+        org, package = registry.parse_package(package, registry.default_org())
+        if not org:
+            raise ValueError(
+                f"no organization for package {package!r}: "
+                "give '<org-id>/<name>' (VIAM_PRIMARY_ORG_ID is not set)"
+            )
+        target = f"{org}/{package}"
+        handle.record.update(lambda data: data.__setitem__(SAVE_TO_KEY, target))
+        out["save_to"] = {"package": target, "set_in": "map"}
+        if (handle.root / "map.pgm").exists():
+            # The map as last saved goes now; later saves follow.
+            out["registry"] = self._map_publisher().request(handle.root, target)
+        return out
+
+    def _map_publisher(self) -> MapPublisher:
+        if self._publisher is None:
+            store = self._map_store
+            assert store is not None
+
+            def repair_state():
+                return self._builtin_map_fn("repair_status")()
+
+            self._publisher = MapPublisher(
+                work_dir=self._transfer_area().exports_dir, repair_state=repair_state
+            )
+        return self._publisher
+
+    def _only_maps_changed(
+        self, cfg: SlamConfig, dependencies: Mapping[ResourceName, ResourceBase]
+    ) -> bool:
+        """True when the config differs from the running one in ``maps`` alone."""
+        old = self._cfg
+        if old is None or self._manager is None or self._map_store is None:
+            return False
+        if cfg == old or dataclasses.replace(cfg, maps=old.maps) != old:
+            return False
+        same_deps = set(dependencies) == set(self._last_dependencies) and all(
+            dependencies[name] is self._last_dependencies[name] for name in dependencies
+        )
+        return same_deps
 
     def _builtin_map_fn(self, name: str):
         fn = getattr(self._manager, name, None)
@@ -2036,7 +2421,12 @@ class SlamService(SLAM):
         store = self._map_store
         mgr = self._manager
         assert store is not None and mgr is not None
-        return {"maps": store.list_maps()}
+        maps = store.list_maps()
+        for entry in maps:
+            save_to = self._save_to_summary(str(entry.get("name")))
+            if save_to:
+                entry["save_to"] = save_to
+        return {"maps": maps}
 
     def _cmd_get_active_map(
         self, command: Mapping[str, ValueTypes]
@@ -2214,8 +2604,7 @@ class SlamService(SLAM):
         try:
             store.delete_map(name)
             if was_live:
-                resolution = self._cfg.map.resolution if self._cfg else 0.05
-                store.get_or_create_map(name, resolution=resolution)
+                store.get_or_create_map(name)
                 store.set_active_map(name)
                 if self._cfg is not None:
                     self._cfg.active_map = name
@@ -2233,6 +2622,154 @@ class SlamService(SLAM):
             else (self._cfg.mode if self._cfg else None),
         }
 
+    async def _cmd_export_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Write a map as last saved to a ``.tar.gz`` on the robot (see bundle.py)."""
+        store = self._map_store
+        assert store is not None
+        name = str(command.get("map") or store.get_active_map_name() or "")
+        if not name:
+            raise ValueError("no map specified and no active map")
+        handle = store.handle(name)
+        if not handle.exists():
+            raise ValueError(f"map {name!r} does not exist")
+        dest = command.get("path")
+        dest_path = (
+            Path(str(dest))
+            if dest
+            else self._transfer_area().new_export_path(handle.name)
+        )
+        export = functools.partial(
+            bundle.export_map,
+            handle.root,
+            dest_path,
+            include_camera=bool(command.get("include_camera", False)),
+            include_pose=bool(command.get("include_pose", False)),
+        )
+        result = await asyncio.get_running_loop().run_in_executor(None, export)
+        return {"map": handle.name, **result}
+
+    async def _cmd_import_map(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Copy a map bundle (``.tar.gz`` or folder on the robot) in as a new map."""
+        store = self._map_store
+        assert store is not None
+        name = command.get("map")
+        live = store.get_active_map_name() or (
+            self._cfg.active_map if self._cfg else None
+        )
+        do_import = functools.partial(
+            bundle.import_map,
+            store,
+            Path(require(command, "from", str)),
+            name=None if name is None else str(name),
+            overwrite=bool(command.get("overwrite", False)),
+            keep_pose=bool(command.get("keep_pose", False)),
+            live_map=live,
+        )
+        return await asyncio.get_running_loop().run_in_executor(None, do_import)
+
+    def _transfer_area(self) -> Transfers:
+        store = self._map_store
+        assert store is not None
+        base = store.maps_dir.parent
+        if self._transfers is None or self._transfers.base != base:
+            self._transfers = Transfers(base)
+        return self._transfers
+
+    async def _in_executor(self, fn, *args, **kwargs):
+        call = functools.partial(fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(None, call)
+
+    async def _cmd_read_export(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """One base64 piece of an ``export_map`` bundle (see transfer.py)."""
+        return await self._in_executor(
+            self._transfer_area().read_export,
+            require(command, "path", str),
+            offset=int(command.get("offset", 0) or 0),
+            length=int(command.get("length", 0) or 0) or transfer.CHUNK_BYTES,
+        )
+
+    async def _cmd_upload_begin(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().begin_upload,
+            int(require(command, "bytes")),
+            require(command, "sha256", str),
+        )
+
+    async def _cmd_upload_chunk(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        return await self._in_executor(
+            self._transfer_area().write_chunk,
+            require(command, "upload_id", str),
+            int(require(command, "offset")),
+            require(command, "data", str),
+        )
+
+    async def _cmd_upload_finish(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Check the uploaded bundle and import it like ``import_map``."""
+        area = self._transfer_area()
+        path = await self._in_executor(
+            area.finish_upload, require(command, "upload_id", str)
+        )
+        try:
+            return await self._cmd_import_map({**command, "from": str(path)})
+        finally:
+            area.discard(path)
+
+    async def _cmd_upload_cancel(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        self._transfer_area().cancel_upload(require(command, "upload_id", str))
+        return {"status": "cancelled"}
+
+    async def _cmd_check_registry_access(
+        self, command: Mapping[str, ValueTypes]
+    ) -> Mapping[str, ValueTypes]:
+        """Whether this module's own key may save maps to the registry (registry.py)."""
+        org_id = command.get("org_id")
+        return await registry.check_access(
+            None if org_id is None else str(org_id),
+            try_create=bool(command.get("try_create", False)),
+        )
+
+    def _copy_configured_maps(self, cfg: SlamConfig, active: str) -> None:
+        """Copy each ``maps`` entry in once; the robot's own copy wins after that."""
+        store = self._map_store
+        assert store is not None
+        for entry in cfg.maps:
+            if entry.source is None or store.handle(entry.name).exists():
+                continue
+            try:
+                result = bundle.import_map(store, Path(entry.source), name=entry.name)
+            except (OSError, ValueError) as exc:
+                message = (
+                    f"could not copy map {entry.name!r} from {entry.source}: {exc}"
+                )
+                if entry.name == active:
+                    # Making an empty map under this name would block the copy
+                    # from ever happening, so fail the config instead.
+                    raise ValueError(message) from exc
+                LOGGER.error(message)
+                continue
+            LOGGER.info(
+                "copied map %r from %s (%s)",
+                entry.name,
+                entry.source,
+                ", ".join(result["files"]),
+            )
+            for note in result["notes"]:
+                LOGGER.info("map %r: %s", entry.name, note)
+
     def _resolve_pose(self, command: Mapping[str, ValueTypes]) -> conv.Pose2D:
         if "location" in command:
             from ..nav.stores.locations import LocationStore
@@ -2242,7 +2779,7 @@ class SlamService(SLAM):
                 raise RuntimeError(
                     "no active map; create or select one before using a location name"
                 )
-            loc = LocationStore(handle.locations_path).get(str(command["location"]))
+            loc = LocationStore(handle.root).get(str(command["location"]))
             return conv.Pose2D(loc.x, loc.y, loc.theta)
         pose = command.get("pose", command)
         return conv.Pose2D(
@@ -2354,7 +2891,7 @@ class SlamService(SLAM):
         if occ_map is not None:
             return occ_map, "pgm"
         if node is None:
-            raise RuntimeError("ROS bridge not started")
+            raise RuntimeError("SLAM engine not started")
         live = node.get_map()
         if live is None:
             raise RuntimeError(
@@ -2906,10 +3443,14 @@ class SlamService(SLAM):
         return True
 
     async def close(self) -> None:
+        if self._publisher is not None:
+            self._publisher.cancel()
         self._cancel_startup_global_localize_task()
         self._cancel_periodic_relocalize_task()
         self._cancel_mapping_revisit_task()
         self._cancel_framesystem_task()
+        robot_body.release(self._robot_body)
+        self._robot_body = None
         self._stop_vision()
         unregister_slam(self.name)
         unregister_slam_service(self.name)
@@ -2918,6 +3459,9 @@ class SlamService(SLAM):
         if self._manager is not None:
             self._manager.shutdown()
             self._manager = None
+        if self._builtin_sensors is not None:
+            self._builtin_sensors.close()
+            self._builtin_sensors = None
 
 
 Registry.register_resource_creator(
