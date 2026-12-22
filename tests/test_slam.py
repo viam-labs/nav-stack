@@ -2205,3 +2205,111 @@ def test_stopped_recovery_still_refuses_weak_large_jump():
     assert result["status"] == "refused_large"
     assert result["corrected"] is False
     slam.do_command.assert_not_awaited()
+
+
+def _viam_base_lidar_frames():
+    """A lidar at the base origin with no rotation, on a Viam (+Y forward) base."""
+    from viam.proto.common import Pose, PoseInFrame, Transform
+    from viam.proto.robot import FrameSystemConfig
+
+    def frame(name, parent):
+        return FrameSystemConfig(
+            frame=Transform(
+                reference_frame=name,
+                pose_in_observer_frame=PoseInFrame(
+                    reference_frame=parent,
+                    pose=Pose(x=0, y=0, z=300, o_x=0, o_y=0, o_z=1, theta=0),
+                ),
+            )
+        )
+
+    return [frame("tracer", "world"), frame("lidar", "tracer")]
+
+
+class _FlakyFrameRobot:
+    """Parent robot whose frame-system read fails ``failures`` times first."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    async def get_frame_system_config(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ConnectionError("Connection lost")
+        return _viam_base_lidar_frames()
+
+
+def _slam_awaiting_framesystem(monkeypatch, robot):
+    import types
+
+    from src.models import slam as slam_mod
+
+    monkeypatch.setattr(slam_mod, "get_parent_robot", lambda: robot)
+    monkeypatch.setattr(slam_mod, "FRAMESYSTEM_RETRY_DELAYS_S", (0.01, 0.01))
+    logger = MagicMock()
+    monkeypatch.setattr(slam_mod, "LOGGER", logger)
+    raw = {
+        "base": "tracer",
+        "lidars": [{"name": "lidar", "scan_source": "point_cloud"}],
+    }
+    slam = SlamService("slam")
+    slam._cfg = SlamConfig.from_dict(raw)
+    slam._framesystem_raw_attrs = raw
+    slam._builtin_sensors = types.SimpleNamespace(_mounts_ready=False)
+    return slam, logger
+
+
+def test_framesystem_mounts_retry_after_a_lost_connection(monkeypatch):
+    """A read that fails mid-rebuild is retried, not replaced by a 0° mount."""
+    robot = _FlakyFrameRobot(failures=1)
+    slam, logger = _slam_awaiting_framesystem(monkeypatch, robot)
+
+    async def run():
+        slam._schedule_framesystem_mounts(asyncio.get_running_loop())
+        await slam._framesystem_task
+
+    asyncio.run(run())
+
+    assert robot.calls == 2
+    # Viam base faces +Y, so an unrotated lidar is -90° in nav-stack's X-forward.
+    assert slam._cfg.lidars[0].theta == pytest.approx(-math.pi / 2)
+    assert slam._builtin_sensors._mounts_ready is True
+    assert slam._framesystem_status == {"state": "resolved", "attempts": 2}
+    logger.warning.assert_called_once()
+    assert "retrying" in logger.warning.call_args.args[0]
+    logger.error.assert_not_called()
+
+
+def test_framesystem_mounts_fall_back_visibly_when_retries_run_out(
+    monkeypatch, tmp_path: Path
+):
+    robot = _FlakyFrameRobot(failures=99)
+    slam, logger = _slam_awaiting_framesystem(monkeypatch, robot)
+
+    async def run():
+        slam._schedule_framesystem_mounts(asyncio.get_running_loop())
+        await slam._framesystem_task
+
+    asyncio.run(run())
+
+    assert robot.calls == 3
+    assert slam._cfg.lidars[0].theta == 0.0
+    # Scans are not held forever: the config mounts are used, and said so.
+    assert slam._builtin_sensors._mounts_ready is True
+    assert logger.warning.call_count == 2
+    logger.error.assert_called_once()
+
+    store = MapStore(str(tmp_path))
+    store.create_map("floor1")
+    slam._map_store = store
+    slam._manager = MagicMock()
+    slam._manager.slam_diagnostics.return_value = {"slam_backend": "builtin"}
+    status = asyncio.run(
+        slam.do_command({"command": "get_status", "probe_sensors": False})
+    )
+    assert status["framesystem_mounts"] == {
+        "state": "fallback",
+        "attempts": 3,
+        "error": "Connection lost",
+    }
